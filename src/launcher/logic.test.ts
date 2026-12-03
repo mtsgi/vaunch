@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { LauncherApp } from "../plugins/launcher";
+import { classifyMetadataError, type LauncherApp } from "../plugins/launcher";
 import {
+  classifyAppGroup,
   createSingleFlightRunner,
   filterApps,
   formatMetadataEntries,
+  getAppFallbackMonogram,
+  groupApps,
   isLikelyWebApkPackage,
   normalizeSearchText,
+  rankAppSearchMatch,
+  shouldLaunchOnEnter,
   sortApps,
 } from "./logic";
 
@@ -65,7 +70,7 @@ describe("sortApps", () => {
   });
 });
 
-describe("filterApps & normalizeSearchText", () => {
+describe("filterApps, rankAppSearchMatch & normalizeSearchText", () => {
   const apps = [
     makeApp({
       label: "設定",
@@ -110,6 +115,186 @@ describe("filterApps & normalizeSearchText", () => {
     expect(filterApps(apps, "settings").map((a) => a.packageName)).toEqual([
       "com.android.settings",
     ]);
+  });
+
+  it("ranks exact > prefix > substring > package match and tie-breaks by label order", () => {
+    const candidates = [
+      makeApp({
+        label: "Browser Helper",
+        packageName: "com.example.mail.helper",
+        componentName: "com.example.mail.helper/.Main",
+      }),
+      makeApp({
+        label: "Gmail",
+        packageName: "com.google.android.gm",
+        componentName: "com.google.android.gm/.Main",
+      }),
+      makeApp({
+        label: "MailBox",
+        packageName: "com.example.mailbox",
+        componentName: "com.example.mailbox/.Main",
+      }),
+      makeApp({
+        label: "Mail",
+        packageName: "com.example.mail",
+        componentName: "com.example.mail/.Main",
+      }),
+      makeApp({
+        label: "Mail Viewer",
+        packageName: "com.example.mailviewer",
+        componentName: "com.example.mailviewer/.Main",
+      }),
+      makeApp({
+        label: "Proton Mail",
+        packageName: "ch.protonmail.android",
+        componentName: "ch.protonmail.android/.Main",
+      }),
+    ];
+
+    expect(rankAppSearchMatch(candidates[3], "mail")).toBe(0);
+    expect(rankAppSearchMatch(candidates[2], "mail")).toBe(1);
+    expect(rankAppSearchMatch(candidates[1], "mail")).toBe(2);
+    expect(rankAppSearchMatch(candidates[0], "mail")).toBe(3);
+
+    expect(filterApps(candidates, "mail").map((a) => a.label)).toEqual([
+      "Mail", // exact (0)
+      "Mail Viewer", // prefix (1), label sort
+      "MailBox", // prefix (1), label sort
+      "Gmail", // substring (2), label sort
+      "Proton Mail", // substring (2), label sort
+      "Browser Helper", // package (3)
+    ]);
+  });
+});
+
+describe("groupApps & classifyAppGroup", () => {
+  it("classifies Latin A-Z (including NFKC full-width), Japanese, and Other deterministically", () => {
+    expect(classifyAppGroup("Chrome")).toEqual({ key: "C", label: "C" });
+    expect(classifyAppGroup("ｏｆｆｔｏｎｅ")).toEqual({ key: "O", label: "O" });
+    expect(classifyAppGroup("あいう")).toEqual({ key: "ja", label: "日本語" });
+    expect(classifyAppGroup("カメラ")).toEqual({ key: "ja", label: "日本語" });
+    expect(classifyAppGroup("設定")).toEqual({ key: "ja", label: "日本語" });
+    expect(classifyAppGroup("1Password")).toEqual({ key: "other", label: "その他" });
+    expect(classifyAppGroup("!Tool")).toEqual({ key: "other", label: "その他" });
+    expect(classifyAppGroup("   ")).toEqual({ key: "other", label: "その他" });
+  });
+
+  it("groups apps into A-Z, Japanese, Other omitting empty buckets with stable intra-group order", () => {
+    const input = [
+      makeApp({ label: "設定", componentName: "com.android.settings/.Settings" }),
+      makeApp({ label: "1Password", componentName: "com.onepassword/.Main" }),
+      makeApp({ label: "YouTube", componentName: "com.google.youtube/.Main" }),
+      makeApp({ label: "カメラ", componentName: "com.google.camera/.Main" }),
+      makeApp({ label: "Chrome", componentName: "com.android.chrome/.Main" }),
+      makeApp({ label: "Calendar", componentName: "com.google.calendar/.Main" }),
+      makeApp({ label: "あいう", componentName: "com.example.aiu/.Main" }),
+      makeApp({ label: "＃ツール", componentName: "com.example.hash/.Main" }),
+    ];
+
+    const groups = groupApps(input);
+    expect(
+      groups.map((g) => ({ key: g.key, label: g.label, apps: g.apps.map((a) => a.label) })),
+    ).toEqual([
+      { key: "C", label: "C", apps: ["Calendar", "Chrome"] },
+      { key: "Y", label: "Y", apps: ["YouTube"] },
+      { key: "ja", label: "日本語", apps: ["あいう", "カメラ", "設定"] },
+      { key: "other", label: "その他", apps: ["＃ツール", "1Password"] },
+    ]);
+  });
+});
+
+describe("shouldLaunchOnEnter", () => {
+  it("allows launch only for non-empty query with results outside IME composition", () => {
+    expect(
+      shouldLaunchOnEnter({
+        key: "Enter",
+        query: "chrome",
+        resultCount: 2,
+        isComposing: false,
+        eventIsComposing: false,
+        keyCode: 13,
+      }),
+    ).toBe(true);
+  });
+
+  it("blocks launch on non-Enter keys, empty query, or zero results", () => {
+    expect(
+      shouldLaunchOnEnter({ key: "a", query: "chrome", resultCount: 1, isComposing: false }),
+    ).toBe(false);
+    expect(
+      shouldLaunchOnEnter({ key: "Enter", query: "   ", resultCount: 5, isComposing: false }),
+    ).toBe(false);
+    expect(
+      shouldLaunchOnEnter({ key: "Enter", query: "xyz", resultCount: 0, isComposing: false }),
+    ).toBe(false);
+  });
+
+  it("blocks launch during Japanese IME composition and immediately after compositionend", () => {
+    expect(
+      shouldLaunchOnEnter({
+        key: "Enter",
+        query: "せってい",
+        resultCount: 1,
+        isComposing: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldLaunchOnEnter({
+        key: "Enter",
+        query: "設定",
+        resultCount: 1,
+        isComposing: false,
+        eventIsComposing: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldLaunchOnEnter({
+        key: "Enter",
+        query: "設定",
+        resultCount: 1,
+        isComposing: false,
+        keyCode: 229,
+      }),
+    ).toBe(false);
+
+    // Within 120ms guard window right after compositionend -> still blocked
+    expect(
+      shouldLaunchOnEnter({
+        key: "Enter",
+        query: "設定",
+        resultCount: 1,
+        isComposing: false,
+        nowMs: 1050,
+        lastCompositionEndAtMs: 1000,
+      }),
+    ).toBe(false);
+
+    // Explicit second Enter after guard window -> allowed
+    expect(
+      shouldLaunchOnEnter({
+        key: "Enter",
+        query: "設定",
+        resultCount: 1,
+        isComposing: false,
+        nowMs: 1200,
+        lastCompositionEndAtMs: 1000,
+      }),
+    ).toBe(true);
+  });
+});
+
+describe("getAppFallbackMonogram", () => {
+  it("extracts uppercase Latin, Japanese character, or package fallback", () => {
+    expect(getAppFallbackMonogram({ label: "chrome", packageName: "com.android.chrome" })).toBe(
+      "C",
+    );
+    expect(getAppFallbackMonogram({ label: "設定", packageName: "com.android.settings" })).toBe(
+      "設",
+    );
+    expect(getAppFallbackMonogram({ label: "  ", packageName: "org.example.app" })).toBe("O");
+    expect(getAppFallbackMonogram({ label: "", packageName: "" })).toBe("?");
   });
 });
 
@@ -195,5 +380,19 @@ describe("createSingleFlightRunner", () => {
     expect(await run(false)).toBe(false);
     expect(await run(true)).toBe(true);
     expect(received).toEqual([false, true]);
+  });
+});
+
+describe("classifyMetadataError", () => {
+  it("distinguishes unavailable package/security errors from general failures", () => {
+    expect(classifyMetadataError({ code: "PACKAGE_NOT_FOUND", message: "missing" }).kind).toBe(
+      "unavailable",
+    );
+    expect(classifyMetadataError({ code: "SECURITY_ERROR", message: "denied" }).kind).toBe(
+      "unavailable",
+    );
+    const failed = classifyMetadataError({ code: "METADATA_FAILED", message: "IPC error" });
+    expect(failed.kind).toBe("failed");
+    expect(failed.message).toBe("IPC error");
   });
 });

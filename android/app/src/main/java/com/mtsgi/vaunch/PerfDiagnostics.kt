@@ -102,6 +102,68 @@ class RendererRecoveryGuard(
     }
 }
 
+/**
+ * 明示的 HOME Intent (onNewIntent with CATEGORY_HOME) の連番と未配信保留を管理する。
+ * - JS リスナー登録前に届いた HOME Intent を短時間（既定 5 秒）のみ保留し、初期同期で取りこぼしを防ぐ。
+ * - Activity 再生成・WebView 復旧時は前 Activity の保留イベントを破棄し、古いイベントによる不要リセットを防ぐ。
+ */
+class HomeIntentTracker(
+    private val maxPendingAgeMs: Long = DEFAULT_MAX_PENDING_AGE_MS,
+) {
+    private var nextSeq: Long = 0L
+    private var activeActivityId: String = "-"
+    private var pendingSeq: Long? = null
+    private var pendingActivityId: String? = null
+    private var pendingRecordedAtMs: Long = 0L
+
+    @Synchronized
+    fun resetForActivity(activityId: String) {
+        activeActivityId = activityId
+        pendingSeq = null
+        pendingActivityId = null
+        pendingRecordedAtMs = 0L
+    }
+
+    @Synchronized
+    fun recordHomeIntent(activityId: String, nowElapsedMs: Long): Long {
+        nextSeq += 1L
+        val seq = nextSeq
+        activeActivityId = activityId
+        pendingSeq = seq
+        pendingActivityId = activityId
+        pendingRecordedAtMs = nowElapsedMs
+        return seq
+    }
+
+    @Synchronized
+    fun markDelivered(seq: Long) {
+        if (pendingSeq == seq) {
+            pendingSeq = null
+            pendingActivityId = null
+            pendingRecordedAtMs = 0L
+        }
+    }
+
+    @Synchronized
+    fun consumePending(activityId: String, nowElapsedMs: Long): Long? {
+        val seq = pendingSeq ?: return null
+        val sameActivity = pendingActivityId == activityId && activeActivityId == activityId
+        val ageMs = nowElapsedMs - pendingRecordedAtMs
+        val isFresh = ageMs in 0L..maxPendingAgeMs
+
+        // 有効・期限切れ・別 Activity いずれの場合も保留を消費/破棄し再送しない
+        pendingSeq = null
+        pendingActivityId = null
+        pendingRecordedAtMs = 0L
+
+        return if (sameActivity && isFresh) seq else null
+    }
+
+    companion object {
+        const val DEFAULT_MAX_PENDING_AGE_MS = 5_000L
+    }
+}
+
 object PerfDiagnostics {
     private const val CONFIG_MCC = 0x0001
     private const val CONFIG_MNC = 0x0002
@@ -284,5 +346,12 @@ object PerfDiagnostics {
 
     fun isLikelyWebApkPackage(packageName: String): Boolean {
         return packageName.trim().lowercase(Locale.ROOT).startsWith("org.chromium.webapk.")
+    }
+
+    /**
+     * Android Configuration.uiMode の UI_MODE_NIGHT_MASK (0x30) が UI_MODE_NIGHT_YES (0x20) かを判定する。
+     */
+    fun isNightModeUiMode(uiMode: Int): Boolean {
+        return (uiMode and 0x30) == 0x20
     }
 }

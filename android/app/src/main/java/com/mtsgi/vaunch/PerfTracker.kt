@@ -51,6 +51,8 @@ object PerfTracker {
     @Volatile
     private var rendererRecoveryGuard: RendererRecoveryGuard = RendererRecoveryGuard()
 
+    private val homeIntentTracker = HomeIntentTracker()
+
     @Volatile
     private var crashStoreInitialized: Boolean = false
 
@@ -197,6 +199,22 @@ object PerfTracker {
 
     fun clearRendererCrashHistory() {
         rendererRecoveryGuard.clearHistory()
+    }
+
+    fun resetHomeIntentForActivity(activityId: String) {
+        homeIntentTracker.resetForActivity(activityId)
+    }
+
+    fun recordHomeIntent(activityId: String, nowMs: Long = SystemClock.elapsedRealtime()): Long {
+        return homeIntentTracker.recordHomeIntent(activityId, nowMs)
+    }
+
+    fun markHomeIntentDelivered(seq: Long) {
+        homeIntentTracker.markDelivered(seq)
+    }
+
+    fun consumePendingHomeIntent(nowMs: Long = SystemClock.elapsedRealtime()): Long? {
+        return homeIntentTracker.consumePending(currentActivityId, nowMs)
     }
 
     fun markPendingRecovery(reason: String, nowMs: Long) {
