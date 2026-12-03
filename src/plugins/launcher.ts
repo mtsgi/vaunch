@@ -20,6 +20,13 @@ export interface WebApkSummary {
   themeColor?: string;
 }
 
+export type WebApkSummaryEntryStatus = "ok" | "not_found" | "error";
+
+export interface WebApkSummaryEntry {
+  status: WebApkSummaryEntryStatus;
+  summary?: WebApkSummary;
+}
+
 export interface LauncherApp {
   packageName: string;
   componentName: string;
@@ -60,7 +67,7 @@ export interface LauncherPlugin {
   getAppMetadata(options: { packageName: string }): Promise<AppMetadataResult>;
   getWebApkSummaries(options: {
     packageNames: string[];
-  }): Promise<{ summaries: Record<string, WebApkSummary> }>;
+  }): Promise<{ entries: Record<string, WebApkSummaryEntry> }>;
   launchApp(options: { componentName: string }): Promise<void>;
   isDefaultHome(): Promise<{ value: boolean }>;
   requestDefaultHome(): Promise<void>;
@@ -83,6 +90,21 @@ export function getPluginErrorCode(error: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+/**
+ * 診断ログ向けに機微情報（パッケージ名や URL 等を含み得る message）を除外し、
+ * エラーコードまたは例外クラス名のみを返す。
+ */
+export function getSafeErrorLogCode(error: unknown): string {
+  const code = getPluginErrorCode(error);
+  if (code) {
+    return code;
+  }
+  if (error instanceof Error && error.name.length > 0) {
+    return error.name;
+  }
+  return "UNKNOWN";
 }
 
 export function getPluginErrorMessage(error: unknown): string {

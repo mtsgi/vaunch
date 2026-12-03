@@ -1,16 +1,30 @@
 package com.mtsgi.vaunch
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import com.getcapacitor.BridgeActivity
 import com.getcapacitor.WebViewListener
@@ -30,14 +44,20 @@ class MainActivity : BridgeActivity() {
     private var lastRuntimeNewIntentElapsedMs: Long = 0L
     private var lastConfiguration: Configuration? = null
 
+    private var startInFallbackMode: Boolean = false
+    private var isShowingFallbackUi: Boolean = false
     private var pendingRendererRecovery: Boolean = false
     private var pendingRendererDidCrash: Boolean = false
+    private var pendingFallbackUi: Boolean = false
     private var isRecoveringRenderer: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val startedAt = SystemClock.elapsedRealtime()
         createdAtElapsedMs = startedAt
         isInOnCreate = true
+
+        PerfTracker.initCrashStore(applicationContext)
+        startInFallbackMode = PerfTracker.isRendererCrashLoopLocked(startedAt)
 
         val meta = PerfTracker.registerActivityCreated(System.identityHashCode(this), startedAt)
         activityId = meta.activityId
@@ -63,10 +83,14 @@ class MainActivity : BridgeActivity() {
             "lastDestroyFinishing" to meta.lastDestroyFinishing,
             "lastDestroyConfig" to meta.lastDestroyConfigChange,
             "lastDestroyAgeMs" to meta.lastDestroyAgeMs,
+            "crashLoopLocked" to startInFallbackMode,
+            "recentCrashes" to PerfTracker.recentRendererCrashCount(startedAt),
         )
 
-        // WebView 初期化と並列でアプリ一覧を先読みし、初回描画までの待ち時間を短縮する
-        LauncherAppRepository.prefetchOnCreate(applicationContext)
+        if (!startInFallbackMode) {
+            // WebView 初期化と並列でアプリ一覧を先読みし、初回描画までの待ち時間を短縮する
+            LauncherAppRepository.prefetchOnCreate(applicationContext)
+        }
 
         registerPlugin(LauncherPlugin::class.java)
         bridgeBuilder.addWebViewListener(createDiagnosticWebViewListener())
@@ -76,18 +100,41 @@ class MainActivity : BridgeActivity() {
 
         lastConfiguration = Configuration(resources.configuration)
 
+        // ホームアプリとしての最小挙動: 戻る操作を常に無効化して画面を維持する
+        // （AppPlugin のコールバックより後に登録されるため、WebView 破棄後も優先して消費される）
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    // Intentionally ignored on home screen
+                }
+            },
+        )
+
+        if (startInFallbackMode) {
+            PerfTracker.setActiveContext(activityId, "-", createdAtElapsedMs)
+            showNativeFallbackUi(trigger = "startup_crash_loop_lock")
+            return
+        }
+
         val currentWebView = bridge?.webView
+        if (currentWebView == null) {
+            PerfTracker.setActiveContext(activityId, "-", createdAtElapsedMs)
+            showNativeFallbackUi(trigger = "webview_unavailable")
+            return
+        }
+
         webViewId = PerfTracker.registerWebView(currentWebView)
         PerfTracker.setActiveContext(activityId, webViewId, createdAtElapsedMs)
 
         val initMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
         val wvVersion = readWebViewVersion()
-        val rendererPriority = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && currentWebView != null) {
+        val rendererPriority = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             PerfDiagnostics.formatRendererPriority(currentWebView.rendererRequestedPriority)
         } else {
             "pre_o"
         }
-        val waivedWhenHidden = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && currentWebView != null) {
+        val waivedWhenHidden = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             currentWebView.rendererPriorityWaivedWhenNotVisible
         } else {
             null
@@ -102,16 +149,16 @@ class MainActivity : BridgeActivity() {
             "rendererPriority" to rendererPriority,
             "waivedHidden" to waivedWhenHidden,
         )
+    }
 
-        // ホームアプリとしての最小挙動: 戻る操作を常に無効化して画面を維持する
-        onBackPressedDispatcher.addCallback(
-            this,
-            object : OnBackPressedCallback(true) {
-                override fun handleOnBackPressed() {
-                    // Intentionally ignored on home screen
-                }
-            },
-        )
+    override fun load() {
+        if (startInFallbackMode) {
+            // 連続クラッシュ抑止中は Capacitor Bridge / WebView の読み込みをスキップし、
+            // ネイティブフォールバック UI で復旧・脱出手段を提供する
+            bridge = null
+            return
+        }
+        super.load()
     }
 
     override fun onStart() {
@@ -121,12 +168,27 @@ class MainActivity : BridgeActivity() {
             activityId = activityId,
             webViewId = webViewId,
             "pendingRecovery" to pendingRendererRecovery,
+            "pendingFallback" to pendingFallbackUi,
+            "inFallback" to isShowingFallbackUi,
         )
 
+        if (pendingFallbackUi) {
+            pendingFallbackUi = false
+            pendingRendererRecovery = false
+            showNativeFallbackUi(trigger = "deferred_crash_loop")
+            return
+        }
+
         if (pendingRendererRecovery && !isRecoveringRenderer) {
+            val nowMs = SystemClock.elapsedRealtime()
+            if (PerfTracker.isRendererCrashLoopLocked(nowMs)) {
+                pendingRendererRecovery = false
+                showNativeFallbackUi(trigger = "deferred_crash_loop_locked")
+                return
+            }
+
             pendingRendererRecovery = false
             isRecoveringRenderer = true
-            val nowMs = SystemClock.elapsedRealtime()
             val reason = if (pendingRendererDidCrash) {
                 "webview_renderer_gone_crash"
             } else {
@@ -204,6 +266,7 @@ class MainActivity : BridgeActivity() {
             "sinceStopMs" to sinceStopMs,
             "newIntentAgeMs" to newIntentAgeMs,
             "pendingRecovery" to pendingRendererRecovery,
+            "inFallback" to isShowingFallbackUi,
         )
     }
 
@@ -340,21 +403,19 @@ class MainActivity : BridgeActivity() {
                     "pre_o"
                 }
                 val isForeground = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                val previousWebViewId = webViewId
 
-                // Android 仕様に従い、レンダラー終了済みの WebView インスタンスは必ず破棄して再利用しない
-                (webView.parent as? ViewGroup)?.removeView(webView)
-                try {
-                    webView.destroy()
-                } catch (_: Exception) {
-                    // 既に破棄済みの場合は無視
-                }
+                // Capacitor のライフサイクル (onResume/onPause/onStop/SystemBars Insets 等) が
+                // 破棄済み WebView へアクセスしないよう、Bridge と WebView を即座に切り離して破棄する
+                teardownDeadBridgeAndWebView(webView)
 
                 val decision = PerfTracker.recordRendererGoneAndDecide(didCrash, nowMs)
                 val recentCrashes = PerfTracker.recentRendererCrashCount(nowMs)
 
                 val action = when {
                     isFinishing || isDestroyed -> "ignore_finishing"
-                    decision == RendererRecoveryDecision.ABORT_CRASH_LOOP -> "abort_crash_loop"
+                    decision == RendererRecoveryDecision.SHOW_FALLBACK_UI && isForeground -> "show_fallback_now"
+                    decision == RendererRecoveryDecision.SHOW_FALLBACK_UI -> "defer_fallback_until_start"
                     isForeground -> "recreate_now"
                     else -> "defer_until_start"
                 }
@@ -362,7 +423,7 @@ class MainActivity : BridgeActivity() {
                 PerfTracker.log(
                     "webview.renderProcessGone",
                     activityId = activityId,
-                    webViewId = webViewId,
+                    webViewId = previousWebViewId,
                     "didCrash" to didCrash,
                     "priorityAtExit" to priorityAtExit,
                     "isForeground" to isForeground,
@@ -370,9 +431,17 @@ class MainActivity : BridgeActivity() {
                     "action" to action,
                 )
 
-                return when (action) {
-                    "ignore_finishing" -> true
-                    "abort_crash_loop" -> false
+                when (action) {
+                    "ignore_finishing" -> Unit
+                    "show_fallback_now" -> {
+                        pendingRendererRecovery = false
+                        pendingFallbackUi = false
+                        showNativeFallbackUi(trigger = "renderer_crash_loop")
+                    }
+                    "defer_fallback_until_start" -> {
+                        pendingRendererRecovery = false
+                        pendingFallbackUi = true
+                    }
                     "recreate_now" -> {
                         if (!isRecoveringRenderer) {
                             isRecoveringRenderer = true
@@ -384,16 +453,310 @@ class MainActivity : BridgeActivity() {
                             PerfTracker.markPendingRecovery(reason, nowMs)
                             scheduleSafeRecreate()
                         }
-                        true
                     }
                     else -> {
                         pendingRendererRecovery = true
                         pendingRendererDidCrash = didCrash
-                        true
                     }
                 }
+
+                // ホームアプリとしてプロセス強制終了→自動再起動による無限ループを防ぐため、常に true を返す
+                return true
             }
         }
+    }
+
+    /**
+     * レンダラー終了済みの WebView とそれに紐づく Capacitor Bridge・SystemBars リスナーを安全に解除・破棄する。
+     * BridgeActivity の各ライフサイクルは bridge == null ならスキップされるため、破棄済み WebView へのアクセスを防げる。
+     */
+    private fun teardownDeadBridgeAndWebView(deadWebView: WebView) {
+        val decorView = window?.decorView
+        if (decorView != null) {
+            ViewCompat.setOnApplyWindowInsetsListener(decorView, null)
+        }
+
+        val deadBridge = bridge
+        bridge = null
+        webViewId = "-"
+        PerfTracker.setActiveContext(activityId, webViewId, createdAtElapsedMs)
+
+        if (deadBridge != null) {
+            try {
+                deadBridge.onDestroy()
+            } catch (_: Exception) {
+                // Bridge 破棄中の副次例外は復旧を妨げない
+            }
+        }
+
+        (deadWebView.parent as? ViewGroup)?.removeView(deadWebView)
+        try {
+            deadWebView.removeAllViews()
+            deadWebView.destroy()
+        } catch (_: Exception) {
+            // 既に破棄済みの場合は無視
+        }
+    }
+
+    private fun destroyLingeringWebViews(view: View?) {
+        if (view == null) {
+            return
+        }
+        if (view is WebView) {
+            (view.parent as? ViewGroup)?.removeView(view)
+            try {
+                view.removeAllViews()
+                view.destroy()
+            } catch (_: Exception) {
+                // 既に破棄済みの場合は無視
+            }
+            return
+        }
+        if (view is ViewGroup) {
+            for (i in view.childCount - 1 downTo 0) {
+                destroyLingeringWebViews(view.getChildAt(i))
+            }
+        }
+    }
+
+    /**
+     * WebView を使用できない連続クラッシュ抑止時に表示する最小限のネイティブ復旧・脱出 UI。
+     */
+    private fun showNativeFallbackUi(trigger: String) {
+        if (isShowingFallbackUi || isFinishing || isDestroyed) {
+            return
+        }
+        isShowingFallbackUi = true
+
+        val contentRoot = findViewById<ViewGroup>(android.R.id.content)
+        destroyLingeringWebViews(contentRoot)
+
+        val bgColor = Color.parseColor("#0f1115")
+        val surfaceColor = Color.parseColor("#181c23")
+        val borderColor = Color.parseColor("#2a313d")
+        val textColor = Color.parseColor("#eef1f6")
+        val mutedColor = Color.parseColor("#98a2b3")
+        val accentColor = Color.parseColor("#4c8dff")
+
+        window?.decorView?.setBackgroundColor(bgColor)
+        window?.let { win ->
+            val controller = WindowCompat.getInsetsController(win, win.decorView)
+            controller.isAppearanceLightStatusBars = false
+            controller.isAppearanceLightNavigationBars = false
+        }
+
+        val scrollView = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(bgColor)
+        }
+
+        val basePadH = dp(20)
+        val basePadV = dp(24)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(bgColor)
+            setPadding(basePadH, basePadV, basePadH, basePadV)
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(container) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            view.setPadding(
+                basePadH + bars.left,
+                basePadV + bars.top,
+                basePadH + bars.right,
+                basePadV + bars.bottom,
+            )
+            insets
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            background = createRoundedDrawable(surfaceColor, borderColor, dp(12).toFloat())
+        }
+
+        val titleView = TextView(this).apply {
+            text = "Vaunch を復旧できませんでした"
+            setTextColor(textColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setPadding(0, 0, 0, dp(10))
+        }
+
+        val messageView = TextView(this).apply {
+            text = if (trigger == "webview_unavailable") {
+                "WebView を初期化できませんでした。Android System WebView の更新中または無効化により画面を表示できない状態です。\n\n「再試行」で再読み込みするか、ホームアプリ設定から別のホームアプリへ切り替えてください。"
+            } else {
+                "WebView の描画プロセスが短時間に繰り返し終了したため、クラッシュループを防ぐ目的で自動再読み込みを停止しました。\n\n「再試行」で再読み込みするか、ホームアプリ設定から別のホームアプリへ切り替えてください。"
+            }
+            setTextColor(mutedColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setLineSpacing(dp(4).toFloat(), 1f)
+            setPadding(0, 0, 0, dp(20))
+        }
+
+        val retryButton = createFallbackButton(
+            label = "再試行",
+            fillColor = accentColor,
+            strokeColor = accentColor,
+            textColor = Color.WHITE,
+        ).apply {
+            setOnClickListener { button ->
+                if (isRecoveringRenderer) {
+                    return@setOnClickListener
+                }
+                isRecoveringRenderer = true
+                button.isEnabled = false
+                PerfTracker.log(
+                    "webview.fallbackAction",
+                    activityId = activityId,
+                    webViewId = "-",
+                    "action" to "retry",
+                )
+                PerfTracker.clearRendererCrashHistory()
+                PerfTracker.markPendingRecovery("manual_fallback_retry", SystemClock.elapsedRealtime())
+                scheduleSafeRecreate()
+            }
+        }
+
+        val homeSettingsButton = createFallbackButton(
+            label = "ホームアプリ設定を開く",
+            fillColor = surfaceColor,
+            strokeColor = borderColor,
+            textColor = textColor,
+        ).apply {
+            setOnClickListener {
+                openEscapeSettings(
+                    actionName = "open_home_settings",
+                    actions = listOf(
+                        Settings.ACTION_HOME_SETTINGS,
+                        Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS,
+                        Settings.ACTION_SETTINGS,
+                    ),
+                )
+            }
+        }
+
+        val androidSettingsButton = createFallbackButton(
+            label = "Android 設定を開く",
+            fillColor = surfaceColor,
+            strokeColor = borderColor,
+            textColor = textColor,
+        ).apply {
+            setOnClickListener {
+                openEscapeSettings(
+                    actionName = "open_settings",
+                    actions = listOf(Settings.ACTION_SETTINGS),
+                )
+            }
+        }
+
+        card.addView(titleView)
+        card.addView(messageView)
+        card.addView(retryButton, createButtonLayoutParams(bottomMarginDp = 10))
+        card.addView(homeSettingsButton, createButtonLayoutParams(bottomMarginDp = 10))
+        card.addView(androidSettingsButton, createButtonLayoutParams(bottomMarginDp = 0))
+
+        container.addView(
+            card,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        scrollView.addView(
+            container,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
+        setContentView(scrollView)
+        ViewCompat.requestApplyInsets(container)
+
+        PerfTracker.log(
+            "webview.fallbackUiShown",
+            activityId = activityId,
+            webViewId = "-",
+            "trigger" to trigger,
+            "recentCrashes" to PerfTracker.recentRendererCrashCount(SystemClock.elapsedRealtime()),
+        )
+    }
+
+    private fun openEscapeSettings(actionName: String, actions: List<String>) {
+        var lastError: String? = null
+        for ((index, settingsAction) in actions.withIndex()) {
+            try {
+                val settingsIntent = Intent(settingsAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(settingsIntent)
+                PerfTracker.log(
+                    "webview.fallbackAction",
+                    activityId = activityId,
+                    webViewId = "-",
+                    "action" to actionName,
+                    "ok" to true,
+                    "fallbackIdx" to index,
+                )
+                return
+            } catch (e: ActivityNotFoundException) {
+                lastError = e.javaClass.simpleName
+            } catch (e: SecurityException) {
+                lastError = e.javaClass.simpleName
+            } catch (e: Exception) {
+                lastError = e.javaClass.simpleName
+            }
+        }
+        PerfTracker.log(
+            "webview.fallbackAction",
+            activityId = activityId,
+            webViewId = "-",
+            "action" to actionName,
+            "ok" to false,
+            "error" to (lastError ?: "unknown"),
+        )
+    }
+
+    private fun createFallbackButton(
+        label: String,
+        fillColor: Int,
+        strokeColor: Int,
+        textColor: Int,
+    ): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextColor(textColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            minHeight = dp(48)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = createRoundedDrawable(fillColor, strokeColor, dp(10).toFloat())
+        }
+    }
+
+    private fun createRoundedDrawable(fillColor: Int, strokeColor: Int, radiusPx: Float): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(fillColor)
+            setStroke(dp(1), strokeColor)
+            cornerRadius = radiusPx
+        }
+    }
+
+    private fun createButtonLayoutParams(bottomMarginDp: Int): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            bottomMargin = dp(bottomMarginDp)
+        }
+    }
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics,
+        ).toInt()
     }
 
     private fun scheduleSafeRecreate() {

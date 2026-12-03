@@ -1,5 +1,10 @@
 import { WebPlugin } from "@capacitor/core";
-import type { AppMetadataResult, GetAppsResult, LauncherPlugin, WebApkSummary } from "./launcher";
+import type {
+  AppMetadataResult,
+  GetAppsResult,
+  LauncherPlugin,
+  WebApkSummaryEntry,
+} from "./launcher";
 
 export class LauncherWeb extends WebPlugin implements LauncherPlugin {
   async getApps(): Promise<GetAppsResult> {
@@ -10,8 +15,8 @@ export class LauncherWeb extends WebPlugin implements LauncherPlugin {
     throw this.unavailable("Launcher プラグインは Android 環境専用です。");
   }
 
-  async getWebApkSummaries(): Promise<{ summaries: Record<string, WebApkSummary> }> {
-    return { summaries: {} };
+  async getWebApkSummaries(): Promise<{ entries: Record<string, WebApkSummaryEntry> }> {
+    return { entries: {} };
   }
 
   async launchApp(): Promise<void> {

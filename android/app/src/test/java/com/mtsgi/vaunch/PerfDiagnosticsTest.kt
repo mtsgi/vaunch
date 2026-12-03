@@ -5,6 +5,20 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+private class InMemoryCrashTimestampStore : CrashTimestampStore {
+    private var stored: String = ""
+
+    override fun loadTimestamps(): List<Long> = PerfDiagnostics.decodeCrashTimestamps(stored)
+
+    override fun saveTimestamps(timestamps: List<Long>) {
+        stored = PerfDiagnostics.encodeCrashTimestamps(timestamps)
+    }
+
+    override fun clear() {
+        stored = ""
+    }
+}
+
 class PerfDiagnosticsTest {
     @Test
     fun classifyActivityStartKind_distinguishesColdRecreateAndConcurrent() {
@@ -54,6 +68,39 @@ class PerfDiagnosticsTest {
     }
 
     @Test
+    fun formatWebApkInspectionLog_omitsSensitiveFieldsAndKeepsMetrics() {
+        val okLog = PerfDiagnostics.formatWebApkInspectionLog(
+            status = "ok",
+            entryCount = 12,
+            hasStartUrl = true,
+            hasScope = true,
+            hasThemeColor = false,
+            elapsedMs = 7L,
+        )
+        assertEquals(
+            "status=ok count=12 hasStartUrl=true hasScope=true hasThemeColor=false elapsedMs=7",
+            okLog,
+        )
+        assertFalse(okLog.contains("package="))
+        assertFalse(okLog.contains("http"))
+
+        val errLog = PerfDiagnostics.formatWebApkInspectionLog(
+            status = "error",
+            entryCount = 0,
+            hasStartUrl = false,
+            hasScope = false,
+            hasThemeColor = false,
+            elapsedMs = 2L,
+            errorType = "NameNotFoundException",
+        )
+        assertEquals(
+            "status=error count=0 hasStartUrl=false hasScope=false hasThemeColor=false elapsedMs=2 error=NameNotFoundException",
+            errLog,
+        )
+        assertFalse(errLog.contains("org.chromium.webapk"))
+    }
+
+    @Test
     fun isLikelyWebApkPackage_matchesPrefixCaseInsensitively() {
         assertTrue(PerfDiagnostics.isLikelyWebApkPackage("org.chromium.webapk.a1b2c3"))
         assertTrue(PerfDiagnostics.isLikelyWebApkPackage("  ORG.CHROMIUM.WEBAPK.XYZ  "))
@@ -61,22 +108,79 @@ class PerfDiagnosticsTest {
     }
 
     @Test
-    fun rendererRecoveryGuard_allowsOomKillsAndStopsCrashLoops() {
-        val guard = RendererRecoveryGuard(maxCrashesInWindow = 2, windowMs = 30_000L)
+    fun crashTimestampCodec_roundTripsAndIgnoresMalformedTokens() {
+        val encoded = PerfDiagnostics.encodeCrashTimestamps(listOf(1_000L, 25_000L, -5L))
+        assertEquals("1000,25000", encoded)
+        assertEquals(listOf(1_000L, 25_000L), PerfDiagnostics.decodeCrashTimestamps("1000, bad, , 25000, -1"))
+        assertEquals(emptyList<Long>(), PerfDiagnostics.decodeCrashTimestamps(null))
+    }
 
-        // OS memory kills (!didCrash) are always allowed and do not increment crash counter
-        assertEquals(RendererRecoveryDecision.ALLOW, guard.recordAndDecide(didCrash = false, nowMs = 1_000L))
-        assertEquals(RendererRecoveryDecision.ALLOW, guard.recordAndDecide(didCrash = false, nowMs = 2_000L))
-        assertEquals(RendererRecoveryDecision.ALLOW, guard.recordAndDecide(didCrash = false, nowMs = 3_000L))
+    @Test
+    fun rendererRecoveryGuard_distinguishesOomKillsFromCrashes() {
+        val store = InMemoryCrashTimestampStore()
+        val guard = RendererRecoveryGuard(maxAutoRecoverCrashes = 2, windowMs = 60_000L, store = store)
+
+        // OS memory kills (!didCrash) are always allowed and never pollute crash counter
+        assertEquals(RendererRecoveryDecision.AUTO_RECOVER, guard.recordAndDecide(didCrash = false, nowElapsedMs = 1_000L))
+        assertEquals(RendererRecoveryDecision.AUTO_RECOVER, guard.recordAndDecide(didCrash = false, nowElapsedMs = 2_000L))
+        assertEquals(RendererRecoveryDecision.AUTO_RECOVER, guard.recordAndDecide(didCrash = false, nowElapsedMs = 3_000L))
         assertEquals(0, guard.recentCrashCount(3_000L))
+        assertFalse(guard.isCrashLoopLocked(3_000L))
+    }
 
-        // First two crashes within window are allowed
-        assertEquals(RendererRecoveryDecision.ALLOW, guard.recordAndDecide(didCrash = true, nowMs = 10_000L))
-        assertEquals(RendererRecoveryDecision.ALLOW, guard.recordAndDecide(didCrash = true, nowMs = 20_000L))
-        // Third crash within 30s window aborts recovery to avoid crash loop
-        assertEquals(RendererRecoveryDecision.ABORT_CRASH_LOOP, guard.recordAndDecide(didCrash = true, nowMs = 25_000L))
+    @Test
+    fun rendererRecoveryGuard_persistsAcrossProcessRestartsAndSupportsRetryAndWindowExpiry() {
+        val sharedStore = InMemoryCrashTimestampStore()
 
-        // Once the first crash falls outside the 30s window, recovery is allowed again
-        assertEquals(RendererRecoveryDecision.ALLOW, guard.recordAndDecide(didCrash = true, nowMs = 45_000L))
+        // Process #1: crash #1 -> auto recover
+        val proc1 = RendererRecoveryGuard(maxAutoRecoverCrashes = 2, windowMs = 60_000L, store = sharedStore)
+        assertEquals(RendererRecoveryDecision.AUTO_RECOVER, proc1.recordAndDecide(didCrash = true, nowElapsedMs = 10_000L))
+        assertFalse(proc1.isCrashLoopLocked(10_000L))
+
+        // Process #2 (fresh in-memory instance, same persistent store): crash #2 -> auto recover
+        val proc2 = RendererRecoveryGuard(maxAutoRecoverCrashes = 2, windowMs = 60_000L, store = sharedStore)
+        assertEquals(1, proc2.recentCrashCount(20_000L))
+        assertEquals(RendererRecoveryDecision.AUTO_RECOVER, proc2.recordAndDecide(didCrash = true, nowElapsedMs = 20_000L))
+        assertFalse(proc2.isCrashLoopLocked(20_000L))
+
+        // Process #3: crash #3 within 60s -> switch to native fallback UI (do not crash loop)
+        val proc3 = RendererRecoveryGuard(maxAutoRecoverCrashes = 2, windowMs = 60_000L, store = sharedStore)
+        assertEquals(RendererRecoveryDecision.SHOW_FALLBACK_UI, proc3.recordAndDecide(didCrash = true, nowElapsedMs = 25_000L))
+        assertTrue(proc3.isCrashLoopLocked(25_000L))
+        assertEquals(3, proc3.recentCrashCount(25_000L))
+
+        // Process #4 starting immediately afterward detects cross-process crash-loop lock on startup
+        val proc4 = RendererRecoveryGuard(maxAutoRecoverCrashes = 2, windowMs = 60_000L, store = sharedStore)
+        assertTrue(proc4.isCrashLoopLocked(30_000L))
+
+        // Once the window expires (t = 90s), lock releases automatically
+        assertFalse(proc4.isCrashLoopLocked(90_000L))
+        assertEquals(0, proc4.recentCrashCount(90_000L))
+    }
+
+    @Test
+    fun rendererRecoveryGuard_prunesTimestampsAfterDeviceRebootAndClearsOnManualRetry() {
+        val sharedStore = InMemoryCrashTimestampStore()
+        val guard = RendererRecoveryGuard(maxAutoRecoverCrashes = 2, windowMs = 60_000L, store = sharedStore)
+
+        guard.recordAndDecide(didCrash = true, nowElapsedMs = 100_000L)
+        guard.recordAndDecide(didCrash = true, nowElapsedMs = 105_000L)
+        assertEquals(RendererRecoveryDecision.SHOW_FALLBACK_UI, guard.recordAndDecide(didCrash = true, nowElapsedMs = 110_000L))
+        assertTrue(guard.isCrashLoopLocked(112_000L))
+
+        // Simulated device reboot resets elapsedRealtime() to a smaller value -> old boot history cleared
+        val afterReboot = RendererRecoveryGuard(maxAutoRecoverCrashes = 2, windowMs = 60_000L, store = sharedStore)
+        assertFalse(afterReboot.isCrashLoopLocked(5_000L))
+        assertEquals(0, afterReboot.recentCrashCount(5_000L))
+
+        // Manual retry clears active lock immediately
+        afterReboot.recordAndDecide(didCrash = true, nowElapsedMs = 10_000L)
+        afterReboot.recordAndDecide(didCrash = true, nowElapsedMs = 12_000L)
+        afterReboot.recordAndDecide(didCrash = true, nowElapsedMs = 14_000L)
+        assertTrue(afterReboot.isCrashLoopLocked(15_000L))
+
+        afterReboot.clearHistory()
+        assertFalse(afterReboot.isCrashLoopLocked(15_000L))
+        assertEquals(0, afterReboot.recentCrashCount(15_000L))
     }
 }

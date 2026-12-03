@@ -1,14 +1,18 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { LauncherApp } from "../plugins/launcher";
 import {
+  applyAppMetadataDetailToApps,
+  applyWebApkSummaryRevalidation,
   APPS_CACHE_MAX_AGE_MS,
   APPS_CACHE_STORAGE_KEY,
+  APPS_CACHE_TOUCH_INTERVAL_MS,
   APPS_CACHE_VERSION,
   areAppListsEquivalent,
+  carryOverCachedWebApkSummaries,
   extractWebApkSummaryMap,
   loadAppsCache,
-  mergeWebApkSummariesIntoApps,
   saveAppsCache,
+  shouldPersistAppsCache,
   toCacheableApp,
 } from "./cache";
 
@@ -93,7 +97,7 @@ describe("apps local cache", () => {
     });
   });
 
-  it("saves and reloads valid cached apps sorted consistently", () => {
+  it("saves and reloads valid cached apps sorted consistently with savedAt", () => {
     const storage = new MemoryStorage();
     const now = 1_700_000_000_000;
     const apps = [
@@ -115,24 +119,56 @@ describe("apps local cache", () => {
     const loaded = loadAppsCache(storage, now + 5_000);
     expect(loaded.status).toBe("hit");
     expect(loaded.ageMs).toBe(5_000);
+    expect(loaded.savedAt).toBe(now);
     expect(loaded.apps.map((a) => a.label)).toEqual(["Chrome", "設定"]);
     expect(loaded.apps[0].targetSdkVersion).toBe(36);
   });
 
   it("returns miss when cache does not exist", () => {
     const storage = new MemoryStorage();
-    expect(loadAppsCache(storage)).toEqual({ status: "miss", apps: [], ageMs: null });
+    expect(loadAppsCache(storage)).toEqual({
+      status: "miss",
+      apps: [],
+      ageMs: null,
+      savedAt: null,
+    });
   });
 
-  it("evicts and reports expired cache entries", () => {
+  it("evicts and reports expired or future-skewed cache entries", () => {
     const storage = new MemoryStorage();
     const now = 1_700_000_000_000;
     saveAppsCache(storage, [makeApp({})], now);
 
-    const loaded = loadAppsCache(storage, now + APPS_CACHE_MAX_AGE_MS + 1);
-    expect(loaded.status).toBe("expired");
-    expect(loaded.apps).toEqual([]);
+    const expired = loadAppsCache(storage, now + APPS_CACHE_MAX_AGE_MS + 1);
+    expect(expired.status).toBe("expired");
+    expect(expired.apps).toEqual([]);
+    expect(expired.savedAt).toBeNull();
     expect(storage.getItem(APPS_CACHE_STORAGE_KEY)).toBeNull();
+
+    saveAppsCache(storage, [makeApp({})], now + 120_000);
+    const skewed = loadAppsCache(storage, now);
+    expect(skewed.status).toBe("expired");
+    expect(storage.getItem(APPS_CACHE_STORAGE_KEY)).toBeNull();
+  });
+
+  it("decides when to touch cache timestamp to manage TTL cleanly", () => {
+    const t0 = 1_700_000_000_000;
+    expect(shouldPersistAppsCache({ changed: true, lastSavedAt: t0, nowMs: t0 + 100 })).toBe(true);
+    expect(shouldPersistAppsCache({ changed: false, lastSavedAt: null, nowMs: t0 })).toBe(true);
+    expect(
+      shouldPersistAppsCache({
+        changed: false,
+        lastSavedAt: t0,
+        nowMs: t0 + APPS_CACHE_TOUCH_INTERVAL_MS - 1,
+      }),
+    ).toBe(false);
+    expect(
+      shouldPersistAppsCache({
+        changed: false,
+        lastSavedAt: t0,
+        nowMs: t0 + APPS_CACHE_TOUCH_INTERVAL_MS,
+      }),
+    ).toBe(true);
   });
 
   it("evicts and reports corrupt JSON or schema mismatch", () => {
@@ -163,35 +199,155 @@ describe("apps local cache", () => {
     storage.throwOnGet = true;
     storage.throwOnSet = true;
 
-    expect(loadAppsCache(storage)).toEqual({ status: "storage_error", apps: [], ageMs: null });
+    expect(loadAppsCache(storage)).toEqual({
+      status: "storage_error",
+      apps: [],
+      ageMs: null,
+      savedAt: null,
+    });
     expect(saveAppsCache(storage, [makeApp({})])).toBe(false);
     expect(loadAppsCache(null).status).toBe("storage_error");
     expect(saveAppsCache(null, [makeApp({})])).toBe(false);
   });
 
-  it("merges WebAPK summaries and checks equivalence accurately", () => {
-    const base = [
+  it("carries over cached WebAPK summaries only for still-installed apps", () => {
+    const cachedApps = [
       makeApp({
-        packageName: "org.chromium.webapk.a",
-        componentName: "org.chromium.webapk.a/.Main",
-        label: "WebApp",
+        packageName: "org.chromium.webapk.keep",
+        componentName: "org.chromium.webapk.keep/.Main",
+        label: "Keep",
         isWebApk: true,
+        webApk: { startUrl: "https://keep.example.com/" },
       }),
       makeApp({
-        packageName: "com.android.settings",
-        componentName: "com.android.settings/.Settings",
-        label: "設定",
+        packageName: "org.chromium.webapk.removed",
+        componentName: "org.chromium.webapk.removed/.Main",
+        label: "Removed",
+        isWebApk: true,
+        webApk: { startUrl: "https://removed.example.com/" },
+      }),
+    ];
+    const freshNative = [
+      makeApp({
+        packageName: "org.chromium.webapk.keep",
+        componentName: "org.chromium.webapk.keep/.Main",
+        label: "Keep",
+        isWebApk: true,
       }),
     ];
 
-    const merged = mergeWebApkSummariesIntoApps(base, {
-      "org.chromium.webapk.a": { startUrl: "https://app.example.com/" },
+    const carried = carryOverCachedWebApkSummaries(freshNative, cachedApps);
+    expect(carried).toHaveLength(1);
+    expect(carried[0].webApk?.startUrl).toBe("https://keep.example.com/");
+    expect(extractWebApkSummaryMap(carried)).toEqual({
+      "org.chromium.webapk.keep": { startUrl: "https://keep.example.com/" },
+    });
+  });
+
+  it("revalidates WebAPK summaries: replaces updated fields, clears deleted fields/empty metadata, and preserves on transient error", () => {
+    const apps = [
+      makeApp({
+        packageName: "org.chromium.webapk.updated",
+        componentName: "org.chromium.webapk.updated/.Main",
+        label: "Updated",
+        isWebApk: true,
+        webApk: {
+          startUrl: "https://old.example.com/",
+          scope: "https://old.example.com/",
+          themeColor: "#111111",
+        },
+      }),
+      makeApp({
+        packageName: "org.chromium.webapk.cleared",
+        componentName: "org.chromium.webapk.cleared/.Main",
+        label: "Cleared",
+        isWebApk: true,
+        webApk: { startUrl: "https://cleared.example.com/" },
+      }),
+      makeApp({
+        packageName: "org.chromium.webapk.missing",
+        componentName: "org.chromium.webapk.missing/.Main",
+        label: "Missing",
+        isWebApk: true,
+        webApk: { startUrl: "https://missing.example.com/" },
+      }),
+      makeApp({
+        packageName: "org.chromium.webapk.transient",
+        componentName: "org.chromium.webapk.transient/.Main",
+        label: "Transient",
+        isWebApk: true,
+        webApk: { startUrl: "https://keep-on-error.example.com/" },
+      }),
+    ];
+
+    const revalidated = applyWebApkSummaryRevalidation(apps, {
+      // themeColor was deleted and startUrl updated
+      "org.chromium.webapk.updated": {
+        status: "ok",
+        summary: {
+          startUrl: "https://new.example.com/",
+          scope: "https://new.example.com/",
+        },
+      },
+      // Valid fetch succeeded, but all WebAPK metadata fields were removed
+      "org.chromium.webapk.cleared": {
+        status: "ok",
+        summary: {},
+      },
+      // Package disappeared between getApps() and summary check
+      "org.chromium.webapk.missing": {
+        status: "not_found",
+      },
+      // Temporary lookup error should keep existing cached summary
+      "org.chromium.webapk.transient": {
+        status: "error",
+      },
     });
 
-    expect(areAppListsEquivalent(base, merged)).toBe(false);
-    expect(areAppListsEquivalent(merged, [...merged])).toBe(true);
-    expect(extractWebApkSummaryMap(merged)).toEqual({
-      "org.chromium.webapk.a": { startUrl: "https://app.example.com/" },
+    expect(areAppListsEquivalent(apps, revalidated)).toBe(false);
+    expect(revalidated[0].webApk).toEqual({
+      startUrl: "https://new.example.com/",
+      scope: "https://new.example.com/",
     });
+    expect(revalidated[0].webApk?.themeColor).toBeUndefined();
+    expect(revalidated[1].webApk).toBeUndefined();
+    expect(revalidated[2].webApk).toBeUndefined();
+    expect(revalidated[3].webApk).toEqual({
+      startUrl: "https://keep-on-error.example.com/",
+    });
+  });
+
+  it("replaces or removes stale WebAPK fields when getAppMetadata returns authoritative detail", () => {
+    const apps = [
+      makeApp({
+        packageName: "org.chromium.webapk.detail",
+        componentName: "org.chromium.webapk.detail/.Main",
+        label: "DetailApp",
+        isWebApk: true,
+        webApk: {
+          startUrl: "https://old.example.com/",
+          scope: "https://old.example.com/",
+          themeColor: "#222222",
+        },
+      }),
+    ];
+
+    const partialRemoved = applyAppMetadataDetailToApps(apps, {
+      packageName: "org.chromium.webapk.detail",
+      metadata: {},
+      webApk: {
+        startUrl: "https://updated.example.com/",
+      },
+    });
+    expect(partialRemoved[0].webApk).toEqual({ startUrl: "https://updated.example.com/" });
+    expect(partialRemoved[0].webApk?.scope).toBeUndefined();
+    expect(partialRemoved[0].webApk?.themeColor).toBeUndefined();
+
+    const allRemoved = applyAppMetadataDetailToApps(partialRemoved, {
+      packageName: "org.chromium.webapk.detail",
+      metadata: {},
+      webApk: { metadata: {} },
+    });
+    expect(allRemoved[0].webApk).toBeUndefined();
   });
 });

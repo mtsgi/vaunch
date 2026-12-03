@@ -1,9 +1,16 @@
-import type { LauncherApp, WebApkInfo, WebApkSummary } from "../plugins/launcher";
+import type {
+  AppMetadataResult,
+  LauncherApp,
+  WebApkInfo,
+  WebApkSummary,
+  WebApkSummaryEntry,
+} from "../plugins/launcher";
 import { sortApps } from "./logic";
 
 export const APPS_CACHE_STORAGE_KEY = "vaunch.apps.cache.v1";
 export const APPS_CACHE_VERSION = 1;
-export const APPS_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const APPS_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const APPS_CACHE_TOUCH_INTERVAL_MS = 60 * 60 * 1000;
 const MAX_FUTURE_CLOCK_SKEW_MS = 60 * 1000;
 
 export type CacheLoadStatus = "hit" | "miss" | "expired" | "corrupt" | "storage_error";
@@ -12,6 +19,7 @@ export interface CacheLoadResult {
   status: CacheLoadStatus;
   apps: LauncherApp[];
   ageMs: number | null;
+  savedAt: number | null;
 }
 
 interface StoredAppsCacheV1 {
@@ -35,7 +43,7 @@ function sanitizeOptionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-function sanitizeWebApkSummary(raw: unknown): WebApkInfo | undefined {
+export function sanitizeWebApkSummary(raw: unknown): WebApkInfo | undefined {
   if (typeof raw !== "object" || raw === null) {
     return undefined;
   }
@@ -51,6 +59,28 @@ function sanitizeWebApkSummary(raw: unknown): WebApkInfo | undefined {
   if (scope !== undefined) summary.scope = scope;
   if (themeColor !== undefined) summary.themeColor = themeColor;
   return summary;
+}
+
+function withReplacedWebApk(app: LauncherApp, summary: WebApkInfo | undefined): LauncherApp {
+  if (summary === undefined) {
+    if (app.webApk === undefined) {
+      return app;
+    }
+    const { webApk: _removed, ...rest } = app;
+    return rest;
+  }
+  if (
+    app.webApk?.startUrl === summary.startUrl &&
+    app.webApk?.scope === summary.scope &&
+    app.webApk?.themeColor === summary.themeColor &&
+    app.webApk?.metadata === undefined
+  ) {
+    return app;
+  }
+  return {
+    ...app,
+    webApk: summary,
+  };
 }
 
 /**
@@ -129,18 +159,18 @@ function tryRemoveCache(storage: Storage): void {
 
 export function loadAppsCache(storage: Storage | null, nowMs = Date.now()): CacheLoadResult {
   if (!storage) {
-    return { status: "storage_error", apps: [], ageMs: null };
+    return { status: "storage_error", apps: [], ageMs: null, savedAt: null };
   }
 
   let rawText: string | null;
   try {
     rawText = storage.getItem(APPS_CACHE_STORAGE_KEY);
   } catch {
-    return { status: "storage_error", apps: [], ageMs: null };
+    return { status: "storage_error", apps: [], ageMs: null, savedAt: null };
   }
 
   if (rawText === null) {
-    return { status: "miss", apps: [], ageMs: null };
+    return { status: "miss", apps: [], ageMs: null, savedAt: null };
   }
 
   let parsed: unknown;
@@ -148,12 +178,12 @@ export function loadAppsCache(storage: Storage | null, nowMs = Date.now()): Cach
     parsed = JSON.parse(rawText);
   } catch {
     tryRemoveCache(storage);
-    return { status: "corrupt", apps: [], ageMs: null };
+    return { status: "corrupt", apps: [], ageMs: null, savedAt: null };
   }
 
   if (typeof parsed !== "object" || parsed === null) {
     tryRemoveCache(storage);
-    return { status: "corrupt", apps: [], ageMs: null };
+    return { status: "corrupt", apps: [], ageMs: null, savedAt: null };
   }
 
   const envelope = parsed as Partial<StoredAppsCacheV1>;
@@ -164,13 +194,18 @@ export function loadAppsCache(storage: Storage | null, nowMs = Date.now()): Cach
     !Array.isArray(envelope.apps)
   ) {
     tryRemoveCache(storage);
-    return { status: "corrupt", apps: [], ageMs: null };
+    return { status: "corrupt", apps: [], ageMs: null, savedAt: null };
   }
 
   const ageMs = nowMs - envelope.savedAt;
   if (ageMs > APPS_CACHE_MAX_AGE_MS || ageMs < -MAX_FUTURE_CLOCK_SKEW_MS) {
     tryRemoveCache(storage);
-    return { status: "expired", apps: [], ageMs: Math.max(0, Math.round(ageMs)) };
+    return {
+      status: "expired",
+      apps: [],
+      ageMs: Math.max(0, Math.round(ageMs)),
+      savedAt: null,
+    };
   }
 
   const validated: LauncherApp[] = [];
@@ -178,7 +213,7 @@ export function loadAppsCache(storage: Storage | null, nowMs = Date.now()): Cach
     const app = validateCachedApp(item);
     if (!app) {
       tryRemoveCache(storage);
-      return { status: "corrupt", apps: [], ageMs: null };
+      return { status: "corrupt", apps: [], ageMs: null, savedAt: null };
     }
     validated.push(app);
   }
@@ -187,6 +222,7 @@ export function loadAppsCache(storage: Storage | null, nowMs = Date.now()): Cach
     status: "hit",
     apps: sortApps(validated),
     ageMs: Math.max(0, Math.round(ageMs)),
+    savedAt: envelope.savedAt,
   };
 }
 
@@ -213,6 +249,24 @@ export function saveAppsCache(
   }
 }
 
+export function shouldPersistAppsCache(options: {
+  changed: boolean;
+  lastSavedAt: number | null;
+  nowMs?: number;
+  touchIntervalMs?: number;
+}): boolean {
+  const {
+    changed,
+    lastSavedAt,
+    nowMs = Date.now(),
+    touchIntervalMs = APPS_CACHE_TOUCH_INTERVAL_MS,
+  } = options;
+  if (changed || lastSavedAt === null) {
+    return true;
+  }
+  return nowMs - lastSavedAt >= touchIntervalMs;
+}
+
 export function extractWebApkSummaryMap(
   apps: readonly LauncherApp[],
 ): Record<string, WebApkSummary> {
@@ -229,26 +283,66 @@ export function extractWebApkSummaryMap(
   return summaries;
 }
 
-export function mergeWebApkSummariesIntoApps(
+/**
+ * getApps() 直後（WebAPK 再検証完了前）に、依然インストールされている WebAPK の既知サマリを一時引き継ぎする。
+ * 削除されたアプリは freshApps に含まれないため自動的に除外される。
+ */
+export function carryOverCachedWebApkSummaries(
+  freshApps: readonly LauncherApp[],
+  previousApps: readonly LauncherApp[],
+): LauncherApp[] {
+  const known = extractWebApkSummaryMap(previousApps);
+  return freshApps.map((app) => {
+    if (!app.isWebApk) {
+      return app;
+    }
+    const existing = known[app.packageName];
+    if (!existing) {
+      return app;
+    }
+    return withReplacedWebApk(app, existing);
+  });
+}
+
+/**
+ * WebAPK 概要再検証の応答をアプリ一覧へ反映する。
+ * - status="ok": 取得結果で完全置換（削除されたフィールドや空メタデータは確実に消去）
+ * - status="not_found": パッケージ不在として既存 webApk サマリを消去
+ * - status="error": 一時失敗として既存キャッシュ値を保持
+ */
+export function applyWebApkSummaryRevalidation(
   apps: readonly LauncherApp[],
-  summaries: Readonly<Record<string, WebApkSummary>>,
+  entries: Readonly<Record<string, WebApkSummaryEntry>>,
 ): LauncherApp[] {
   return apps.map((app) => {
     if (!app.isWebApk) {
       return app;
     }
-    const summary = summaries[app.packageName];
-    if (!summary) {
+    const entry = entries[app.packageName];
+    if (!entry || entry.status === "error") {
       return app;
     }
-    const merged: WebApkInfo = {
-      ...app.webApk,
-      ...summary,
-    };
-    return {
-      ...app,
-      webApk: merged,
-    };
+    if (entry.status === "not_found") {
+      return withReplacedWebApk(app, undefined);
+    }
+    const authoritative = sanitizeWebApkSummary(entry.summary);
+    return withReplacedWebApk(app, authoritative);
+  });
+}
+
+/**
+ * 個別詳細取得 (getAppMetadata) 成功時の WebAPK サマリで対象アプリを完全置換する。
+ */
+export function applyAppMetadataDetailToApps(
+  apps: readonly LauncherApp[],
+  detail: AppMetadataResult,
+): LauncherApp[] {
+  return apps.map((app) => {
+    if (!app.isWebApk || app.packageName !== detail.packageName) {
+      return app;
+    }
+    const authoritative = sanitizeWebApkSummary(detail.webApk);
+    return withReplacedWebApk(app, authoritative);
   });
 }
 

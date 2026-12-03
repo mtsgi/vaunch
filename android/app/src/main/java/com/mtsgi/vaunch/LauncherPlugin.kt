@@ -22,6 +22,7 @@ class LauncherPlugin : Plugin() {
     @PluginMethod
     fun getApps(call: PluginCall) {
         val forceRefresh = call.getBoolean("forceRefresh", false) ?: false
+        val startedAt = SystemClock.elapsedRealtime()
         LauncherAppRepository.getApps(
             context = context,
             forceRefresh = forceRefresh,
@@ -47,14 +48,19 @@ class LauncherPlugin : Plugin() {
                 call.resolve(result)
             },
             onError = { e ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
                 PerfTracker.log(
                     "native.getAppsFailed",
-                    fields = arrayOf("error" to e.javaClass.simpleName),
+                    fields = arrayOf(
+                        "error" to e.javaClass.simpleName,
+                        "elapsedMs" to elapsedMs,
+                    ),
                 )
+                // Capacitor PluginCall.reject(msg, code, ex) は ex の詳細を Logcat へ出力するため、
+                // 機微情報保護のため例外クラス名のみを返却する
                 call.reject(
-                    "Failed to enumerate launchable apps: ${e.message ?: e.javaClass.simpleName}",
+                    "Failed to enumerate launchable apps (${e.javaClass.simpleName}).",
                     "QUERY_FAILED",
-                    e,
                 )
             },
         )
@@ -68,6 +74,7 @@ class LauncherPlugin : Plugin() {
             return
         }
 
+        val startedAt = SystemClock.elapsedRealtime()
         LauncherAppRepository.inspectPackageMetadata(
             context = context,
             packageName = packageName,
@@ -91,14 +98,17 @@ class LauncherPlugin : Plugin() {
                 call.resolve(result)
             },
             onError = { e ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
                 PerfTracker.log(
                     "native.getAppMetadataFailed",
-                    fields = arrayOf("error" to e.javaClass.simpleName),
+                    fields = arrayOf(
+                        "error" to e.javaClass.simpleName,
+                        "elapsedMs" to elapsedMs,
+                    ),
                 )
                 call.reject(
-                    "Failed to inspect package metadata: ${e.message ?: e.javaClass.simpleName}",
+                    "Failed to inspect package metadata (${e.javaClass.simpleName}).",
                     "METADATA_FAILED",
-                    e,
                 )
             },
         )
@@ -117,6 +127,7 @@ class LauncherPlugin : Plugin() {
             }
         }
 
+        val startedAt = SystemClock.elapsedRealtime()
         LauncherAppRepository.getWebApkSummaries(
             context = context,
             packageNames = packageNames,
@@ -125,24 +136,29 @@ class LauncherPlugin : Plugin() {
                     "native.webApkSummaries",
                     fields = arrayOf(
                         "requested" to outcome.requestedCount,
-                        "resolved" to outcome.resolvedCount,
+                        "okCount" to outcome.okCount,
+                        "notFoundCount" to outcome.notFoundCount,
+                        "errorCount" to outcome.errorCount,
                         "elapsedMs" to outcome.elapsedMs,
                     ),
                 )
                 val result = JSObject().apply {
-                    put("summaries", outcome.summaries)
+                    put("entries", outcome.entries)
                 }
                 call.resolve(result)
             },
             onError = { e ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
                 PerfTracker.log(
                     "native.webApkSummariesFailed",
-                    fields = arrayOf("error" to e.javaClass.simpleName),
+                    fields = arrayOf(
+                        "error" to e.javaClass.simpleName,
+                        "elapsedMs" to elapsedMs,
+                    ),
                 )
                 call.reject(
-                    "Failed to inspect WebAPK summaries: ${e.message ?: e.javaClass.simpleName}",
+                    "Failed to inspect WebAPK summaries (${e.javaClass.simpleName}).",
                     "WEBAPK_SUMMARY_FAILED",
-                    e,
                 )
             },
         )
@@ -196,7 +212,7 @@ class LauncherPlugin : Plugin() {
 
         val component = ComponentName.unflattenFromString(rawComponent)
         if (component == null) {
-            call.reject("Invalid componentName: $rawComponent", "INVALID_COMPONENT")
+            call.reject("Invalid componentName.", "INVALID_COMPONENT")
             return
         }
 
@@ -208,11 +224,17 @@ class LauncherPlugin : Plugin() {
 
         val startedAt = SystemClock.elapsedRealtime()
         val userHandle = Process.myUserHandle()
+        val isWebApk = PerfDiagnostics.isLikelyWebApkPackage(component.packageName)
         try {
             val candidates = launcherApps.getActivityList(component.packageName, userHandle)
             val exists = candidates.any { it.componentName == component }
             if (!exists) {
-                call.reject("Target app component was not found: $rawComponent", "APP_NOT_FOUND")
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                PerfTracker.log(
+                    "native.launchApp",
+                    fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "APP_NOT_FOUND", "elapsedMs" to elapsedMs),
+                )
+                call.reject("Target app component was not found.", "APP_NOT_FOUND")
                 return
             }
 
@@ -222,23 +244,39 @@ class LauncherPlugin : Plugin() {
                 "native.launchApp",
                 fields = arrayOf(
                     "ok" to true,
-                    "isWebApk" to PerfDiagnostics.isLikelyWebApkPackage(component.packageName),
+                    "isWebApk" to isWebApk,
                     "elapsedMs" to elapsedMs,
                 ),
             )
             call.resolve()
         } catch (e: ActivityNotFoundException) {
-            PerfTracker.log("native.launchApp", fields = arrayOf("ok" to false, "code" to "APP_NOT_FOUND"))
-            call.reject("Activity not found: ${e.message ?: rawComponent}", "APP_NOT_FOUND", e)
+            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            PerfTracker.log(
+                "native.launchApp",
+                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "APP_NOT_FOUND", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
+            )
+            call.reject("Activity not found (${e.javaClass.simpleName}).", "APP_NOT_FOUND")
         } catch (e: SecurityException) {
-            PerfTracker.log("native.launchApp", fields = arrayOf("ok" to false, "code" to "SECURITY_ERROR"))
-            call.reject("Permission denied to start app: ${e.message ?: rawComponent}", "SECURITY_ERROR", e)
+            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            PerfTracker.log(
+                "native.launchApp",
+                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "SECURITY_ERROR", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
+            )
+            call.reject("Permission denied to start app (${e.javaClass.simpleName}).", "SECURITY_ERROR")
         } catch (e: IllegalArgumentException) {
-            PerfTracker.log("native.launchApp", fields = arrayOf("ok" to false, "code" to "INVALID_COMPONENT"))
-            call.reject("Invalid launch component: ${e.message ?: rawComponent}", "INVALID_COMPONENT", e)
+            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            PerfTracker.log(
+                "native.launchApp",
+                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "INVALID_COMPONENT", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
+            )
+            call.reject("Invalid launch component (${e.javaClass.simpleName}).", "INVALID_COMPONENT")
         } catch (e: Exception) {
-            PerfTracker.log("native.launchApp", fields = arrayOf("ok" to false, "code" to "LAUNCH_FAILED"))
-            call.reject("Failed to start app: ${e.message ?: e.javaClass.simpleName}", "LAUNCH_FAILED", e)
+            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            PerfTracker.log(
+                "native.launchApp",
+                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "LAUNCH_FAILED", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
+            )
+            call.reject("Failed to start app (${e.javaClass.simpleName}).", "LAUNCH_FAILED")
         }
     }
 
@@ -250,10 +288,13 @@ class LauncherPlugin : Plugin() {
             }
             call.resolve(result)
         } catch (e: Exception) {
+            PerfTracker.log(
+                "native.isDefaultHomeFailed",
+                fields = arrayOf("error" to e.javaClass.simpleName),
+            )
             call.reject(
-                "Failed to check default home status: ${e.message ?: e.javaClass.simpleName}",
+                "Failed to check default home status (${e.javaClass.simpleName}).",
                 "CHECK_HOME_FAILED",
-                e,
             )
         }
     }
@@ -280,10 +321,13 @@ class LauncherPlugin : Plugin() {
             val intent = roleManager.createRequestRoleIntent(RoleManager.ROLE_HOME)
             startActivityForResult(call, intent, "handleHomeRoleResult")
         } catch (e: Exception) {
+            PerfTracker.log(
+                "native.requestDefaultHomeFailed",
+                fields = arrayOf("error" to e.javaClass.simpleName),
+            )
             call.reject(
-                "Failed to launch home role request: ${e.message ?: e.javaClass.simpleName}",
+                "Failed to launch home role request (${e.javaClass.simpleName}).",
                 "ROLE_REQUEST_FAILED",
-                e,
             )
         }
     }

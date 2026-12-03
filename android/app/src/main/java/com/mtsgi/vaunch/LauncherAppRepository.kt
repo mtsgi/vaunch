@@ -24,6 +24,7 @@ import java.util.concurrent.Future
  *   IPC を排除して起動時間とメモリ/ブリッジ転送量を削減する。
  * - MainActivity.onCreate() から WebView 初期化と並列で prefetch() を開始し、初回 getApps() の待ち時間を短縮する。
  * - 通常復帰 (onResume/onNewIntent) では prefetch を実行しない。
+ * - 診断ログ (VaunchPerf / VaunchWebApk) には機微なパッケージ名・URL・メタデータ値・例外メッセージを出力しない。
  */
 object LauncherAppRepository {
     private const val PREFETCH_FRESH_WINDOW_MS = 5_000L
@@ -73,9 +74,11 @@ object LauncherAppRepository {
     )
 
     data class WebApkSummariesOutcome(
-        val summaries: JSObject,
+        val entries: JSObject,
         val requestedCount: Int,
-        val resolvedCount: Int,
+        val okCount: Int,
+        val notFoundCount: Int,
+        val errorCount: Int,
         val elapsedMs: Long,
     )
 
@@ -223,22 +226,26 @@ object LauncherAppRepository {
         val appContext = context.applicationContext
         worker.execute {
             val startedAt = SystemClock.elapsedRealtime()
+            val isWebApk = PerfDiagnostics.isLikelyWebApkPackage(packageName)
             try {
                 val packageManager = appContext.packageManager
-                val isWebApk = PerfDiagnostics.isLikelyWebApkPackage(packageName)
                 val metadataObj = JSObject()
                 val webApkObj = if (isWebApk) JSObject() else null
                 var entryCount = 0
+                var hasStartUrl = false
+                var hasScope = false
+                var hasThemeColor = false
 
                 val appInfo = getApplicationInfoWithMetadata(packageManager, packageName)
                 val metaData: Bundle? = appInfo.metaData
+                val status: String
                 if (metaData == null || metaData.isEmpty) {
+                    status = "empty"
                     if (isWebApk) {
-                        Log.i(PerfTracker.WEBAPK_TAG, "package=$packageName metadata=empty")
                         webApkObj?.put("metadata", metadataObj)
                     }
                 } else {
-                    val keySummaries = if (isWebApk) mutableListOf<String>() else null
+                    status = "ok"
                     for (key in metaData.keySet().sorted()) {
                         @Suppress("DEPRECATION")
                         val rawValue = metaData.get(key)
@@ -256,13 +263,16 @@ object LauncherAppRepository {
                         }
                         metadataObj.put(key, entryObj)
                         entryCount += 1
-                        keySummaries?.add("$key($typeName)=$valueStr")
                     }
 
                     if (isWebApk && webApkObj != null) {
                         val startUrl = readMetadataString(metaData, META_KEY_START_URL)
                         val scope = readMetadataString(metaData, META_KEY_SCOPE)
                         val themeColor = readMetadataString(metaData, META_KEY_THEME_COLOR)
+
+                        hasStartUrl = startUrl != null
+                        hasScope = scope != null
+                        hasThemeColor = themeColor != null
 
                         if (startUrl != null) {
                             webApkObj.put("startUrl", startUrl)
@@ -274,15 +284,24 @@ object LauncherAppRepository {
                             webApkObj.put("themeColor", themeColor)
                         }
                         webApkObj.put("metadata", metadataObj)
-
-                        Log.i(
-                            PerfTracker.WEBAPK_TAG,
-                            "package=$packageName count=${keySummaries?.size ?: 0} startUrl=$startUrl scope=$scope themeColor=$themeColor entries=[${keySummaries?.joinToString("; ") ?: ""}]",
-                        )
                     }
                 }
 
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                if (isWebApk) {
+                    Log.i(
+                        PerfTracker.WEBAPK_TAG,
+                        PerfDiagnostics.formatWebApkInspectionLog(
+                            status = status,
+                            entryCount = entryCount,
+                            hasStartUrl = hasStartUrl,
+                            hasScope = hasScope,
+                            hasThemeColor = hasThemeColor,
+                            elapsedMs = elapsedMs,
+                        ),
+                    )
+                }
+
                 onSuccess(
                     PackageMetadataResult(
                         packageName = packageName,
@@ -294,8 +313,20 @@ object LauncherAppRepository {
                     ),
                 )
             } catch (e: Exception) {
-                if (PerfDiagnostics.isLikelyWebApkPackage(packageName)) {
-                    Log.w(PerfTracker.WEBAPK_TAG, "package=$packageName metadata_error=${e.javaClass.simpleName}: ${e.message}")
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                if (isWebApk) {
+                    Log.w(
+                        PerfTracker.WEBAPK_TAG,
+                        PerfDiagnostics.formatWebApkInspectionLog(
+                            status = "error",
+                            entryCount = 0,
+                            hasStartUrl = false,
+                            hasScope = false,
+                            hasThemeColor = false,
+                            elapsedMs = elapsedMs,
+                            errorType = e.javaClass.simpleName,
+                        ),
+                    )
                 }
                 onError(e)
             }
@@ -303,7 +334,9 @@ object LauncherAppRepository {
     }
 
     /**
-     * WebAPK パッケージのみを対象に startUrl / scope / themeColor の軽量サマリを遅延取得する。
+     * WebAPK パッケージのみを対象に startUrl / scope / themeColor の軽量サマリを遅延再検証する。
+     * 一時エラー (status=error) と正常な空メタデータ (status=ok, summary={})、パッケージ不在 (status=not_found) を
+     * 明確に区別して返す。
      */
     fun getWebApkSummaries(
         context: Context,
@@ -323,37 +356,56 @@ object LauncherAppRepository {
             val startedAt = SystemClock.elapsedRealtime()
             try {
                 val packageManager = appContext.packageManager
-                val summariesObj = JSObject()
-                var resolvedCount = 0
+                val entriesObj = JSObject()
+                var okCount = 0
+                var notFoundCount = 0
+                var errorCount = 0
 
                 for (pkg in targets) {
                     try {
                         val appInfo = getApplicationInfoWithMetadata(packageManager, pkg)
-                        val metaData = appInfo.metaData ?: continue
-                        val startUrl = readMetadataString(metaData, META_KEY_START_URL)
-                        val scope = readMetadataString(metaData, META_KEY_SCOPE)
-                        val themeColor = readMetadataString(metaData, META_KEY_THEME_COLOR)
-
-                        if (startUrl != null || scope != null || themeColor != null) {
-                            val summary = JSObject().apply {
-                                if (startUrl != null) put("startUrl", startUrl)
-                                if (scope != null) put("scope", scope)
-                                if (themeColor != null) put("themeColor", themeColor)
-                            }
-                            summariesObj.put(pkg, summary)
-                            resolvedCount += 1
+                        val metaData = appInfo.metaData
+                        val summary = JSObject()
+                        if (metaData != null) {
+                            readMetadataString(metaData, META_KEY_START_URL)?.let { summary.put("startUrl", it) }
+                            readMetadataString(metaData, META_KEY_SCOPE)?.let { summary.put("scope", it) }
+                            readMetadataString(metaData, META_KEY_THEME_COLOR)?.let { summary.put("themeColor", it) }
                         }
+                        entriesObj.put(
+                            pkg,
+                            JSObject().apply {
+                                put("status", "ok")
+                                put("summary", summary)
+                            },
+                        )
+                        okCount += 1
+                    } catch (_: PackageManager.NameNotFoundException) {
+                        entriesObj.put(
+                            pkg,
+                            JSObject().apply {
+                                put("status", "not_found")
+                            },
+                        )
+                        notFoundCount += 1
                     } catch (_: Exception) {
-                        // 個別パッケージの失敗で全体取得を止めない
+                        entriesObj.put(
+                            pkg,
+                            JSObject().apply {
+                                put("status", "error")
+                            },
+                        )
+                        errorCount += 1
                     }
                 }
 
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
                 onSuccess(
                     WebApkSummariesOutcome(
-                        summaries = summariesObj,
+                        entries = entriesObj,
                         requestedCount = targets.size,
-                        resolvedCount = resolvedCount,
+                        okCount = okCount,
+                        notFoundCount = notFoundCount,
+                        errorCount = errorCount,
                         elapsedMs = elapsedMs,
                     ),
                 )

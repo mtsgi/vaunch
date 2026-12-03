@@ -10,6 +10,7 @@ import android.os.Build
 class VaunchApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        PerfTracker.initCrashStore(applicationContext)
         PerfTracker.onProcessCreate()
         scheduleHistoricalExitLog()
     }

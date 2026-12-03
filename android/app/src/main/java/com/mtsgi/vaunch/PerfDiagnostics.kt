@@ -3,47 +3,102 @@ package com.mtsgi.vaunch
 import java.util.Locale
 
 enum class RendererRecoveryDecision {
-    ALLOW,
-    ABORT_CRASH_LOOP,
+    AUTO_RECOVER,
+    SHOW_FALLBACK_UI,
+}
+
+interface CrashTimestampStore {
+    fun loadTimestamps(): List<Long>
+    fun saveTimestamps(timestamps: List<Long>)
+    fun clear()
 }
 
 /**
  * WebView レンダラー終了時の復旧可否を判定するガード。
- * OS によるメモリ回収 (!didCrash) は毎回復旧を許可し、クラッシュ (didCrash) が短時間に連続した場合のみ
- * 無限ループを防ぐため復旧を打ち切る。
+ *
+ * - OS によるメモリ回収 (!didCrash) はクラッシュ回数へ計上せず、常に自動復旧 (AUTO_RECOVER) を許可する。
+ * - レンダラー自体のクラッシュ (didCrash) は任意永続ストア (CrashTimestampStore) を通じてプロセスをまたいで
+ *   直近ウィンドウ内の発生回数を追跡し、上限超過時はプロセスを殺さずネイティブフォールバック UI
+ *   (SHOW_FALLBACK_UI) へ切り替える。
+ * - elapsedRealtime() ベースのため、端末再起動等で現在時刻が保存時刻より小さくなった履歴は自動破棄する。
  */
 class RendererRecoveryGuard(
-    private val maxCrashesInWindow: Int = 2,
-    private val windowMs: Long = 30_000L,
+    private val maxAutoRecoverCrashes: Int = 2,
+    private val windowMs: Long = 60_000L,
+    private val store: CrashTimestampStore? = null,
 ) {
-    private val recentCrashTimestamps = ArrayDeque<Long>()
+    private val inMemoryTimestamps = ArrayDeque<Long>()
 
     @Synchronized
-    fun recordAndDecide(didCrash: Boolean, nowMs: Long): RendererRecoveryDecision {
+    fun recordAndDecide(didCrash: Boolean, nowElapsedMs: Long): RendererRecoveryDecision {
         if (!didCrash) {
-            return RendererRecoveryDecision.ALLOW
+            return RendererRecoveryDecision.AUTO_RECOVER
         }
 
-        val cutoff = nowMs - windowMs
-        while (recentCrashTimestamps.isNotEmpty() && recentCrashTimestamps.first() < cutoff) {
-            recentCrashTimestamps.removeFirst()
-        }
+        val pruned = loadPrunedTimestamps(nowElapsedMs)
+        pruned.add(nowElapsedMs)
+        persistTimestamps(pruned)
 
-        if (recentCrashTimestamps.size >= maxCrashesInWindow) {
-            return RendererRecoveryDecision.ABORT_CRASH_LOOP
+        return if (pruned.size > maxAutoRecoverCrashes) {
+            RendererRecoveryDecision.SHOW_FALLBACK_UI
+        } else {
+            RendererRecoveryDecision.AUTO_RECOVER
         }
-
-        recentCrashTimestamps.addLast(nowMs)
-        return RendererRecoveryDecision.ALLOW
     }
 
     @Synchronized
-    fun recentCrashCount(nowMs: Long): Int {
-        val cutoff = nowMs - windowMs
-        while (recentCrashTimestamps.isNotEmpty() && recentCrashTimestamps.first() < cutoff) {
-            recentCrashTimestamps.removeFirst()
+    fun isCrashLoopLocked(nowElapsedMs: Long): Boolean {
+        val pruned = loadPrunedTimestamps(nowElapsedMs)
+        return pruned.size > maxAutoRecoverCrashes
+    }
+
+    @Synchronized
+    fun recentCrashCount(nowElapsedMs: Long): Int {
+        return loadPrunedTimestamps(nowElapsedMs).size
+    }
+
+    @Synchronized
+    fun clearHistory() {
+        inMemoryTimestamps.clear()
+        store?.clear()
+    }
+
+    private fun loadPrunedTimestamps(nowElapsedMs: Long): MutableList<Long> {
+        val raw = store?.loadTimestamps() ?: inMemoryTimestamps.toList()
+        val cutoff = nowElapsedMs - windowMs
+        val valid = mutableListOf<Long>()
+        var changed = false
+
+        for (ts in raw) {
+            if (ts in cutoff..nowElapsedMs) {
+                valid.add(ts)
+            } else {
+                changed = true
+            }
         }
-        return recentCrashTimestamps.size
+
+        if (changed) {
+            persistTimestamps(valid)
+        } else if (store != null) {
+            inMemoryTimestamps.clear()
+            inMemoryTimestamps.addAll(valid)
+        }
+        return valid
+    }
+
+    private fun persistTimestamps(timestamps: List<Long>) {
+        val bounded = if (timestamps.size > MAX_STORED_TIMESTAMPS) {
+            timestamps.takeLast(MAX_STORED_TIMESTAMPS)
+        } else {
+            timestamps
+        }
+        inMemoryTimestamps.clear()
+        inMemoryTimestamps.addAll(bounded)
+        store?.saveTimestamps(bounded)
+    }
+
+    companion object {
+        private const val MAX_STORED_TIMESTAMPS = 10
     }
 }
 
@@ -161,6 +216,45 @@ object PerfDiagnostics {
             2 -> "IMPORTANT"
             else -> "PRIORITY_$priority"
         }
+    }
+
+    /**
+     * VaunchWebApk 診断ログ用フォーマッタ。
+     * パッケージ名・URL・メタデータ値・例外メッセージは含めず、状態・件数・有無・所要時間・例外クラスのみ出力する。
+     */
+    fun formatWebApkInspectionLog(
+        status: String,
+        entryCount: Int,
+        hasStartUrl: Boolean,
+        hasScope: Boolean,
+        hasThemeColor: Boolean,
+        elapsedMs: Long,
+        errorType: String? = null,
+    ): String {
+        val sb = StringBuilder(128)
+        sb.append("status=").append(sanitizeToken(status))
+        sb.append(" count=").append(entryCount)
+        sb.append(" hasStartUrl=").append(hasStartUrl)
+        sb.append(" hasScope=").append(hasScope)
+        sb.append(" hasThemeColor=").append(hasThemeColor)
+        sb.append(" elapsedMs=").append(elapsedMs.coerceAtLeast(0L))
+        if (!errorType.isNullOrBlank()) {
+            sb.append(" error=").append(sanitizeToken(errorType))
+        }
+        return sb.toString()
+    }
+
+    fun encodeCrashTimestamps(timestamps: List<Long>): String {
+        return timestamps.filter { it >= 0L }.joinToString(",")
+    }
+
+    fun decodeCrashTimestamps(raw: String?): List<Long> {
+        if (raw.isNullOrBlank()) {
+            return emptyList()
+        }
+        return raw
+            .split(',')
+            .mapNotNull { token -> token.trim().toLongOrNull()?.takeIf { it >= 0L } }
     }
 
     /**

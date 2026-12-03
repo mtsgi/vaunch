@@ -1,11 +1,34 @@
 package com.mtsgi.vaunch
 
+import android.content.Context
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.webkit.WebView
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+
+private class SharedPrefsCrashTimestampStore(context: Context) : CrashTimestampStore {
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    override fun loadTimestamps(): List<Long> {
+        return PerfDiagnostics.decodeCrashTimestamps(prefs.getString(KEY_CRASH_TIMESTAMPS, null))
+    }
+
+    override fun saveTimestamps(timestamps: List<Long>) {
+        // クラッシュ直後のプロセス終了でも履歴が残るよう同期 commit を行う（クラッシュ発生時のみ呼ばれる）
+        prefs.edit().putString(KEY_CRASH_TIMESTAMPS, PerfDiagnostics.encodeCrashTimestamps(timestamps)).commit()
+    }
+
+    override fun clear() {
+        prefs.edit().remove(KEY_CRASH_TIMESTAMPS).commit()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "vaunch_renderer_recovery"
+        private const val KEY_CRASH_TIMESTAMPS = "renderer_crash_elapsed_ms"
+    }
+}
 
 /**
  * プロセス・Activity・WebView・JS/Vue を横断して単一タグ (VaunchPerf) に構造化ログを集約する。
@@ -23,7 +46,13 @@ object PerfTracker {
     private val activeActivities = AtomicInteger(0)
     private val webViewSeq = AtomicInteger(0)
 
-    private val rendererRecoveryGuard = RendererRecoveryGuard()
+    private val crashGuardLock = Any()
+
+    @Volatile
+    private var rendererRecoveryGuard: RendererRecoveryGuard = RendererRecoveryGuard()
+
+    @Volatile
+    private var crashStoreInitialized: Boolean = false
 
     @Volatile
     var currentActivityId: String = "-"
@@ -62,6 +91,21 @@ object PerfTracker {
         val lastDestroyConfigChange: Boolean?,
         val lastDestroyAgeMs: Long?,
     )
+
+    fun initCrashStore(context: Context) {
+        if (crashStoreInitialized) {
+            return
+        }
+        synchronized(crashGuardLock) {
+            if (crashStoreInitialized) {
+                return
+            }
+            rendererRecoveryGuard = RendererRecoveryGuard(
+                store = SharedPrefsCrashTimestampStore(context.applicationContext),
+            )
+            crashStoreInitialized = true
+        }
+    }
 
     fun onProcessCreate() {
         log("process.onCreate", activityId = "-", webViewId = "-")
@@ -143,8 +187,16 @@ object PerfTracker {
         return rendererRecoveryGuard.recordAndDecide(didCrash, nowMs)
     }
 
+    fun isRendererCrashLoopLocked(nowMs: Long): Boolean {
+        return rendererRecoveryGuard.isCrashLoopLocked(nowMs)
+    }
+
     fun recentRendererCrashCount(nowMs: Long): Int {
         return rendererRecoveryGuard.recentCrashCount(nowMs)
+    }
+
+    fun clearRendererCrashHistory() {
+        rendererRecoveryGuard.clearHistory()
     }
 
     fun markPendingRecovery(reason: String, nowMs: Long) {

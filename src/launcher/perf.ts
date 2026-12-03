@@ -3,6 +3,8 @@ import { isAndroidNative, Launcher } from "../plugins/launcher";
 export type PerfFieldValue = string | number | boolean | null | undefined;
 export type PerfFields = Record<string, PerfFieldValue>;
 
+const SENSITIVE_URI_REGEX = /(?:https?|file|content|intent|capacitor|data|javascript):\/\/|data:/i;
+
 function generateShortId(): string {
   const cryptoApi = typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
   if (cryptoApi && typeof cryptoApi.getRandomValues === "function") {
@@ -33,6 +35,19 @@ export function getNavigationType(): string {
   return typeof first?.type === "string" && first.type.length > 0 ? first.type : "unknown";
 }
 
+export function sanitizePerfFieldValue(value: PerfFieldValue): string | number | boolean | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+  if (SENSITIVE_URI_REGEX.test(value)) {
+    return "[redacted]";
+  }
+  return value.replace(/\s+/g, "_").slice(0, 64);
+}
+
 export function formatPerfConsoleLine(
   event: string,
   jsBootId: string,
@@ -44,9 +59,10 @@ export function formatPerfConsoleLine(
     parts.push(`vueMount=${vueMountId}`);
   }
   if (fields) {
-    for (const [key, value] of Object.entries(fields)) {
-      if (value !== null && value !== undefined) {
-        parts.push(`${key}=${String(value)}`);
+    for (const [key, rawValue] of Object.entries(fields)) {
+      const safeValue = sanitizePerfFieldValue(rawValue);
+      if (safeValue !== null) {
+        parts.push(`${key}=${String(safeValue)}`);
       }
     }
   }
@@ -58,14 +74,25 @@ export function formatPerfConsoleLine(
  * アプリ名・パッケージ名・URL などの機微情報は含めないこと。
  */
 export function emitPerf(event: string, fields?: PerfFields, vueMountId?: number): void {
-  console.info(formatPerfConsoleLine(event, JS_BOOT_ID, vueMountId, fields));
+  let sanitizedFields: PerfFields | undefined;
+  if (fields) {
+    sanitizedFields = {};
+    for (const [key, value] of Object.entries(fields)) {
+      const safe = sanitizePerfFieldValue(value);
+      if (safe !== null) {
+        sanitizedFields[key] = safe;
+      }
+    }
+  }
+
+  console.info(formatPerfConsoleLine(event, JS_BOOT_ID, vueMountId, sanitizedFields));
 
   if (isAndroidNative()) {
     void Launcher.logPerfEvent({
       event,
       jsBootId: JS_BOOT_ID,
       vueMountId,
-      fields,
+      fields: sanitizedFields,
     }).catch(() => {
       // 診断ログ送信の失敗で本体動作を妨げない
     });
