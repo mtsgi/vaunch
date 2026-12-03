@@ -56,9 +56,9 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Build Android Debug APK
+      - name: Run Android unit tests and build Debug APK
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v7

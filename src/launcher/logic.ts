@@ -67,15 +67,17 @@ export function formatMetadataEntries(
     .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
 
-export function createSingleFlightRunner<T>(task: () => Promise<T>): () => Promise<T | null> {
+export function createSingleFlightRunner<T, A extends unknown[]>(
+  task: (...args: A) => Promise<T>,
+): (...args: A) => Promise<T | null> {
   let inFlight = false;
-  return async () => {
+  return async (...args: A) => {
     if (inFlight) {
       return null;
     }
     inFlight = true;
     try {
-      return await task();
+      return await task(...args);
     } finally {
       inFlight = false;
     }

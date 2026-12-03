@@ -4,110 +4,202 @@ import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
-import android.content.pm.ApplicationInfo
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.os.Build
-import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
-import android.util.Log
 import androidx.activity.result.ActivityResult
-import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
-import org.json.JSONObject
-import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 
 @CapacitorPlugin(name = "Launcher")
 class LauncherPlugin : Plugin() {
-    private val worker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "vaunch-launcher-worker").apply { isDaemon = true }
-    }
-
-    override fun handleOnDestroy() {
-        worker.shutdownNow()
-        super.handleOnDestroy()
-    }
-
     @PluginMethod
     fun getApps(call: PluginCall) {
-        worker.execute {
-            val startedAt = SystemClock.elapsedRealtime()
-            try {
-                val launcherApps = context.getSystemService(LauncherApps::class.java)
-                if (launcherApps == null) {
-                    call.reject("LauncherApps service is unavailable.", "SERVICE_UNAVAILABLE")
-                    return@execute
-                }
-
-                val selfPackage = context.packageName
-                val userHandle = Process.myUserHandle()
-                val activityList = launcherApps.getActivityList(null, userHandle)
-                val packageManager = context.packageManager
-
-                val appsArray = JSArray()
-                var webApkCount = 0
-
-                for (info in activityList) {
-                    val pkg = info.applicationInfo.packageName
-                    if (pkg == selfPackage) {
-                        continue
-                    }
-
-                    val componentName = info.componentName.flattenToString()
-                    val label = info.label?.toString()?.takeIf { it.isNotBlank() } ?: pkg
-                    val isWebApk = isLikelyWebApkPackage(pkg)
-                    val isSystemApp = (info.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                    val targetSdkVersion = info.applicationInfo.targetSdkVersion
-
-                    val inspected = inspectPackageMetadata(packageManager, pkg, isWebApk)
-
-                    val appObj = JSObject().apply {
-                        put("packageName", pkg)
-                        put("componentName", componentName)
-                        put("label", label)
-                        // 本 PoC ではアイコン抽出・表示を省略する
-                        put("icon", JSONObject.NULL)
-                        put("isWebApk", isWebApk)
-                        put("isSystemApp", isSystemApp)
-                        put("targetSdkVersion", targetSdkVersion)
-                        put("metadata", inspected.metadata)
-                    }
-
-                    if (isWebApk) {
-                        webApkCount += 1
-                        appObj.put("webApk", inspected.webApk)
-                    }
-
-                    appsArray.put(appObj)
-                }
-
-                val elapsedMs = SystemClock.elapsedRealtime() - startedAt
-                Log.i(
-                    PERF_TAG,
-                    "native getApps count=${appsArray.length()} webApkCount=$webApkCount elapsedMs=$elapsedMs",
+        val forceRefresh = call.getBoolean("forceRefresh", false) ?: false
+        val startedAt = SystemClock.elapsedRealtime()
+        LauncherAppRepository.getApps(
+            context = context,
+            forceRefresh = forceRefresh,
+            onSuccess = { outcome ->
+                val appsArray = LauncherAppRepository.toJSArray(outcome.snapshot.apps)
+                PerfTracker.log(
+                    "native.getApps",
+                    fields = arrayOf(
+                        "source" to outcome.source,
+                        "forceRefresh" to forceRefresh,
+                        "count" to appsArray.length(),
+                        "webApkCount" to outcome.snapshot.webApkCount,
+                        "queryMs" to outcome.snapshot.queryElapsedMs,
+                        "waitMs" to outcome.waitElapsedMs,
+                    ),
                 )
 
                 val result = JSObject().apply {
                     put("apps", appsArray)
+                    put("source", outcome.source)
+                    put("nativeElapsedMs", outcome.snapshot.queryElapsedMs)
                 }
                 call.resolve(result)
-            } catch (e: Exception) {
-                Log.e(PERF_TAG, "native getApps failed", e)
-                call.reject(
-                    "Failed to enumerate launchable apps: ${e.message ?: e.javaClass.simpleName}",
-                    "QUERY_FAILED",
-                    e,
+            },
+            onError = { e ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                PerfTracker.log(
+                    "native.getAppsFailed",
+                    fields = arrayOf(
+                        "error" to e.javaClass.simpleName,
+                        "elapsedMs" to elapsedMs,
+                    ),
                 )
+                // Capacitor PluginCall.reject(msg, code, ex) は ex の詳細を Logcat へ出力するため、
+                // 機微情報保護のため例外クラス名のみを返却する
+                call.reject(
+                    "Failed to enumerate launchable apps (${e.javaClass.simpleName}).",
+                    "QUERY_FAILED",
+                )
+            },
+        )
+    }
+
+    @PluginMethod
+    fun getAppMetadata(call: PluginCall) {
+        val packageName = call.getString("packageName")?.trim()
+        if (packageName.isNullOrEmpty()) {
+            call.reject("packageName is required.", "INVALID_PACKAGE")
+            return
+        }
+
+        val startedAt = SystemClock.elapsedRealtime()
+        LauncherAppRepository.inspectPackageMetadata(
+            context = context,
+            packageName = packageName,
+            onSuccess = { inspected ->
+                PerfTracker.log(
+                    "native.getAppMetadata",
+                    fields = arrayOf(
+                        "isWebApk" to inspected.isWebApk,
+                        "entryCount" to inspected.entryCount,
+                        "elapsedMs" to inspected.elapsedMs,
+                    ),
+                )
+
+                val result = JSObject().apply {
+                    put("packageName", inspected.packageName)
+                    put("metadata", inspected.metadata)
+                    if (inspected.webApk != null) {
+                        put("webApk", inspected.webApk)
+                    }
+                }
+                call.resolve(result)
+            },
+            onError = { e ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                PerfTracker.log(
+                    "native.getAppMetadataFailed",
+                    fields = arrayOf(
+                        "error" to e.javaClass.simpleName,
+                        "elapsedMs" to elapsedMs,
+                    ),
+                )
+                call.reject(
+                    "Failed to inspect package metadata (${e.javaClass.simpleName}).",
+                    "METADATA_FAILED",
+                )
+            },
+        )
+    }
+
+    @PluginMethod
+    fun getWebApkSummaries(call: PluginCall) {
+        val rawArray = call.getArray("packageNames")
+        val packageNames = mutableListOf<String>()
+        if (rawArray != null) {
+            for (i in 0 until rawArray.length()) {
+                val pkg = rawArray.optString(i, "").trim()
+                if (pkg.isNotEmpty()) {
+                    packageNames.add(pkg)
+                }
             }
         }
+
+        val startedAt = SystemClock.elapsedRealtime()
+        LauncherAppRepository.getWebApkSummaries(
+            context = context,
+            packageNames = packageNames,
+            onSuccess = { outcome ->
+                PerfTracker.log(
+                    "native.webApkSummaries",
+                    fields = arrayOf(
+                        "requested" to outcome.requestedCount,
+                        "okCount" to outcome.okCount,
+                        "notFoundCount" to outcome.notFoundCount,
+                        "errorCount" to outcome.errorCount,
+                        "elapsedMs" to outcome.elapsedMs,
+                    ),
+                )
+                val result = JSObject().apply {
+                    put("entries", outcome.entries)
+                }
+                call.resolve(result)
+            },
+            onError = { e ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                PerfTracker.log(
+                    "native.webApkSummariesFailed",
+                    fields = arrayOf(
+                        "error" to e.javaClass.simpleName,
+                        "elapsedMs" to elapsedMs,
+                    ),
+                )
+                call.reject(
+                    "Failed to inspect WebAPK summaries (${e.javaClass.simpleName}).",
+                    "WEBAPK_SUMMARY_FAILED",
+                )
+            },
+        )
+    }
+
+    @PluginMethod
+    fun logPerfEvent(call: PluginCall) {
+        val eventName = call.getString("event")?.trim()
+        if (eventName.isNullOrEmpty()) {
+            call.resolve()
+            return
+        }
+
+        val pairs = mutableListOf<Pair<String, Any?>>()
+        call.getString("jsBootId")?.let { pairs.add("jsBoot" to it) }
+        if (call.data.has("vueMountId") && !call.data.isNull("vueMountId")) {
+            pairs.add("vueMount" to call.data.optInt("vueMountId"))
+        }
+        PerfTracker.sinceCurrentActivityCreateMs()?.let { pairs.add("sinceActMs" to it) }
+
+        val fieldsObj = call.getObject("fields")
+        if (fieldsObj != null) {
+            val keys = fieldsObj.keys()
+            var count = 0
+            while (keys.hasNext() && count < MAX_PERF_FIELDS) {
+                val key = keys.next()
+                if (!fieldsObj.isNull(key)) {
+                    val value = fieldsObj.opt(key)
+                    if (value is Number || value is Boolean || value is String) {
+                        pairs.add(key to value)
+                        count += 1
+                    }
+                }
+            }
+        }
+
+        PerfTracker.log(
+            "js.$eventName",
+            fields = pairs.toTypedArray(),
+        )
+        call.resolve()
     }
 
     @PluginMethod
@@ -120,7 +212,7 @@ class LauncherPlugin : Plugin() {
 
         val component = ComponentName.unflattenFromString(rawComponent)
         if (component == null) {
-            call.reject("Invalid componentName: $rawComponent", "INVALID_COMPONENT")
+            call.reject("Invalid componentName.", "INVALID_COMPONENT")
             return
         }
 
@@ -130,25 +222,61 @@ class LauncherPlugin : Plugin() {
             return
         }
 
+        val startedAt = SystemClock.elapsedRealtime()
         val userHandle = Process.myUserHandle()
+        val isWebApk = PerfDiagnostics.isLikelyWebApkPackage(component.packageName)
         try {
             val candidates = launcherApps.getActivityList(component.packageName, userHandle)
             val exists = candidates.any { it.componentName == component }
             if (!exists) {
-                call.reject("Target app component was not found: $rawComponent", "APP_NOT_FOUND")
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                PerfTracker.log(
+                    "native.launchApp",
+                    fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "APP_NOT_FOUND", "elapsedMs" to elapsedMs),
+                )
+                call.reject("Target app component was not found.", "APP_NOT_FOUND")
                 return
             }
 
             launcherApps.startMainActivity(component, userHandle, null, null)
+            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            PerfTracker.log(
+                "native.launchApp",
+                fields = arrayOf(
+                    "ok" to true,
+                    "isWebApk" to isWebApk,
+                    "elapsedMs" to elapsedMs,
+                ),
+            )
             call.resolve()
         } catch (e: ActivityNotFoundException) {
-            call.reject("Activity not found: ${e.message ?: rawComponent}", "APP_NOT_FOUND", e)
+            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            PerfTracker.log(
+                "native.launchApp",
+                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "APP_NOT_FOUND", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
+            )
+            call.reject("Activity not found (${e.javaClass.simpleName}).", "APP_NOT_FOUND")
         } catch (e: SecurityException) {
-            call.reject("Permission denied to start app: ${e.message ?: rawComponent}", "SECURITY_ERROR", e)
+            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            PerfTracker.log(
+                "native.launchApp",
+                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "SECURITY_ERROR", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
+            )
+            call.reject("Permission denied to start app (${e.javaClass.simpleName}).", "SECURITY_ERROR")
         } catch (e: IllegalArgumentException) {
-            call.reject("Invalid launch component: ${e.message ?: rawComponent}", "INVALID_COMPONENT", e)
+            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            PerfTracker.log(
+                "native.launchApp",
+                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "INVALID_COMPONENT", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
+            )
+            call.reject("Invalid launch component (${e.javaClass.simpleName}).", "INVALID_COMPONENT")
         } catch (e: Exception) {
-            call.reject("Failed to start app: ${e.message ?: e.javaClass.simpleName}", "LAUNCH_FAILED", e)
+            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            PerfTracker.log(
+                "native.launchApp",
+                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "LAUNCH_FAILED", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
+            )
+            call.reject("Failed to start app (${e.javaClass.simpleName}).", "LAUNCH_FAILED")
         }
     }
 
@@ -160,10 +288,13 @@ class LauncherPlugin : Plugin() {
             }
             call.resolve(result)
         } catch (e: Exception) {
+            PerfTracker.log(
+                "native.isDefaultHomeFailed",
+                fields = arrayOf("error" to e.javaClass.simpleName),
+            )
             call.reject(
-                "Failed to check default home status: ${e.message ?: e.javaClass.simpleName}",
+                "Failed to check default home status (${e.javaClass.simpleName}).",
                 "CHECK_HOME_FAILED",
-                e,
             )
         }
     }
@@ -190,17 +321,23 @@ class LauncherPlugin : Plugin() {
             val intent = roleManager.createRequestRoleIntent(RoleManager.ROLE_HOME)
             startActivityForResult(call, intent, "handleHomeRoleResult")
         } catch (e: Exception) {
+            PerfTracker.log(
+                "native.requestDefaultHomeFailed",
+                fields = arrayOf("error" to e.javaClass.simpleName),
+            )
             call.reject(
-                "Failed to launch home role request: ${e.message ?: e.javaClass.simpleName}",
+                "Failed to launch home role request (${e.javaClass.simpleName}).",
                 "ROLE_REQUEST_FAILED",
-                e,
             )
         }
     }
 
     @ActivityCallback
     private fun handleHomeRoleResult(call: PluginCall?, result: ActivityResult) {
-        Log.i(PERF_TAG, "requestDefaultHome callback resultCode=${result.resultCode}")
+        PerfTracker.log(
+            "native.requestDefaultHomeResult",
+            fields = arrayOf("resultCode" to result.resultCode),
+        )
         // 承認・キャンセルいずれでも完了として返し、JS 側で isDefaultHome() を再取得する
         call?.resolve()
     }
@@ -226,110 +363,7 @@ class LauncherPlugin : Plugin() {
         return resolveInfo?.activityInfo?.packageName == context.packageName
     }
 
-    private fun isLikelyWebApkPackage(packageName: String): Boolean {
-        return packageName.lowercase(Locale.ROOT).startsWith(WEBAPK_PACKAGE_PREFIX)
-    }
-
-    private data class InspectedMetadata(
-        val metadata: JSObject,
-        val webApk: JSObject?,
-    )
-
-    private fun inspectPackageMetadata(
-        packageManager: PackageManager,
-        packageName: String,
-        isWebApk: Boolean,
-    ): InspectedMetadata {
-        val metadataObj = JSObject()
-        val webApkObj = if (isWebApk) JSObject() else null
-
-        try {
-            val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getApplicationInfo(
-                    packageName,
-                    PackageManager.ApplicationInfoFlags.of(PackageManager.GET_META_DATA.toLong()),
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.getApplicationInfo(packageName, PackageManager.GET_META_DATA)
-            }
-
-            val metaData: Bundle? = appInfo.metaData
-            if (metaData == null || metaData.isEmpty) {
-                if (isWebApk) {
-                    Log.i(WEBAPK_TAG, "package=$packageName metadata=empty")
-                    webApkObj?.put("metadata", metadataObj)
-                }
-                return InspectedMetadata(metadataObj, webApkObj)
-            }
-
-            val keySummaries = if (isWebApk) mutableListOf<String>() else null
-            for (key in metaData.keySet().sorted()) {
-                @Suppress("DEPRECATION")
-                val rawValue = metaData.get(key)
-                val typeName = rawValue?.javaClass?.simpleName ?: "null"
-                val rawStr = rawValue?.toString() ?: "null"
-                val valueStr = if (rawStr.length > MAX_METADATA_VALUE_LENGTH) {
-                    rawStr.take(MAX_METADATA_VALUE_LENGTH) + "..."
-                } else {
-                    rawStr
-                }
-
-                val entryObj = JSObject().apply {
-                    put("type", typeName)
-                    put("value", valueStr)
-                }
-                metadataObj.put(key, entryObj)
-                keySummaries?.add("$key($typeName)=$valueStr")
-            }
-
-            if (isWebApk && webApkObj != null) {
-                val startUrl = readMetadataString(metaData, META_KEY_START_URL)
-                val scope = readMetadataString(metaData, META_KEY_SCOPE)
-                val themeColor = readMetadataString(metaData, META_KEY_THEME_COLOR)
-
-                if (startUrl != null) {
-                    webApkObj.put("startUrl", startUrl)
-                }
-                if (scope != null) {
-                    webApkObj.put("scope", scope)
-                }
-                if (themeColor != null) {
-                    webApkObj.put("themeColor", themeColor)
-                }
-                webApkObj.put("metadata", metadataObj)
-
-                Log.i(
-                    WEBAPK_TAG,
-                    "package=$packageName count=${keySummaries?.size ?: 0} startUrl=$startUrl scope=$scope themeColor=$themeColor entries=[${keySummaries?.joinToString("; ") ?: ""}]",
-                )
-            }
-        } catch (e: Exception) {
-            if (isWebApk) {
-                Log.w(WEBAPK_TAG, "package=$packageName metadata_error=${e.javaClass.simpleName}: ${e.message}")
-                webApkObj?.put("metadata", metadataObj)
-            }
-        }
-
-        return InspectedMetadata(metadataObj, webApkObj)
-    }
-
-    private fun readMetadataString(bundle: Bundle, key: String): String? {
-        if (!bundle.containsKey(key)) {
-            return null
-        }
-        @Suppress("DEPRECATION")
-        val value = bundle.get(key) ?: return null
-        return value.toString().takeIf { it.isNotBlank() }
-    }
-
     companion object {
-        private const val PERF_TAG = "VaunchPerf"
-        private const val WEBAPK_TAG = "VaunchWebApk"
-        private const val WEBAPK_PACKAGE_PREFIX = "org.chromium.webapk."
-        private const val META_KEY_START_URL = "org.chromium.webapk.shell_apk.startUrl"
-        private const val META_KEY_SCOPE = "org.chromium.webapk.shell_apk.scope"
-        private const val META_KEY_THEME_COLOR = "org.chromium.webapk.shell_apk.themeColor"
-        private const val MAX_METADATA_VALUE_LENGTH = 512
+        private const val MAX_PERF_FIELDS = 16
     }
 }

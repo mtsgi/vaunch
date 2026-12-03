@@ -184,4 +184,16 @@ describe("createSingleFlightRunner", () => {
     resolveTask?.();
     expect(await third).toBe(2);
   });
+
+  it("forwards arguments to the underlying task", async () => {
+    const received: boolean[] = [];
+    const run = createSingleFlightRunner(async (force: boolean) => {
+      received.push(force);
+      return force;
+    });
+
+    expect(await run(false)).toBe(false);
+    expect(await run(true)).toBe(true);
+    expect(received).toEqual([false, true]);
+  });
 });

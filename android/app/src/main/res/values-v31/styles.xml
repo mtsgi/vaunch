@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+        <item name="android:windowBackground">@color/vaunch_background</item>
+        <item name="android:windowSplashScreenBackground">@color/vaunch_background</item>
+        <item name="windowSplashScreenBackground">@color/vaunch_background</item>
+        <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
+    </style>
+</resources>
