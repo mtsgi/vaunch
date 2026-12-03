@@ -3,22 +3,40 @@ import { App as CapacitorApp } from "@capacitor/app";
 import type { PluginListenerHandle } from "@capacitor/core";
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import {
+  areAppListsEquivalent,
+  extractWebApkSummaryMap,
+  getSafeLocalStorage,
+  loadAppsCache,
+  mergeWebApkSummariesIntoApps,
+  saveAppsCache,
+} from "./launcher/cache";
+import {
   createSingleFlightRunner,
   filterApps,
   formatMetadataEntries,
   sortApps,
+  type FormattedMetadataEntry,
 } from "./launcher/logic";
+import { emitPerf, nextVueMountId, scheduleAfterPaint } from "./launcher/perf";
 import {
   getPluginErrorCode,
   getPluginErrorMessage,
   isAndroidNative,
   Launcher,
+  type AppMetadataResult,
   type LauncherApp,
+  type WebApkInfo,
 } from "./plugins/launcher";
 
-const androidPlatform = isAndroidNative();
+const HOME_STATUS_DEDUP_MS = 300;
 
-const apps = ref<LauncherApp[]>([]);
+const androidPlatform = isAndroidNative();
+const storage = androidPlatform ? getSafeLocalStorage() : null;
+const initialCache = androidPlatform
+  ? loadAppsCache(storage)
+  : { status: "miss" as const, apps: [] as LauncherApp[], ageMs: null };
+
+const apps = ref<LauncherApp[]>(initialCache.apps);
 const query = ref("");
 const isLoading = ref(false);
 const isCheckingHome = ref(false);
@@ -28,6 +46,20 @@ const roleUnavailable = ref(false);
 const errorMessage = ref<string | null>(null);
 const lastFetchMs = ref<number | null>(null);
 const expandedComponent = ref<string | null>(null);
+const detailsByPackage = ref<Record<string, AppMetadataResult>>({});
+const loadingMetadataPackage = ref<string | null>(null);
+const metadataErrorByPackage = ref<Record<string, string>>({});
+
+let vueMountId = 0;
+let isUnmounted = false;
+let cachePersisted = initialCache.status === "hit";
+let currentListSource: "empty" | "cache" | "native" =
+  initialCache.apps.length > 0 ? "cache" : "empty";
+let listRenderedReported = false;
+let lastHomeCheckAt = 0;
+let cancelFirstPaint: (() => void) | null = null;
+let cancelListPaint: (() => void) | null = null;
+let cancelSummarySchedule: (() => void) | null = null;
 
 const filteredApps = computed(() => filterApps(apps.value, query.value));
 
@@ -50,22 +82,107 @@ const homeStatusText = computed(() => {
   return isDefaultHome.value ? "標準ホーム: 設定済み" : "標準ホーム: 未設定";
 });
 
-async function refreshHomeStatus(): Promise<void> {
-  if (!androidPlatform || isCheckingHome.value) {
-    return;
+function getResolvedWebApk(app: LauncherApp): WebApkInfo | undefined {
+  const detail = detailsByPackage.value[app.packageName];
+  if (detail?.webApk) {
+    return detail.webApk;
   }
+  return app.webApk;
+}
+
+function getResolvedMetadataEntries(app: LauncherApp): FormattedMetadataEntry[] {
+  const detail = detailsByPackage.value[app.packageName];
+  if (detail) {
+    return formatMetadataEntries({ metadata: detail.metadata, webApk: detail.webApk });
+  }
+  return formatMetadataEntries(app);
+}
+
+async function refreshHomeStatus(options?: { force?: boolean }): Promise<boolean> {
+  if (!androidPlatform || isCheckingHome.value) {
+    return false;
+  }
+  const now = performance.now();
+  if (!options?.force && lastHomeCheckAt > 0 && now - lastHomeCheckAt < HOME_STATUS_DEDUP_MS) {
+    return false;
+  }
+  lastHomeCheckAt = now;
   isCheckingHome.value = true;
   try {
     const result = await Launcher.isDefaultHome();
-    isDefaultHome.value = result.value;
+    if (!isUnmounted) {
+      isDefaultHome.value = result.value;
+    }
+    return true;
   } catch (error) {
     console.warn("[Vaunch] isDefaultHome failed:", error);
+    return false;
   } finally {
     isCheckingHome.value = false;
   }
 }
 
-const fetchAppsSingleFlight = createSingleFlightRunner(async () => {
+function reportListRenderedOnce(source: "cache" | "native", count: number): void {
+  if (listRenderedReported || count === 0) {
+    return;
+  }
+  listRenderedReported = true;
+  cancelListPaint?.();
+  cancelListPaint = scheduleAfterPaint(() => {
+    if (isUnmounted) {
+      return;
+    }
+    emitPerf(
+      "ui.listRendered",
+      {
+        source,
+        count,
+        atMs: Math.round(performance.now()),
+      },
+      vueMountId,
+    );
+  });
+}
+
+async function hydrateWebApkSummaries(forceRefresh: boolean): Promise<void> {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  const targetPackages = apps.value
+    .filter((app) => app.isWebApk && (forceRefresh || !app.webApk?.startUrl))
+    .map((app) => app.packageName);
+  const uniquePackages = Array.from(new Set(targetPackages));
+  if (uniquePackages.length === 0) {
+    return;
+  }
+
+  const startedAt = performance.now();
+  try {
+    const { summaries } = await Launcher.getWebApkSummaries({ packageNames: uniquePackages });
+    if (isUnmounted) {
+      return;
+    }
+    const merged = mergeWebApkSummariesIntoApps(apps.value, summaries);
+    const changed = !areAppListsEquivalent(apps.value, merged);
+    if (changed) {
+      apps.value = merged;
+      cachePersisted = saveAppsCache(storage, merged);
+    }
+    emitPerf(
+      "webApkSummaries",
+      {
+        requested: uniquePackages.length,
+        changed,
+        elapsedMs: Math.round(performance.now() - startedAt),
+      },
+      vueMountId,
+    );
+  } catch (error) {
+    console.warn("[Vaunch] getWebApkSummaries failed:", error);
+  }
+}
+
+const fetchAppsSingleFlight = createSingleFlightRunner(async (forceRefresh: boolean) => {
   if (!androidPlatform) {
     return;
   }
@@ -73,20 +190,83 @@ const fetchAppsSingleFlight = createSingleFlightRunner(async () => {
   errorMessage.value = null;
   const startedAt = performance.now();
   try {
-    const result = await Launcher.getApps();
-    apps.value = sortApps(result.apps);
+    const result = await Launcher.getApps({ forceRefresh });
+    if (isUnmounted) {
+      return;
+    }
+    const knownSummaries = forceRefresh ? {} : extractWebApkSummaryMap(apps.value);
+    const mergedFresh = mergeWebApkSummariesIntoApps(result.apps, knownSummaries);
+    const sortedFresh = sortApps(mergedFresh);
+    const changed = !areAppListsEquivalent(apps.value, sortedFresh);
+    if (changed) {
+      apps.value = sortedFresh;
+    }
+    if (apps.value.length > 0 && currentListSource === "empty") {
+      currentListSource = "native";
+    }
+    if (forceRefresh) {
+      detailsByPackage.value = {};
+      metadataErrorByPackage.value = {};
+      if (expandedComponent.value !== null) {
+        const expandedApp = apps.value.find((app) => app.componentName === expandedComponent.value);
+        if (expandedApp) {
+          void loadMetadataIfNeeded(expandedApp);
+        } else {
+          expandedComponent.value = null;
+        }
+      }
+    }
+    if (changed || !cachePersisted) {
+      cachePersisted = saveAppsCache(storage, apps.value);
+    }
+
     const elapsedMs = Math.round(performance.now() - startedAt);
     lastFetchMs.value = elapsedMs;
-    console.info(`[VaunchPerf] js getApps count=${apps.value.length} elapsedMs=${elapsedMs}`);
+    const webApkCount = apps.value.reduce((count, app) => count + (app.isWebApk ? 1 : 0), 0);
+
+    emitPerf(
+      "getApps",
+      {
+        count: apps.value.length,
+        webApkCount,
+        changed,
+        forceRefresh,
+        nativeSource: result.source ?? "unknown",
+        nativeMs: result.nativeElapsedMs ?? -1,
+        elapsedMs,
+      },
+      vueMountId,
+    );
+
+    reportListRenderedOnce("native", apps.value.length);
+
+    // WebAPK の startUrl 等は初回一覧描画の後に非同期で遅延取得する
+    if (webApkCount > 0) {
+      cancelSummarySchedule?.();
+      cancelSummarySchedule = scheduleAfterPaint(() => {
+        void hydrateWebApkSummaries(forceRefresh);
+      });
+    }
   } catch (error) {
-    errorMessage.value = `アプリ一覧の取得に失敗しました: ${getPluginErrorMessage(error)}`;
+    if (!isUnmounted) {
+      errorMessage.value = `アプリ一覧の取得に失敗しました: ${getPluginErrorMessage(error)}`;
+    }
+    emitPerf(
+      "getAppsFailed",
+      {
+        forceRefresh,
+        keptCachedCount: apps.value.length,
+        elapsedMs: Math.round(performance.now() - startedAt),
+      },
+      vueMountId,
+    );
   } finally {
     isLoading.value = false;
   }
 });
 
 async function handleRefresh(): Promise<void> {
-  await fetchAppsSingleFlight();
+  await fetchAppsSingleFlight(true);
 }
 
 async function handleRequestDefaultHome(): Promise<void> {
@@ -106,7 +286,7 @@ async function handleRequestDefaultHome(): Promise<void> {
     }
   } finally {
     isRequestingHome.value = false;
-    await refreshHomeStatus();
+    await refreshHomeStatus({ force: true });
   }
 }
 
@@ -119,12 +299,77 @@ async function handleLaunchApp(app: LauncherApp): Promise<void> {
     await Launcher.launchApp({ componentName: app.componentName });
   } catch (error) {
     errorMessage.value = `「${app.label}」を起動できませんでした（${getPluginErrorMessage(error)}）。一覧を更新します。`;
-    await fetchAppsSingleFlight();
+    await fetchAppsSingleFlight(true);
   }
 }
 
-function toggleMetadata(componentName: string): void {
-  expandedComponent.value = expandedComponent.value === componentName ? null : componentName;
+async function loadMetadataIfNeeded(app: LauncherApp): Promise<void> {
+  if (!androidPlatform) {
+    return;
+  }
+  const pkg = app.packageName;
+  if (detailsByPackage.value[pkg] || loadingMetadataPackage.value === pkg) {
+    return;
+  }
+  loadingMetadataPackage.value = pkg;
+  if (metadataErrorByPackage.value[pkg]) {
+    const nextErrors = { ...metadataErrorByPackage.value };
+    delete nextErrors[pkg];
+    metadataErrorByPackage.value = nextErrors;
+  }
+
+  const startedAt = performance.now();
+  try {
+    const detail = await Launcher.getAppMetadata({ packageName: pkg });
+    if (isUnmounted) {
+      return;
+    }
+    detailsByPackage.value = {
+      ...detailsByPackage.value,
+      [pkg]: detail,
+    };
+    if (app.isWebApk && detail.webApk) {
+      const merged = mergeWebApkSummariesIntoApps(apps.value, {
+        [pkg]: {
+          startUrl: detail.webApk.startUrl,
+          scope: detail.webApk.scope,
+          themeColor: detail.webApk.themeColor,
+        },
+      });
+      if (!areAppListsEquivalent(apps.value, merged)) {
+        apps.value = merged;
+        cachePersisted = saveAppsCache(storage, merged);
+      }
+    }
+    emitPerf(
+      "getAppMetadata",
+      {
+        isWebApk: app.isWebApk,
+        entryCount: Object.keys(detail.metadata).length,
+        elapsedMs: Math.round(performance.now() - startedAt),
+      },
+      vueMountId,
+    );
+  } catch (error) {
+    if (!isUnmounted) {
+      metadataErrorByPackage.value = {
+        ...metadataErrorByPackage.value,
+        [pkg]: getPluginErrorMessage(error),
+      };
+    }
+  } finally {
+    if (loadingMetadataPackage.value === pkg) {
+      loadingMetadataPackage.value = null;
+    }
+  }
+}
+
+function toggleMetadata(app: LauncherApp): void {
+  const next = expandedComponent.value === app.componentName ? null : app.componentName;
+  expandedComponent.value = next;
+  if (next !== null) {
+    void loadMetadataIfNeeded(app);
+  }
 }
 
 function handleQueryInput(event: Event): void {
@@ -138,32 +383,97 @@ function clearQuery(): void {
 
 let appStateListener: PluginListenerHandle | null = null;
 
+function handleNormalReturn(source: "appStateChange" | "visibilitychange"): void {
+  void refreshHomeStatus().then((checked) => {
+    emitPerf(
+      "resume",
+      {
+        source,
+        homeChecked: checked,
+        appCount: apps.value.length,
+        hasQuery: query.value.trim().length > 0,
+      },
+      vueMountId,
+    );
+  });
+}
+
 function handleVisibilityChange(): void {
   if (document.visibilityState === "visible") {
-    void refreshHomeStatus();
+    handleNormalReturn("visibilitychange");
   }
 }
 
-onMounted(async () => {
+onMounted(() => {
+  vueMountId = nextVueMountId();
+  emitPerf(
+    "vue.mounted",
+    {
+      android: androidPlatform,
+      cacheState: initialCache.status,
+      cachedCount: initialCache.apps.length,
+      cacheAgeMs: initialCache.ageMs,
+      atMs: Math.round(performance.now()),
+    },
+    vueMountId,
+  );
+
+  cancelFirstPaint = scheduleAfterPaint(() => {
+    if (isUnmounted) {
+      return;
+    }
+    emitPerf(
+      "ui.firstPaint",
+      {
+        renderedCount: apps.value.length,
+        listSource: currentListSource,
+        atMs: Math.round(performance.now()),
+      },
+      vueMountId,
+    );
+  });
+
+  if (initialCache.apps.length > 0) {
+    reportListRenderedOnce("cache", initialCache.apps.length);
+  }
+
   if (!androidPlatform) {
     return;
   }
-  appStateListener = await CapacitorApp.addListener("appStateChange", ({ isActive }) => {
-    if (isActive) {
-      void refreshHomeStatus();
-    }
-  });
+
   document.addEventListener("visibilitychange", handleVisibilityChange);
 
-  await Promise.all([refreshHomeStatus(), fetchAppsSingleFlight()]);
+  // appStateChange の登録完了を待たず、初期取得と並列で実行して起動クリティカルパスを短縮する
+  void CapacitorApp.addListener("appStateChange", ({ isActive }) => {
+    if (isActive) {
+      handleNormalReturn("appStateChange");
+    }
+  })
+    .then((handle) => {
+      if (isUnmounted) {
+        void handle.remove();
+        return;
+      }
+      appStateListener = handle;
+    })
+    .catch((error) => {
+      console.warn("[Vaunch] appStateChange listener failed:", error);
+    });
+
+  void Promise.all([refreshHomeStatus({ force: true }), fetchAppsSingleFlight(false)]);
 });
 
 onUnmounted(() => {
+  isUnmounted = true;
+  cancelFirstPaint?.();
+  cancelListPaint?.();
+  cancelSummarySchedule?.();
   document.removeEventListener("visibilitychange", handleVisibilityChange);
   if (appStateListener) {
     void appStateListener.remove();
     appStateListener = null;
   }
+  emitPerf("vue.unmounted", undefined, vueMountId);
 });
 </script>
 
@@ -261,16 +571,12 @@ onUnmounted(() => {
                   WebAPK
                 </span>
               </span>
-              <span v-if="app.isWebApk && app.webApk?.startUrl" class="app-sub">
-                {{ app.webApk.startUrl }}
+              <span v-if="app.isWebApk && getResolvedWebApk(app)?.startUrl" class="app-sub">
+                {{ getResolvedWebApk(app)?.startUrl }}
               </span>
             </button>
 
-            <button
-              type="button"
-              class="btn btn-small"
-              @click.stop="toggleMetadata(app.componentName)"
-            >
+            <button type="button" class="btn btn-small" @click.stop="toggleMetadata(app)">
               {{ expandedComponent === app.componentName ? "閉じる" : "詳細" }}
             </button>
           </div>
@@ -289,17 +595,23 @@ onUnmounted(() => {
                 targetSdk: {{ app.targetSdkVersion }}
               </div>
               <template v-if="app.isWebApk">
-                <div>startUrl: {{ app.webApk?.startUrl ?? "(未取得)" }}</div>
-                <div>scope: {{ app.webApk?.scope ?? "(未取得)" }}</div>
-                <div>themeColor: {{ app.webApk?.themeColor ?? "(未取得)" }}</div>
+                <div>startUrl: {{ getResolvedWebApk(app)?.startUrl ?? "(未取得)" }}</div>
+                <div>scope: {{ getResolvedWebApk(app)?.scope ?? "(未取得)" }}</div>
+                <div>themeColor: {{ getResolvedWebApk(app)?.themeColor ?? "(未取得)" }}</div>
               </template>
             </div>
 
-            <div v-if="formatMetadataEntries(app).length === 0">
+            <div v-if="loadingMetadataPackage === app.packageName">
+              GET_META_DATA: 取得しています...
+            </div>
+            <div v-else-if="metadataErrorByPackage[app.packageName]">
+              GET_META_DATA: 取得に失敗しました（{{ metadataErrorByPackage[app.packageName] }}）
+            </div>
+            <div v-else-if="getResolvedMetadataEntries(app).length === 0">
               GET_META_DATA: メタデータなし（または取得不可）
             </div>
             <ul v-else class="webapk-meta-list">
-              <li v-for="entry in formatMetadataEntries(app)" :key="entry.key">
+              <li v-for="entry in getResolvedMetadataEntries(app)" :key="entry.key">
                 {{ entry.key }} ({{ entry.type }}): {{ entry.value }}
               </li>
             </ul>

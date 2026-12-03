@@ -14,6 +14,12 @@ export interface WebApkInfo {
   metadata?: Record<string, AppMetadataEntry>;
 }
 
+export interface WebApkSummary {
+  startUrl?: string;
+  scope?: string;
+  themeColor?: string;
+}
+
 export interface LauncherApp {
   packageName: string;
   componentName: string;
@@ -26,11 +32,39 @@ export interface LauncherApp {
   webApk?: WebApkInfo;
 }
 
+export interface GetAppsOptions {
+  forceRefresh?: boolean;
+}
+
+export interface GetAppsResult {
+  apps: LauncherApp[];
+  source?: string;
+  nativeElapsedMs?: number;
+}
+
+export interface AppMetadataResult {
+  packageName: string;
+  metadata: Record<string, AppMetadataEntry>;
+  webApk?: WebApkInfo;
+}
+
+export interface PerfEventPayload {
+  event: string;
+  jsBootId?: string;
+  vueMountId?: number;
+  fields?: Record<string, string | number | boolean | null | undefined>;
+}
+
 export interface LauncherPlugin {
-  getApps(): Promise<{ apps: LauncherApp[] }>;
+  getApps(options?: GetAppsOptions): Promise<GetAppsResult>;
+  getAppMetadata(options: { packageName: string }): Promise<AppMetadataResult>;
+  getWebApkSummaries(options: {
+    packageNames: string[];
+  }): Promise<{ summaries: Record<string, WebApkSummary> }>;
   launchApp(options: { componentName: string }): Promise<void>;
   isDefaultHome(): Promise<{ value: boolean }>;
   requestDefaultHome(): Promise<void>;
+  logPerfEvent(options: PerfEventPayload): Promise<void>;
 }
 
 export const Launcher = registerPlugin<LauncherPlugin>("Launcher", {
