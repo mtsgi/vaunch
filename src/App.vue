@@ -19,7 +19,7 @@ import {
   type FormattedMetadataEntry,
 } from "./launcher/logic";
 import { emitPerf, nextVueMountId, scheduleAfterPaint } from "./launcher/perf";
-import { AppsSyncCoordinator } from "./launcher/sync";
+import { AppsSyncCoordinator, createAppsFetchRunner } from "./launcher/sync";
 import {
   getPluginErrorCode,
   getPluginErrorMessage,
@@ -27,6 +27,7 @@ import {
   isAndroidNative,
   Launcher,
   type AppMetadataResult,
+  type GetAppsResult,
   type LauncherApp,
   type WebApkInfo,
 } from "./plugins/launcher";
@@ -237,45 +238,23 @@ async function revalidateWebApkSummaries(expectedListGeneration: number): Promis
   }
 }
 
-async function fetchApps(forceRefresh: boolean): Promise<void> {
-  if (!androidPlatform) {
-    return;
-  }
-
-  const token = syncCoordinator.beginListFetch(forceRefresh);
-  if (!token) {
-    return;
-  }
-
-  if (forceRefresh) {
-    cancelSummarySchedule?.();
-    detailsByPackage.value = {};
-    metadataErrorByPackage.value = {};
-    loadingMetadataPackage.value = null;
-  }
-
-  isLoading.value = true;
-  errorMessage.value = null;
-  const startedAt = performance.now();
-  let shouldRunQueuedForceRefresh = false;
-
-  try {
-    const result = await Launcher.getApps({ forceRefresh });
-    if (isUnmounted) {
-      return;
+const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
+  coordinator: syncCoordinator,
+  isUnmounted: () => isUnmounted,
+  onLoadingChange: (loading) => {
+    isLoading.value = loading;
+  },
+  onAttemptStart: (token) => {
+    if (token.forceRefresh) {
+      cancelSummarySchedule?.();
+      detailsByPackage.value = {};
+      metadataErrorByPackage.value = {};
+      loadingMetadataPackage.value = null;
     }
-    if (!syncCoordinator.isCurrentListRequest(token)) {
-      emitPerf(
-        "getAppsDiscarded",
-        {
-          forceRefresh,
-          elapsedMs: Math.round(performance.now() - startedAt),
-        },
-        vueMountId,
-      );
-      return;
-    }
-
+    errorMessage.value = null;
+  },
+  executeFetch: (forceRefresh) => Launcher.getApps({ forceRefresh }),
+  onSuccess: (result, token, elapsedMs) => {
     const withTemporarySummaries = carryOverCachedWebApkSummaries(result.apps, apps.value);
     const sortedFresh = sortApps(withTemporarySummaries);
     const changed = !areAppListsEquivalent(apps.value, sortedFresh);
@@ -285,7 +264,7 @@ async function fetchApps(forceRefresh: boolean): Promise<void> {
     if (apps.value.length > 0 && currentListSource === "empty") {
       currentListSource = "native";
     }
-    if (forceRefresh) {
+    if (token.forceRefresh) {
       detailsByPackage.value = {};
       metadataErrorByPackage.value = {};
       if (expandedComponent.value !== null) {
@@ -300,7 +279,6 @@ async function fetchApps(forceRefresh: boolean): Promise<void> {
 
     persistCacheIfNeeded(changed);
 
-    const elapsedMs = Math.round(performance.now() - startedAt);
     lastFetchMs.value = elapsedMs;
     const webApkCount = apps.value.reduce((count, app) => count + (app.isWebApk ? 1 : 0), 0);
 
@@ -310,7 +288,7 @@ async function fetchApps(forceRefresh: boolean): Promise<void> {
         count: apps.value.length,
         webApkCount,
         changed,
-        forceRefresh,
+        forceRefresh: token.forceRefresh,
         nativeSource: result.source ?? "unknown",
         nativeMs: result.nativeElapsedMs ?? -1,
         elapsedMs,
@@ -322,7 +300,7 @@ async function fetchApps(forceRefresh: boolean): Promise<void> {
 
     if (webApkCount > 0) {
       cancelSummarySchedule?.();
-      if (forceRefresh) {
+      if (token.forceRefresh) {
         void revalidateWebApkSummaries(token.listGeneration);
       } else {
         // 初回表示の高速性を維持しつつ、描画後に全 WebAPK の概要情報を再検証する
@@ -331,31 +309,39 @@ async function fetchApps(forceRefresh: boolean): Promise<void> {
         });
       }
     }
-  } catch (error) {
-    if (!isUnmounted && syncCoordinator.isCurrentListRequest(token)) {
+  },
+  onDiscarded: (token, elapsedMs) => {
+    emitPerf(
+      "getAppsDiscarded",
+      {
+        forceRefresh: token.forceRefresh,
+        elapsedMs,
+      },
+      vueMountId,
+    );
+  },
+  onError: (error, token, isCurrent, elapsedMs) => {
+    if (isCurrent) {
       errorMessage.value = `アプリ一覧の取得に失敗しました: ${getPluginErrorMessage(error)}`;
     }
     emitPerf(
       "getAppsFailed",
       {
-        forceRefresh,
+        forceRefresh: token.forceRefresh,
         code: getSafeErrorLogCode(error),
         keptCachedCount: apps.value.length,
-        elapsedMs: Math.round(performance.now() - startedAt),
+        elapsedMs,
       },
       vueMountId,
     );
-  } finally {
-    const finishState = syncCoordinator.finishListFetch(token);
-    shouldRunQueuedForceRefresh = finishState.shouldRunQueuedForceRefresh;
-    if (!shouldRunQueuedForceRefresh) {
-      isLoading.value = false;
-    }
-  }
+  },
+});
 
-  if (shouldRunQueuedForceRefresh && !isUnmounted) {
-    await fetchApps(true);
+async function fetchApps(forceRefresh: boolean): Promise<void> {
+  if (!androidPlatform || isUnmounted) {
+    return;
   }
+  await runAppsListFetch(forceRefresh);
 }
 
 async function handleRefresh(): Promise<void> {
@@ -562,6 +548,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   isUnmounted = true;
+  syncCoordinator.invalidatePending();
   cancelFirstPaint?.();
   cancelListPaint?.();
   cancelSummarySchedule?.();
