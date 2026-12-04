@@ -1,6 +1,6 @@
 <script setup lang="ts" vapor>
-import { computed, onUnmounted, watch } from "vue";
-import { createLongPressController } from "../launcher/gestures";
+import { computed, onUnmounted, ref, watch } from "vue";
+import { armGlobalPostGestureClickGuard, createLongPressController } from "../launcher/gestures";
 import type { LauncherApp } from "../plugins/launcher";
 import AppIcon from "./AppIcon.vue";
 
@@ -21,23 +21,78 @@ const emit = defineEmits<{
   longPress: [app: LauncherApp];
 }>();
 
+const buttonRef = ref<HTMLButtonElement | null>(null);
+let windowListenersAttached = false;
+
 const longPress = createLongPressController({
-  onLongPress: () => {
+  onLongPress: (pointerId) => {
+    armGlobalPostGestureClickGuard("awaiting_up", pointerId);
     emit("longPress", app);
   },
+  onOutsideRelease: () => {
+    armGlobalPostGestureClickGuard("after_up");
+  },
 });
+
+function detachWindowListeners(): void {
+  if (!windowListenersAttached || typeof window === "undefined") {
+    return;
+  }
+  windowListenersAttached = false;
+  window.removeEventListener("pointerup", handleWindowPointerUp, true);
+  window.removeEventListener("pointercancel", handleWindowPointerCancel, true);
+  window.removeEventListener("blur", handleWindowBlur);
+}
+
+function attachWindowListeners(): void {
+  if (windowListenersAttached || typeof window === "undefined") {
+    return;
+  }
+  windowListenersAttached = true;
+  window.addEventListener("pointerup", handleWindowPointerUp, true);
+  window.addEventListener("pointercancel", handleWindowPointerCancel, true);
+  window.addEventListener("blur", handleWindowBlur);
+}
+
+function syncWindowListeners(): void {
+  if (!longPress.isTracking()) {
+    detachWindowListeners();
+  }
+}
+
+function handleWindowPointerUp(event: PointerEvent): void {
+  longPress.onPointerUp({
+    pointerId: event.pointerId,
+    clientX: event.clientX,
+    clientY: event.clientY,
+    isInsideTarget: isInsideButtonBounds(event.clientX, event.clientY),
+  });
+  syncWindowListeners();
+}
+
+function handleWindowPointerCancel(event: PointerEvent): void {
+  longPress.onPointerCancel(event.pointerId);
+  syncWindowListeners();
+}
+
+function handleWindowBlur(): void {
+  longPress.cancel();
+  detachWindowListeners();
+}
 
 watch(
   () => active,
   (isActive) => {
     if (!isActive) {
       longPress.cancel();
+      detachWindowListeners();
     }
   },
 );
 
 onUnmounted(() => {
   longPress.dispose();
+  detachWindowListeners();
 });
 
 const rowClasses = computed(() => ({
@@ -47,6 +102,20 @@ const rowClasses = computed(() => ({
   "app-row-wrap--highlighted": highlighted,
 }));
 
+function isInsideButtonBounds(clientX: number, clientY: number): boolean {
+  const el = buttonRef.value;
+  if (!el) {
+    return true;
+  }
+  const rect = el.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) {
+    return true;
+  }
+  return (
+    clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom
+  );
+}
+
 function handlePointerDown(event: PointerEvent): void {
   longPress.onPointerDown({
     pointerId: event.pointerId,
@@ -55,6 +124,9 @@ function handlePointerDown(event: PointerEvent): void {
     button: event.button,
     isPrimary: event.isPrimary,
   });
+  if (longPress.isTracking()) {
+    attachWindowListeners();
+  }
 }
 
 function handlePointerMove(event: PointerEvent): void {
@@ -62,6 +134,7 @@ function handlePointerMove(event: PointerEvent): void {
     pointerId: event.pointerId,
     clientX: event.clientX,
     clientY: event.clientY,
+    isInsideTarget: isInsideButtonBounds(event.clientX, event.clientY),
   });
 }
 
@@ -70,11 +143,24 @@ function handlePointerUp(event: PointerEvent): void {
     pointerId: event.pointerId,
     clientX: event.clientX,
     clientY: event.clientY,
+    isInsideTarget: isInsideButtonBounds(event.clientX, event.clientY),
   });
+  syncWindowListeners();
+}
+
+function handlePointerLeave(event: PointerEvent): void {
+  longPress.onPointerLeave(event.pointerId);
+  syncWindowListeners();
+}
+
+function handleLostPointerCapture(event: PointerEvent): void {
+  longPress.onLostPointerCapture(event.pointerId);
+  syncWindowListeners();
 }
 
 function handlePointerCancel(event: PointerEvent): void {
   longPress.onPointerCancel(event.pointerId);
+  syncWindowListeners();
 }
 
 function handleClick(event: MouseEvent): void {
@@ -88,10 +174,17 @@ function handleClick(event: MouseEvent): void {
 
 function handleContextMenu(event: MouseEvent): void {
   // Android WebView の既定テキスト選択/コンテキストメニューを抑止する。
-  // マウス右クリックやキーボード ContextMenu は操作シートを開く代替導線とする。
   event.preventDefault();
-  longPress.cancel();
-  if (event.button === 2 || event.detail === 0) {
+  const pointerType = "pointerType" in event ? (event as PointerEvent).pointerType : undefined;
+  // タッチ/ペン長押し由来の contextmenu では進行中の独自長押しタイマーを潰さず、
+  // 独自コントローラ側（領域判定・移動許容・ゴースト click 抑止）へ一元化する。
+  if (pointerType === "touch" || pointerType === "pen") {
+    return;
+  }
+  // マウス右クリックやキーボード ContextMenu は操作シートを開く代替導線とする。
+  if (event.button === 2 || (!longPress.isTracking() && event.detail === 0)) {
+    longPress.cancel();
+    detachWindowListeners();
     emit("longPress", app);
   }
 }
@@ -100,12 +193,14 @@ function handleKeyDown(event: KeyboardEvent): void {
   if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
     event.preventDefault();
     longPress.cancel();
+    detachWindowListeners();
     emit("longPress", app);
   }
 }
 
 function handleMenuClick(): void {
   longPress.cancel();
+  detachWindowListeners();
   emit("longPress", app);
 }
 </script>
@@ -113,6 +208,7 @@ function handleMenuClick(): void {
 <template>
   <div :class="rowClasses">
     <button
+      ref="buttonRef"
       type="button"
       class="app-row-btn"
       :data-component="app.componentName"
@@ -121,6 +217,8 @@ function handleMenuClick(): void {
       @pointerdown="handlePointerDown"
       @pointermove="handlePointerMove"
       @pointerup="handlePointerUp"
+      @pointerleave="handlePointerLeave"
+      @lostpointercapture="handleLostPointerCapture"
       @pointercancel="handlePointerCancel"
       @click="handleClick"
       @contextmenu="handleContextMenu"

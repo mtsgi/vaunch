@@ -38,6 +38,7 @@ import {
   openDrawerState,
   openMetadataFromSheetState,
   openSettingsState,
+  reconcileNavigationWithApps,
   resolveBackAction,
   setSearchQueryState,
   type LauncherNavigationState,
@@ -114,7 +115,6 @@ let cancelSummarySchedule: (() => void) | null = null;
 let clockTimerId: ReturnType<typeof setTimeout> | null = null;
 let preserveErrorOnNextFetch = false;
 
-const activeLayer = computed(() => getActiveLayer(nav.value));
 const filteredApps = computed(() => filterApps(apps.value, nav.value.query));
 const groupedApps = computed(() => groupApps(apps.value));
 const webApkCount = computed(() =>
@@ -153,6 +153,13 @@ const metadataApp = computed<LauncherApp | null>(() => {
   const component = nav.value.metadataComponent;
   return component ? (appByComponentMap.value.get(component) ?? null) : null;
 });
+
+const activeLayer = computed(() =>
+  getActiveLayer(nav.value, {
+    hasActionSheetApp: actionSheetApp.value !== null,
+    hasMetadataApp: metadataApp.value !== null,
+  }),
+);
 
 const metadataDetail = computed<AppMetadataResult | undefined>(() => {
   const target = metadataApp.value;
@@ -404,7 +411,8 @@ async function loadMetadataIfNeeded(
   const startedAt = performance.now();
   try {
     const detail = await Launcher.getAppMetadata({ packageName: pkg });
-    if (isUnmounted || !syncCoordinator.isCurrentMetadataRequest(token)) {
+    const packageStillInstalled = apps.value.some((entry) => entry.packageName === pkg);
+    if (isUnmounted || !syncCoordinator.isCurrentMetadataRequest(token) || !packageStillInstalled) {
       return;
     }
     detailsByPackage.value = {
@@ -429,7 +437,8 @@ async function loadMetadataIfNeeded(
       vueMountId,
     );
   } catch (error) {
-    if (!isUnmounted && syncCoordinator.isCurrentMetadataRequest(token)) {
+    const packageStillInstalled = apps.value.some((entry) => entry.packageName === pkg);
+    if (!isUnmounted && syncCoordinator.isCurrentMetadataRequest(token) && packageStillInstalled) {
       const classified = classifyMetadataError(error);
       metadataErrorByPackage.value = {
         ...metadataErrorByPackage.value,
@@ -473,6 +482,7 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
   },
   executeFetch: (forceRefresh) => Launcher.getApps({ forceRefresh }),
   onSuccess: (result, token, elapsedMs) => {
+    const previousPackages = new Set(apps.value.map((app) => app.packageName));
     const withTemporarySummaries = carryOverCachedWebApkSummaries(result.apps, apps.value);
     const sortedFresh = sortApps(withTemporarySummaries);
     const changed = !areAppListsEquivalent(apps.value, sortedFresh);
@@ -482,20 +492,67 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
     if (apps.value.length > 0 && currentListSource === "empty") {
       currentListSource = "native";
     }
+
+    const availableComponents = new Set(apps.value.map((app) => app.componentName));
+    const availablePackages = new Set(apps.value.map((app) => app.packageName));
+    const removedPackages: string[] = [];
+    for (const pkg of previousPackages) {
+      if (!availablePackages.has(pkg)) {
+        removedPackages.push(pkg);
+      }
+    }
+
+    if (removedPackages.length > 0) {
+      // 消失パッケージの進行中メタデータ要求を無効化し、遅延レスポンスによる不整合を防ぐ
+      syncCoordinator.invalidateMetadataForPackages(removedPackages);
+      if (
+        loadingMetadataPackage.value !== null &&
+        !availablePackages.has(loadingMetadataPackage.value)
+      ) {
+        loadingMetadataPackage.value = null;
+      }
+      if (!token.forceRefresh) {
+        let detailsChanged = false;
+        const nextDetails = { ...detailsByPackage.value };
+        for (const pkg of removedPackages) {
+          if (pkg in nextDetails) {
+            delete nextDetails[pkg];
+            detailsChanged = true;
+          }
+        }
+        if (detailsChanged) {
+          detailsByPackage.value = nextDetails;
+        }
+
+        let errorsChanged = false;
+        const nextErrors = { ...metadataErrorByPackage.value };
+        for (const pkg of removedPackages) {
+          if (pkg in nextErrors) {
+            delete nextErrors[pkg];
+            errorsChanged = true;
+          }
+        }
+        if (errorsChanged) {
+          metadataErrorByPackage.value = nextErrors;
+        }
+      }
+    }
+
+    // 強制更新に限定せず、正常な最新一覧の反映ごとに操作シート・メタデータ画面の整合を確認する
+    const reconciled = reconcileNavigationWithApps(nav.value, availableComponents);
+    if (reconciled.closedSheet || reconciled.closedMetadata) {
+      nav.value = reconciled.next;
+    }
+
     if (token.forceRefresh) {
       detailsByPackage.value = {};
       metadataErrorByPackage.value = {};
-      if (nav.value.actionSheetComponent !== null && !actionSheetApp.value) {
-        nav.value = closeActionSheetState(nav.value);
-      }
       if (nav.value.metadataComponent !== null) {
         const activeMetaApp = apps.value.find(
           (app) => app.componentName === nav.value.metadataComponent,
         );
         if (activeMetaApp) {
           void loadMetadataIfNeeded(activeMetaApp, { force: true });
-        } else {
-          nav.value = closeMetadataState(nav.value);
         }
       }
     }
@@ -706,7 +763,7 @@ function handleBackPressed(): void {
     "back",
     {
       outcome,
-      layer: getActiveLayer(next),
+      layer: activeLayer.value,
     },
     vueMountId,
   );

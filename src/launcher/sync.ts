@@ -105,6 +105,17 @@ export class AppsSyncCoordinator {
   }
 
   /**
+   * 一覧更新によって消失したパッケージの進行中メタデータ要求を無効化し、
+   * 遅延レスポンスが画面やキャッシュへ書き込まれるのを防ぐ。
+   */
+  invalidateMetadataForPackages(packageNames: Iterable<string>): void {
+    for (const packageName of packageNames) {
+      const nextGen = (this.metadataGenerationByPackage.get(packageName) ?? 0) + 1;
+      this.metadataGenerationByPackage.set(packageName, nextGen);
+    }
+  }
+
+  /**
    * コンポーネントのアンマウント時などに、進行中・待機中の全要求を無効化し、
    * キューに積まれた強制更新を破棄する。
    */

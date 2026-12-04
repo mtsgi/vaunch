@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  createGhostClickGuard,
   createHomeGestureController,
   createLongPressController,
   isInSystemEdgeZone,
@@ -123,10 +124,74 @@ describe("createLongPressController", () => {
     // Dispose releases active timer
     ctrl.onPointerDown({ pointerId: 5, clientX: 100, clientY: 100, button: 0 });
     expect(timers.pendingCount()).toBe(1);
+    expect(ctrl.hasPendingTimer()).toBe(true);
     ctrl.dispose();
     expect(timers.pendingCount()).toBe(0);
+    expect(ctrl.hasPendingTimer()).toBe(false);
     timers.advanceBy(600);
     expect(longPressCount).toBe(0);
+  });
+
+  it("cancels long press on pointermove outside target bounds, pointerleave, lostpointercapture, and outside release without breaking next tap", () => {
+    const timers = createFakeTimers();
+    let longPressCount = 0;
+    const ctrl = createLongPressController({
+      delayMs: 500,
+      moveTolerancePx: 10,
+      onLongPress: () => {
+        longPressCount += 1;
+      },
+      now: timers.now,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    // 1. Small movement (< 10px) crossing outside target element bounds -> cancels immediately
+    //    and suppresses stray synthetic click once without affecting next normal tap
+    ctrl.onPointerDown({ pointerId: 10, clientX: 100, clientY: 100, button: 0, isPrimary: true });
+    expect(ctrl.hasPendingTimer()).toBe(true);
+    ctrl.onPointerMove({ pointerId: 10, clientX: 103, clientY: 100, isInsideTarget: false });
+    expect(ctrl.hasPendingTimer()).toBe(false);
+    timers.advanceBy(600);
+    expect(longPressCount).toBe(0);
+    ctrl.onPointerUp({ pointerId: 10, clientX: 103, clientY: 100, isInsideTarget: false });
+    expect(ctrl.isTracking()).toBe(false);
+    expect(ctrl.consumeClickSuppression()).toBe(true);
+    expect(ctrl.consumeClickSuppression()).toBe(false);
+
+    // 2. Pointer leaves element (e.g. mouse drag out) and releases outside -> no stray timer or activePointer leak
+    ctrl.onPointerDown({ pointerId: 11, clientX: 100, clientY: 100, button: 0, isPrimary: true });
+    ctrl.onPointerLeave(11);
+    expect(ctrl.hasPendingTimer()).toBe(false);
+    timers.advanceBy(600);
+    expect(longPressCount).toBe(0);
+    // Window-level pointerup cleans up pointer tracking
+    ctrl.onPointerUp({ pointerId: 11, clientX: 140, clientY: 100, isInsideTarget: false });
+    expect(ctrl.isTracking()).toBe(false);
+    // Even if browser does not fire click after mouse leave, next normal tap clears suppression immediately
+    ctrl.onPointerDown({ pointerId: 110, clientX: 100, clientY: 100, button: 0, isPrimary: true });
+    timers.advanceBy(60);
+    ctrl.onPointerUp({ pointerId: 110, clientX: 100, clientY: 100, isInsideTarget: true });
+    expect(ctrl.consumeClickSuppression()).toBe(false);
+
+    // 3. lostpointercapture cancels pending timer and cleans tracking
+    ctrl.onPointerDown({ pointerId: 12, clientX: 100, clientY: 100, button: 0, isPrimary: true });
+    expect(ctrl.hasPendingTimer()).toBe(true);
+    ctrl.onLostPointerCapture(12);
+    expect(ctrl.hasPendingTimer()).toBe(false);
+    expect(ctrl.isTracking()).toBe(false);
+    timers.advanceBy(600);
+    expect(longPressCount).toBe(0);
+
+    // 4. Subsequent normal long-press + click suppression still works cleanly
+    ctrl.onPointerDown({ pointerId: 13, clientX: 100, clientY: 100, button: 0, isPrimary: true });
+    timers.advanceBy(500);
+    expect(longPressCount).toBe(1);
+    // Leaving after long press already fired keeps one-shot click suppression intact
+    ctrl.onPointerLeave(13);
+    ctrl.onPointerUp({ pointerId: 13, clientX: 100, clientY: 100 });
+    expect(ctrl.consumeClickSuppression()).toBe(true);
+    expect(ctrl.consumeClickSuppression()).toBe(false);
   });
 });
 
@@ -221,5 +286,102 @@ describe("createHomeGestureController", () => {
     ctrl.onPointerMove({ pointerId: 3, clientX: 180, clientY: 700 });
     ctrl.onPointerUp({ pointerId: 3, clientX: 180, clientY: 700 });
     expect(swipeUps).toBe(0);
+  });
+
+  it("cancels home blank long press on pointerleave, out-of-bounds move, and lostpointercapture", () => {
+    const timers = createFakeTimers();
+    let blankLongPresses = 0;
+
+    const ctrl = createHomeGestureController({
+      getViewport: () => ({ width: 390, height: 844 }),
+      onSwipeUp: () => {},
+      onBlankLongPress: () => {
+        blankLongPresses += 1;
+      },
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onPointerDown(
+      { pointerId: 1, clientX: 180, clientY: 450, button: 0 },
+      { isBlankArea: true },
+    );
+    ctrl.onPointerLeave(1);
+    expect(ctrl.hasPendingTimer()).toBe(false);
+    timers.advanceBy(600);
+    expect(blankLongPresses).toBe(0);
+    ctrl.onPointerUp({ pointerId: 1, clientX: 180, clientY: 450 });
+
+    ctrl.onPointerDown(
+      { pointerId: 2, clientX: 180, clientY: 450, button: 0 },
+      { isBlankArea: true },
+    );
+    ctrl.onPointerMove({ pointerId: 2, clientX: 182, clientY: 450, isInsideTarget: false });
+    expect(ctrl.hasPendingTimer()).toBe(false);
+    timers.advanceBy(600);
+    expect(blankLongPresses).toBe(0);
+    ctrl.onLostPointerCapture(2);
+    expect(ctrl.isTracking()).toBe(false);
+  });
+});
+
+describe("createGhostClickGuard", () => {
+  it("stays armed across long holds after long-press fires, suppresses the release touchend/click once, and never blocks detail=0 or next interaction", () => {
+    let nowMs = 1_000;
+    const guard = createGhostClickGuard({
+      suppressWindowMs: 450,
+      now: () => nowMs,
+    });
+
+    // Long press fires while finger (pointerId=7) is still held down
+    guard.armWhilePointerDown(7);
+    expect(guard.isArmed()).toBe(true);
+    expect(guard.shouldPreventTouchEnd()).toBe(true);
+
+    // User holds finger down for 2 more seconds after sheet opened -> still armed!
+    nowMs += 2_000;
+    expect(guard.isArmed()).toBe(true);
+    expect(guard.shouldPreventTouchEnd()).toBe(true);
+
+    // Keyboard / TalkBack click (detail === 0) is never suppressed
+    expect(guard.consumeClickSuppression(0)).toBe(false);
+    expect(guard.isArmed()).toBe(true);
+
+    // User finally lifts finger -> transitions to short post-up suppression window
+    guard.onPointerUp(7);
+    expect(guard.shouldPreventTouchEnd()).toBe(true);
+    // Synthetic browser ghost click (detail === 1) is suppressed once and immediately disarms
+    expect(guard.consumeClickSuppression(1)).toBe(true);
+    expect(guard.isArmed()).toBe(false);
+    expect(guard.consumeClickSuppression(1)).toBe(false);
+  });
+
+  it("immediately disarms on new pointerdown/keydown or pointercancel so next normal tap is never swallowed", () => {
+    let nowMs = 5_000;
+    const guard = createGhostClickGuard({
+      suppressWindowMs: 450,
+      now: () => nowMs,
+    });
+
+    // Case 1: outside release arms post-up suppression, no ghost click fires, user taps immediately 20ms later
+    guard.armAfterPointerUp();
+    expect(guard.isArmed()).toBe(true);
+    nowMs += 20;
+    guard.onNewInteraction();
+    expect(guard.isArmed()).toBe(false);
+    expect(guard.shouldPreventTouchEnd()).toBe(false);
+    expect(guard.consumeClickSuppression(1)).toBe(false);
+
+    // Case 2: pointercancel while waiting for finger lift clears guard
+    guard.armWhilePointerDown(9);
+    guard.onPointerCancel(9);
+    expect(guard.isArmed()).toBe(false);
+    expect(guard.consumeClickSuppression(1)).toBe(false);
+
+    // Case 3: expires automatically after suppressWindowMs
+    guard.armAfterPointerUp();
+    nowMs += 500;
+    expect(guard.isArmed()).toBe(false);
+    expect(guard.consumeClickSuppression(1)).toBe(false);
   });
 });

@@ -127,6 +127,24 @@ describe("AppsSyncCoordinator race-condition guards", () => {
     coordinator.finishListFetch(manualToken);
   });
 
+  it("invalidates in-flight metadata requests for packages removed during a normal initial list fetch", () => {
+    const coordinator = new AppsSyncCoordinator();
+    const bootToken = coordinator.beginListFetch(false)!;
+
+    // While initial getApps(false) is still in flight, user opens metadata for cached apps
+    const removedMetaReq = coordinator.beginMetadataFetch("com.example.gone");
+    const survivingMetaReq = coordinator.beginMetadataFetch("com.android.chrome");
+    expect(coordinator.isCurrentMetadataRequest(removedMetaReq)).toBe(true);
+    expect(coordinator.isCurrentMetadataRequest(survivingMetaReq)).toBe(true);
+
+    // Initial getApps(false) resolves and detects com.example.gone is no longer installed
+    coordinator.invalidateMetadataForPackages(["com.example.gone"]);
+    coordinator.finishListFetch(bootToken);
+
+    expect(coordinator.isCurrentMetadataRequest(removedMetaReq)).toBe(false);
+    expect(coordinator.isCurrentMetadataRequest(survivingMetaReq)).toBe(true);
+  });
+
   it("discards older overlapping WebAPK summary revalidation when a newer summary starts in same list generation", () => {
     const coordinator = new AppsSyncCoordinator();
     const listToken = coordinator.beginListFetch(false)!;

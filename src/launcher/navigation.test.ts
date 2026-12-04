@@ -10,6 +10,7 @@ import {
   openDrawerState,
   openMetadataFromSheetState,
   openSettingsState,
+  reconcileNavigationWithApps,
   resolveBackAction,
   setSearchQueryState,
 } from "./navigation";
@@ -146,5 +147,75 @@ describe("launcher navigation state machine", () => {
     expect(closed.drawerOpen).toBe(false);
     expect(closed.query).toBe("test");
     expect(closed.drawerScrollResetSeq).toBe(0);
+  });
+
+  it("reconciles action sheet and metadata screen when target app disappears while preserving drawer search/scroll", () => {
+    // 1. Action sheet opened from drawer with active search query
+    let sheetState = openDrawerState(createInitialNavigationState());
+    sheetState = setSearchQueryState(sheetState, "gone");
+    sheetState = openActionSheetState(sheetState, "com.example.gone/.Main", "drawer");
+
+    const available = new Set(["com.android.chrome/.Main"]);
+    const reconciledSheet = reconcileNavigationWithApps(sheetState, available);
+    expect(reconciledSheet.closedSheet).toBe(true);
+    expect(reconciledSheet.closedMetadata).toBe(false);
+    expect(getActiveLayer(reconciledSheet.next)).toBe("drawer");
+    expect(reconciledSheet.next.drawerOpen).toBe(true);
+    expect(reconciledSheet.next.query).toBe("gone");
+    expect(reconciledSheet.next.drawerScrollResetSeq).toBe(0);
+
+    // 2. Metadata screen opened from drawer with active search query
+    let metaState = openMetadataFromSheetState(sheetState);
+    const reconciledMeta = reconcileNavigationWithApps(metaState, available);
+    expect(reconciledMeta.closedSheet).toBe(false);
+    expect(reconciledMeta.closedMetadata).toBe(true);
+    expect(getActiveLayer(reconciledMeta.next)).toBe("drawer");
+    expect(reconciledMeta.next.drawerOpen).toBe(true);
+    expect(reconciledMeta.next.query).toBe("gone");
+    expect(reconciledMeta.next.drawerScrollResetSeq).toBe(0);
+
+    // 3. Metadata opened from home favorite returns cleanly to home
+    let homeMetaState = openActionSheetState(
+      createInitialNavigationState(),
+      "com.example.gone/.Main",
+      "home",
+    );
+    homeMetaState = openMetadataFromSheetState(homeMetaState);
+    const reconciledHomeMeta = reconcileNavigationWithApps(homeMetaState, available);
+    expect(reconciledHomeMeta.closedMetadata).toBe(true);
+    expect(getActiveLayer(reconciledHomeMeta.next)).toBe("home");
+    expect(reconciledHomeMeta.next.drawerOpen).toBe(false);
+  });
+
+  it("keeps action sheet and metadata screen open when target app still exists", () => {
+    let sheetState = openDrawerState(createInitialNavigationState());
+    sheetState = setSearchQueryState(sheetState, "chrome");
+    sheetState = openActionSheetState(sheetState, "com.android.chrome/.Main", "drawer");
+
+    const available = new Set(["com.android.chrome/.Main"]);
+    const reconciledSheet = reconcileNavigationWithApps(sheetState, available);
+    expect(reconciledSheet.closedSheet).toBe(false);
+    expect(reconciledSheet.next).toBe(sheetState);
+    expect(getActiveLayer(reconciledSheet.next)).toBe("sheet");
+
+    const metaState = openMetadataFromSheetState(sheetState);
+    const reconciledMeta = reconcileNavigationWithApps(metaState, available);
+    expect(reconciledMeta.closedMetadata).toBe(false);
+    expect(reconciledMeta.next).toBe(metaState);
+    expect(getActiveLayer(reconciledMeta.next)).toBe("metadata");
+  });
+
+  it("never leaves background layers inert when actionSheetApp or metadataApp cannot be resolved", () => {
+    let sheetState = openDrawerState(createInitialNavigationState());
+    sheetState = openActionSheetState(sheetState, "com.example.gone/.Main", "drawer");
+    expect(getActiveLayer(sheetState, { hasActionSheetApp: false })).toBe("drawer");
+
+    let metaState = openMetadataFromSheetState(sheetState);
+    expect(getActiveLayer(metaState, { hasMetadataApp: false })).toBe("drawer");
+
+    const homeMetaState = openMetadataFromSheetState(
+      openActionSheetState(createInitialNavigationState(), "com.example.gone/.Main", "home"),
+    );
+    expect(getActiveLayer(homeMetaState, { hasMetadataApp: false })).toBe("home");
   });
 });

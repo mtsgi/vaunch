@@ -1,6 +1,6 @@
 <script setup lang="ts" vapor>
-import { onUnmounted, ref, watch } from "vue";
-import { createHomeGestureController } from "../launcher/gestures";
+import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { armGlobalPostGestureClickGuard, createHomeGestureController } from "../launcher/gestures";
 import type { LauncherApp } from "../plugins/launcher";
 import AppRow from "./AppRow.vue";
 import ClockDisplay from "./ClockDisplay.vue";
@@ -32,7 +32,13 @@ const emit = defineEmits<{
   dismissError: [];
 }>();
 
+const homeRef = ref<HTMLElement | null>(null);
 const favoritesContainerRef = ref<HTMLElement | null>(null);
+const isFavoritesScrollable = ref(false);
+
+let capturedPointerId: number | null = null;
+let windowListenersAttached = false;
+let favoritesResizeObserver: ResizeObserver | null = null;
 
 const homeGesture = createHomeGestureController({
   getViewport: () => ({
@@ -40,24 +46,133 @@ const homeGesture = createHomeGestureController({
     height: typeof window !== "undefined" ? window.innerHeight : 0,
   }),
   onSwipeUp: () => {
+    releaseCaptureIfNeeded();
+    detachWindowListeners();
     emit("openDrawer");
   },
-  onBlankLongPress: () => {
+  onBlankLongPress: (pointerId) => {
+    armGlobalPostGestureClickGuard("awaiting_up", pointerId);
+    releaseCaptureIfNeeded();
+    detachWindowListeners();
     emit("openSettings");
   },
 });
+
+function updateFavoritesScrollable(): void {
+  const container = favoritesContainerRef.value;
+  if (!container) {
+    isFavoritesScrollable.value = false;
+    return;
+  }
+  isFavoritesScrollable.value = container.scrollHeight > container.clientHeight + 2;
+}
+
+function releaseCaptureIfNeeded(pointerId?: number): void {
+  const targetId = pointerId ?? capturedPointerId;
+  const el = homeRef.value;
+  if (targetId !== null && el) {
+    try {
+      if (typeof el.hasPointerCapture === "function" && el.hasPointerCapture(targetId)) {
+        el.releasePointerCapture(targetId);
+      }
+    } catch {
+      // 合成イベントや既に解放済みのキャプチャは無視
+    }
+  }
+  if (pointerId === undefined || capturedPointerId === pointerId) {
+    capturedPointerId = null;
+  }
+}
+
+function detachWindowListeners(): void {
+  if (!windowListenersAttached || typeof window === "undefined") {
+    return;
+  }
+  windowListenersAttached = false;
+  window.removeEventListener("pointerup", handleWindowPointerUp, true);
+  window.removeEventListener("pointercancel", handleWindowPointerCancel, true);
+  window.removeEventListener("blur", handleWindowBlur);
+}
+
+function attachWindowListeners(): void {
+  if (windowListenersAttached || typeof window === "undefined") {
+    return;
+  }
+  windowListenersAttached = true;
+  window.addEventListener("pointerup", handleWindowPointerUp, true);
+  window.addEventListener("pointercancel", handleWindowPointerCancel, true);
+  window.addEventListener("blur", handleWindowBlur);
+}
+
+function syncTrackingCleanup(pointerId?: number): void {
+  if (!homeGesture.isTracking()) {
+    releaseCaptureIfNeeded(pointerId);
+    detachWindowListeners();
+  }
+}
+
+function handleWindowPointerUp(event: PointerEvent): void {
+  homeGesture.onPointerUp({
+    pointerId: event.pointerId,
+    clientX: event.clientX,
+    clientY: event.clientY,
+  });
+  syncTrackingCleanup(event.pointerId);
+}
+
+function handleWindowPointerCancel(event: PointerEvent): void {
+  homeGesture.onPointerCancel(event.pointerId);
+  syncTrackingCleanup(event.pointerId);
+}
+
+function handleWindowBlur(): void {
+  homeGesture.cancel();
+  releaseCaptureIfNeeded();
+  detachWindowListeners();
+}
 
 watch(
   () => active,
   (isActive) => {
     if (!isActive) {
       homeGesture.cancel();
+      releaseCaptureIfNeeded();
+      detachWindowListeners();
+    } else {
+      void nextTick(updateFavoritesScrollable);
     }
   },
 );
 
+watch(
+  () => favoriteApps.length,
+  () => {
+    void nextTick(updateFavoritesScrollable);
+  },
+);
+
+onMounted(() => {
+  updateFavoritesScrollable();
+  if (typeof window !== "undefined") {
+    window.addEventListener("resize", updateFavoritesScrollable);
+  }
+  if (typeof ResizeObserver !== "undefined" && favoritesContainerRef.value) {
+    favoritesResizeObserver = new ResizeObserver(() => {
+      updateFavoritesScrollable();
+    });
+    favoritesResizeObserver.observe(favoritesContainerRef.value);
+  }
+});
+
 onUnmounted(() => {
   homeGesture.dispose();
+  releaseCaptureIfNeeded();
+  detachWindowListeners();
+  if (typeof window !== "undefined") {
+    window.removeEventListener("resize", updateFavoritesScrollable);
+  }
+  favoritesResizeObserver?.disconnect();
+  favoritesResizeObserver = null;
 });
 
 function isScrollableFavoritesTarget(target: EventTarget | null): boolean {
@@ -65,7 +180,11 @@ function isScrollableFavoritesTarget(target: EventTarget | null): boolean {
   if (!container || !(target instanceof Node) || !container.contains(target)) {
     return false;
   }
-  return container.scrollHeight > container.clientHeight + 2;
+  const scrollable = container.scrollHeight > container.clientHeight + 2;
+  if (scrollable !== isFavoritesScrollable.value) {
+    isFavoritesScrollable.value = scrollable;
+  }
+  return scrollable;
 }
 
 function isBlankAreaTarget(target: EventTarget | null): boolean {
@@ -75,16 +194,34 @@ function isBlankAreaTarget(target: EventTarget | null): boolean {
   return target.closest("button, a, input, [data-home-non-blank]") === null;
 }
 
+function isInsideHomeBounds(clientX: number, clientY: number): boolean {
+  const el = homeRef.value;
+  if (!el) {
+    return true;
+  }
+  const rect = el.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) {
+    return true;
+  }
+  return (
+    clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom
+  );
+}
+
 function handlePointerDown(event: PointerEvent): void {
   if (!active) {
     return;
   }
   if (isScrollableFavoritesTarget(event.target)) {
     homeGesture.cancel();
+    releaseCaptureIfNeeded();
+    detachWindowListeners();
     return;
   }
   if (event.target instanceof Element && event.target.closest("button, a, input") !== null) {
     homeGesture.cancel();
+    releaseCaptureIfNeeded();
+    detachWindowListeners();
     return;
   }
   homeGesture.onPointerDown(
@@ -97,6 +234,19 @@ function handlePointerDown(event: PointerEvent): void {
     },
     { isBlankArea: isBlankAreaTarget(event.target) },
   );
+
+  if (homeGesture.isTracking()) {
+    attachWindowListeners();
+    const el = homeRef.value;
+    if (el && typeof el.setPointerCapture === "function") {
+      try {
+        el.setPointerCapture(event.pointerId);
+        capturedPointerId = event.pointerId;
+      } catch {
+        // 合成イベント等では pointer capture 不可のため window リスナーでフォールバックする
+      }
+    }
+  }
 }
 
 function handlePointerMove(event: PointerEvent): void {
@@ -104,6 +254,7 @@ function handlePointerMove(event: PointerEvent): void {
     pointerId: event.pointerId,
     clientX: event.clientX,
     clientY: event.clientY,
+    isInsideTarget: isInsideHomeBounds(event.clientX, event.clientY),
   });
 }
 
@@ -113,10 +264,22 @@ function handlePointerUp(event: PointerEvent): void {
     clientX: event.clientX,
     clientY: event.clientY,
   });
+  syncTrackingCleanup(event.pointerId);
+}
+
+function handlePointerLeave(event: PointerEvent): void {
+  homeGesture.onPointerLeave(event.pointerId);
+}
+
+function handleLostPointerCapture(event: PointerEvent): void {
+  homeGesture.onLostPointerCapture(event.pointerId);
+  releaseCaptureIfNeeded(event.pointerId);
+  syncTrackingCleanup(event.pointerId);
 }
 
 function handlePointerCancel(event: PointerEvent): void {
   homeGesture.onPointerCancel(event.pointerId);
+  syncTrackingCleanup(event.pointerId);
 }
 
 function handleContextMenu(event: MouseEvent): void {
@@ -128,6 +291,7 @@ function handleContextMenu(event: MouseEvent): void {
 
 <template>
   <main
+    ref="homeRef"
     class="screen-layer home-screen"
     :inert="!active"
     :aria-hidden="!active"
@@ -135,9 +299,13 @@ function handleContextMenu(event: MouseEvent): void {
     @pointerdown="handlePointerDown"
     @pointermove="handlePointerMove"
     @pointerup="handlePointerUp"
+    @pointerleave="handlePointerLeave"
+    @lostpointercapture="handleLostPointerCapture"
     @pointercancel="handlePointerCancel"
     @contextmenu="handleContextMenu"
   >
+    <div aria-hidden="true" class="home-gesture-backdrop" />
+
     <div class="home-inner">
       <header class="home-topbar">
         <button
@@ -186,7 +354,12 @@ function handleContextMenu(event: MouseEvent): void {
           <ClockDisplay :now="now" />
         </div>
 
-        <div ref="favoritesContainerRef" class="home-favorites-column" :data-align="favoritesAlign">
+        <div
+          ref="favoritesContainerRef"
+          class="home-favorites-column"
+          :data-align="favoritesAlign"
+          :data-scrollable="isFavoritesScrollable ? 'true' : 'false'"
+        >
           <ul v-if="favoriteApps.length > 0" class="home-favorites-list">
             <li
               v-for="app in favoriteApps"

@@ -184,10 +184,22 @@ body,
   z-index: 1;
   user-select: none;
   -webkit-user-select: none;
-  touch-action: pan-y;
+  /* 祖先要素でパン方向を制限すると子要素のお気に入りスクロール (pan-y) と積集合で競合するため auto を維持する */
+  touch-action: auto;
+}
+
+.home-gesture-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  /* 空白領域での上スワイプをブラウザ縦パンによる pointercancel から保護しつつ、ピンチズーム等の A11y を維持する */
+  touch-action: pan-x pinch-zoom;
 }
 
 .home-inner {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -205,6 +217,16 @@ body,
   align-items: center;
   flex-shrink: 0;
   margin-right: -12px;
+  pointer-events: none;
+}
+
+.home-settings-btn {
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+
+.home-inner > .inline-banner {
+  pointer-events: auto;
 }
 
 .home-body {
@@ -215,10 +237,13 @@ body,
   gap: 24px;
   padding-top: clamp(16px, 6vh, 56px);
   padding-bottom: 12px;
+  pointer-events: none;
 }
 
 .home-clock-column {
   flex-shrink: 0;
+  pointer-events: auto;
+  touch-action: pan-x pinch-zoom;
 }
 
 .clock-display {
@@ -250,6 +275,13 @@ body,
   -webkit-overflow-scrolling: touch;
   display: flex;
   flex-direction: column;
+  pointer-events: auto;
+  touch-action: pan-x pinch-zoom;
+}
+
+/* お気に入りが多数あり縦スクロールが必要な場合のみ縦パンを許可し、空白領域の上スワイプと両立する */
+.home-favorites-column[data-scrollable="true"] {
+  touch-action: pan-y pinch-zoom;
 }
 
 .home-favorites-column[data-align="top"] {
@@ -283,11 +315,14 @@ body,
   align-items: center;
   flex-shrink: 0;
   padding-top: 4px;
+  pointer-events: none;
 }
 
 .home-drawer-trigger {
   min-width: 64px;
   min-height: 48px;
+  pointer-events: auto;
+  touch-action: manipulation;
 }
 
 /* ====================

@@ -37,15 +37,24 @@ export function createInitialNavigationState(): LauncherNavigationState {
   };
 }
 
+export interface ActiveLayerAvailability {
+  hasActionSheetApp?: boolean;
+  hasMetadataApp?: boolean;
+}
+
 /**
  * 現在操作可能であるべき最前面レイヤーを 1 つに特定する。
  * 背面レイヤーへのタッチ・フォーカス・支援技術操作の抑止 (inert / aria-hidden) に使用する。
+ * 対象アプリが解決できない場合は存在しない画面を最前面とみなさず、背面画面が inert 固定になるのを防ぐ。
  */
-export function getActiveLayer(state: LauncherNavigationState): ActiveLayer {
-  if (state.actionSheetComponent !== null) {
+export function getActiveLayer(
+  state: LauncherNavigationState,
+  availability?: ActiveLayerAvailability,
+): ActiveLayer {
+  if (state.actionSheetComponent !== null && availability?.hasActionSheetApp !== false) {
     return "sheet";
   }
-  if (state.metadataComponent !== null) {
+  if (state.metadataComponent !== null && availability?.hasMetadataApp !== false) {
     return "metadata";
   }
   if (state.settingsOpen) {
@@ -57,8 +66,11 @@ export function getActiveLayer(state: LauncherNavigationState): ActiveLayer {
   return "home";
 }
 
-export function isAtHomeScreen(state: LauncherNavigationState): boolean {
-  return getActiveLayer(state) === "home";
+export function isAtHomeScreen(
+  state: LauncherNavigationState,
+  availability?: ActiveLayerAvailability,
+): boolean {
+  return getActiveLayer(state, availability) === "home";
 }
 
 export function openDrawerState(state: LauncherNavigationState): LauncherNavigationState {
@@ -294,4 +306,35 @@ export function applyExplicitHomeIntent(
     applied: needsReset,
     reason: needsReset ? "reset_to_home" : "already_home",
   };
+}
+
+export interface ReconcileNavigationResult {
+  next: LauncherNavigationState;
+  closedSheet: boolean;
+  closedMetadata: boolean;
+}
+
+/**
+ * 正常なアプリ一覧の反映後に、表示中の操作シート・メタデータ画面の対象アプリが存在するか整合確認する。
+ * 対象アプリが消失した場合のみ対応する画面を安全に閉じ、ドロワー経由であれば検索・スクロール状態を維持する。
+ */
+export function reconcileNavigationWithApps(
+  state: LauncherNavigationState,
+  availableComponents: ReadonlySet<string>,
+): ReconcileNavigationResult {
+  let next = state;
+  let closedSheet = false;
+  let closedMetadata = false;
+
+  if (next.actionSheetComponent !== null && !availableComponents.has(next.actionSheetComponent)) {
+    next = closeActionSheetState(next);
+    closedSheet = true;
+  }
+
+  if (next.metadataComponent !== null && !availableComponents.has(next.metadataComponent)) {
+    next = closeMetadataState(next);
+    closedMetadata = true;
+  }
+
+  return { next, closedSheet, closedMetadata };
 }
