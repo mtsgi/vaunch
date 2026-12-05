@@ -2,6 +2,11 @@
 import { App as CapacitorApp } from "@capacitor/app";
 import type { PluginListenerHandle } from "@capacitor/core";
 import { computed, onMounted, onUnmounted, ref } from "vue";
+import AppActionSheet from "./components/AppActionSheet.vue";
+import AppMetadataScreen from "./components/AppMetadataScreen.vue";
+import AppsScreen from "./components/AppsScreen.vue";
+import HomeScreen from "./components/HomeScreen.vue";
+import SettingsScreen from "./components/SettingsScreen.vue";
 import {
   applyAppMetadataDetailToApps,
   applyWebApkSummaryRevalidation,
@@ -12,15 +17,37 @@ import {
   saveAppsCache,
   shouldPersistAppsCache,
 } from "./launcher/cache";
+import { getMsUntilNextMinute } from "./launcher/clock";
 import {
   filterApps,
   formatMetadataEntries,
+  groupApps,
   sortApps,
   type FormattedMetadataEntry,
 } from "./launcher/logic";
+import {
+  applyExplicitHomeIntent,
+  applyLaunchSuccessReset,
+  closeActionSheetState,
+  closeDrawerState,
+  closeMetadataState,
+  closeSettingsState,
+  createInitialNavigationState,
+  getActiveLayer,
+  openActionSheetState,
+  openDrawerState,
+  openMetadataFromSheetState,
+  openSettingsState,
+  reconcileNavigationWithApps,
+  resolveBackAction,
+  setSearchQueryState,
+  type LauncherNavigationState,
+  type MetadataReturnTarget,
+} from "./launcher/navigation";
 import { emitPerf, nextVueMountId, scheduleAfterPaint } from "./launcher/perf";
 import { AppsSyncCoordinator, createAppsFetchRunner } from "./launcher/sync";
 import {
+  classifyMetadataError,
   getPluginErrorCode,
   getPluginErrorMessage,
   getSafeErrorLogCode,
@@ -29,10 +56,13 @@ import {
   type AppMetadataResult,
   type GetAppsResult,
   type LauncherApp,
+  type MetadataErrorInfo,
   type WebApkInfo,
 } from "./plugins/launcher";
 
 const HOME_STATUS_DEDUP_MS = 300;
+const VISUAL_VIEWPORT_IME_DELTA_PX = 80;
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0";
 
 const androidPlatform = isAndroidNative();
 const storage = androidPlatform ? getSafeLocalStorage() : null;
@@ -40,8 +70,8 @@ const initialCache = androidPlatform
   ? loadAppsCache(storage)
   : { status: "miss" as const, apps: [] as LauncherApp[], ageMs: null, savedAt: null };
 
+// 共有状態（画面切替・画面サイズ変更で再初期化しない）
 const apps = ref<LauncherApp[]>(initialCache.apps);
-const query = ref("");
 const isLoading = ref(false);
 const isCheckingHome = ref(false);
 const isRequestingHome = ref(false);
@@ -49,15 +79,31 @@ const isDefaultHome = ref<boolean | null>(null);
 const roleUnavailable = ref(false);
 const errorMessage = ref<string | null>(null);
 const lastFetchMs = ref<number | null>(null);
-const expandedComponent = ref<string | null>(null);
 const detailsByPackage = ref<Record<string, AppMetadataResult>>({});
 const loadingMetadataPackage = ref<string | null>(null);
-const metadataErrorByPackage = ref<Record<string, string>>({});
+const metadataErrorByPackage = ref<Record<string, MetadataErrorInfo>>({});
+
+// 将来の #4（お気に入り永続化・配置設定）接続用の受け口（#3 では空配列・下寄り固定）
+const favoriteComponents = ref<readonly string[]>([]);
+const favoritesAlign = ref<"top" | "center" | "bottom">("bottom");
+
+// ナビゲーション状態
+const nav = ref<LauncherNavigationState>(createInitialNavigationState());
+// 初回ペイントの軽量性を保つため、ドロワー内リストは初回ペイント後または初回オープン時に描画を有効化し、以降は維持する
+const drawerContentReady = ref(false);
+
+// 時計（分単位更新・バックグラウンド抑制）
+const clockNow = ref(new Date());
+
+// IME 表示時に visualViewport のみが縮む環境向けの高さ同期（adjustResize 二重適用を回避）
+const viewportOverrideHeightPx = ref<number | null>(null);
+const isVisualViewportImeOpen = ref(false);
 
 const syncCoordinator = new AppsSyncCoordinator();
 
 let vueMountId = 0;
 let isUnmounted = false;
+let isAppActive = true;
 let lastCacheSavedAt: number | null = initialCache.status === "hit" ? initialCache.savedAt : null;
 let currentListSource: "empty" | "cache" | "native" =
   initialCache.apps.length > 0 ? "cache" : "empty";
@@ -66,42 +112,147 @@ let lastHomeCheckAt = 0;
 let cancelFirstPaint: (() => void) | null = null;
 let cancelListPaint: (() => void) | null = null;
 let cancelSummarySchedule: (() => void) | null = null;
+let clockTimerId: ReturnType<typeof setTimeout> | null = null;
+let preserveErrorOnNextFetch = false;
 
-const filteredApps = computed(() => filterApps(apps.value, query.value));
+const filteredApps = computed(() => filterApps(apps.value, nav.value.query));
+const groupedApps = computed(() => groupApps(apps.value));
+const webApkCount = computed(() =>
+  apps.value.reduce((count, app) => count + (app.isWebApk ? 1 : 0), 0),
+);
 
-const appCountText = computed(() => {
-  const total = apps.value.length;
-  const shown = filteredApps.value.length;
-  if (query.value.trim().length > 0) {
-    return `${shown} / ${total} 件`;
+const appByComponentMap = computed(() => {
+  const map = new Map<string, LauncherApp>();
+  for (const app of apps.value) {
+    map.set(app.componentName, app);
   }
-  return `${total} 件`;
+  return map;
 });
 
-const homeStatusText = computed(() => {
-  if (!androidPlatform) {
-    return "Android 専用";
+const favoriteApps = computed<LauncherApp[]>(() => {
+  if (favoriteComponents.value.length === 0) {
+    return [];
   }
-  if (isCheckingHome.value && isDefaultHome.value === null) {
-    return "HOME 確認中...";
+  const byComponent = appByComponentMap.value;
+  const resolved: LauncherApp[] = [];
+  for (const componentName of favoriteComponents.value) {
+    const found = byComponent.get(componentName);
+    if (found) {
+      resolved.push(found);
+    }
   }
-  return isDefaultHome.value ? "標準ホーム: 設定済み" : "標準ホーム: 未設定";
+  return resolved;
 });
 
-function getResolvedWebApk(app: LauncherApp): WebApkInfo | undefined {
-  const detail = detailsByPackage.value[app.packageName];
-  if (detail) {
-    return detail.webApk;
-  }
-  return app.webApk;
-}
+const actionSheetApp = computed<LauncherApp | null>(() => {
+  const component = nav.value.actionSheetComponent;
+  return component ? (appByComponentMap.value.get(component) ?? null) : null;
+});
 
-function getResolvedMetadataEntries(app: LauncherApp): FormattedMetadataEntry[] {
-  const detail = detailsByPackage.value[app.packageName];
+const metadataApp = computed<LauncherApp | null>(() => {
+  const component = nav.value.metadataComponent;
+  return component ? (appByComponentMap.value.get(component) ?? null) : null;
+});
+
+const activeLayer = computed(() =>
+  getActiveLayer(nav.value, {
+    hasActionSheetApp: actionSheetApp.value !== null,
+    hasMetadataApp: metadataApp.value !== null,
+  }),
+);
+
+const metadataDetail = computed<AppMetadataResult | undefined>(() => {
+  const target = metadataApp.value;
+  return target ? detailsByPackage.value[target.packageName] : undefined;
+});
+
+const metadataWebApk = computed<WebApkInfo | undefined>(() => {
+  const target = metadataApp.value;
+  if (!target) {
+    return undefined;
+  }
+  return metadataDetail.value?.webApk ?? target.webApk;
+});
+
+const metadataEntries = computed<FormattedMetadataEntry[]>(() => {
+  const target = metadataApp.value;
+  if (!target) {
+    return [];
+  }
+  const detail = metadataDetail.value;
   if (detail) {
     return formatMetadataEntries({ metadata: detail.metadata, webApk: detail.webApk });
   }
-  return formatMetadataEntries(app);
+  return formatMetadataEntries(target);
+});
+
+const isMetadataLoading = computed(() => {
+  const target = metadataApp.value;
+  return target !== null && loadingMetadataPackage.value === target.packageName;
+});
+
+const metadataErrorInfo = computed<MetadataErrorInfo | null>(() => {
+  const target = metadataApp.value;
+  if (!target) {
+    return null;
+  }
+  return metadataErrorByPackage.value[target.packageName] ?? null;
+});
+
+const shellStyle = computed(() =>
+  viewportOverrideHeightPx.value !== null
+    ? { height: `${viewportOverrideHeightPx.value}px` }
+    : undefined,
+);
+
+function stopClockTimer(): void {
+  if (clockTimerId !== null) {
+    clearTimeout(clockTimerId);
+    clockTimerId = null;
+  }
+}
+
+function scheduleNextClockTick(): void {
+  stopClockTimer();
+  if (isUnmounted || !isAppActive) {
+    return;
+  }
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+    return;
+  }
+  const delayMs = getMsUntilNextMinute(clockNow.value);
+  clockTimerId = setTimeout(() => {
+    clockTimerId = null;
+    clockNow.value = new Date();
+    scheduleNextClockTick();
+  }, delayMs);
+}
+
+function syncClockNow(): void {
+  clockNow.value = new Date();
+  scheduleNextClockTick();
+}
+
+function syncViewportHeight(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  const vv = window.visualViewport;
+  if (!vv) {
+    viewportOverrideHeightPx.value = null;
+    isVisualViewportImeOpen.value = false;
+    return;
+  }
+  const layoutHeight = window.innerHeight;
+  const visualHeight = Math.round(vv.height);
+  const delta = layoutHeight - visualHeight;
+  if (delta > VISUAL_VIEWPORT_IME_DELTA_PX) {
+    viewportOverrideHeightPx.value = visualHeight;
+    isVisualViewportImeOpen.value = true;
+  } else {
+    viewportOverrideHeightPx.value = null;
+    isVisualViewportImeOpen.value = false;
+  }
 }
 
 function persistCacheIfNeeded(changed: boolean): void {
@@ -238,6 +389,79 @@ async function revalidateWebApkSummaries(expectedListGeneration: number): Promis
   }
 }
 
+async function loadMetadataIfNeeded(
+  app: LauncherApp,
+  options?: { force?: boolean },
+): Promise<void> {
+  if (!androidPlatform) {
+    return;
+  }
+  const pkg = app.packageName;
+  if (!options?.force && (detailsByPackage.value[pkg] || loadingMetadataPackage.value === pkg)) {
+    return;
+  }
+  const token = syncCoordinator.beginMetadataFetch(pkg);
+  loadingMetadataPackage.value = pkg;
+  if (metadataErrorByPackage.value[pkg]) {
+    const nextErrors = { ...metadataErrorByPackage.value };
+    delete nextErrors[pkg];
+    metadataErrorByPackage.value = nextErrors;
+  }
+
+  const startedAt = performance.now();
+  try {
+    const detail = await Launcher.getAppMetadata({ packageName: pkg });
+    const packageStillInstalled = apps.value.some((entry) => entry.packageName === pkg);
+    if (isUnmounted || !syncCoordinator.isCurrentMetadataRequest(token) || !packageStillInstalled) {
+      return;
+    }
+    detailsByPackage.value = {
+      ...detailsByPackage.value,
+      [pkg]: detail,
+    };
+    if (app.isWebApk) {
+      const updated = applyAppMetadataDetailToApps(apps.value, detail);
+      if (!areAppListsEquivalent(apps.value, updated)) {
+        apps.value = updated;
+        persistCacheIfNeeded(true);
+      }
+    }
+    emitPerf(
+      "getAppMetadata",
+      {
+        isWebApk: app.isWebApk,
+        entryCount: Object.keys(detail.metadata).length,
+        status: detail.metadataStatus ?? (Object.keys(detail.metadata).length > 0 ? "ok" : "empty"),
+        elapsedMs: Math.round(performance.now() - startedAt),
+      },
+      vueMountId,
+    );
+  } catch (error) {
+    const packageStillInstalled = apps.value.some((entry) => entry.packageName === pkg);
+    if (!isUnmounted && syncCoordinator.isCurrentMetadataRequest(token) && packageStillInstalled) {
+      const classified = classifyMetadataError(error);
+      metadataErrorByPackage.value = {
+        ...metadataErrorByPackage.value,
+        [pkg]: classified,
+      };
+      emitPerf(
+        "getAppMetadataFailed",
+        {
+          isWebApk: app.isWebApk,
+          code: getSafeErrorLogCode(error),
+          kind: classified.kind,
+          elapsedMs: Math.round(performance.now() - startedAt),
+        },
+        vueMountId,
+      );
+    }
+  } finally {
+    if (loadingMetadataPackage.value === pkg && syncCoordinator.isCurrentMetadataRequest(token)) {
+      loadingMetadataPackage.value = null;
+    }
+  }
+}
+
 const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
   coordinator: syncCoordinator,
   isUnmounted: () => isUnmounted,
@@ -251,10 +475,14 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
       metadataErrorByPackage.value = {};
       loadingMetadataPackage.value = null;
     }
-    errorMessage.value = null;
+    if (!preserveErrorOnNextFetch) {
+      errorMessage.value = null;
+    }
+    preserveErrorOnNextFetch = false;
   },
   executeFetch: (forceRefresh) => Launcher.getApps({ forceRefresh }),
   onSuccess: (result, token, elapsedMs) => {
+    const previousPackages = new Set(apps.value.map((app) => app.packageName));
     const withTemporarySummaries = carryOverCachedWebApkSummaries(result.apps, apps.value);
     const sortedFresh = sortApps(withTemporarySummaries);
     const changed = !areAppListsEquivalent(apps.value, sortedFresh);
@@ -264,15 +492,67 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
     if (apps.value.length > 0 && currentListSource === "empty") {
       currentListSource = "native";
     }
+
+    const availableComponents = new Set(apps.value.map((app) => app.componentName));
+    const availablePackages = new Set(apps.value.map((app) => app.packageName));
+    const removedPackages: string[] = [];
+    for (const pkg of previousPackages) {
+      if (!availablePackages.has(pkg)) {
+        removedPackages.push(pkg);
+      }
+    }
+
+    if (removedPackages.length > 0) {
+      // 消失パッケージの進行中メタデータ要求を無効化し、遅延レスポンスによる不整合を防ぐ
+      syncCoordinator.invalidateMetadataForPackages(removedPackages);
+      if (
+        loadingMetadataPackage.value !== null &&
+        !availablePackages.has(loadingMetadataPackage.value)
+      ) {
+        loadingMetadataPackage.value = null;
+      }
+      if (!token.forceRefresh) {
+        let detailsChanged = false;
+        const nextDetails = { ...detailsByPackage.value };
+        for (const pkg of removedPackages) {
+          if (pkg in nextDetails) {
+            delete nextDetails[pkg];
+            detailsChanged = true;
+          }
+        }
+        if (detailsChanged) {
+          detailsByPackage.value = nextDetails;
+        }
+
+        let errorsChanged = false;
+        const nextErrors = { ...metadataErrorByPackage.value };
+        for (const pkg of removedPackages) {
+          if (pkg in nextErrors) {
+            delete nextErrors[pkg];
+            errorsChanged = true;
+          }
+        }
+        if (errorsChanged) {
+          metadataErrorByPackage.value = nextErrors;
+        }
+      }
+    }
+
+    // 強制更新に限定せず、正常な最新一覧の反映ごとに操作シート・メタデータ画面の整合を確認する
+    const reconciled = reconcileNavigationWithApps(nav.value, availableComponents);
+    if (reconciled.closedSheet || reconciled.closedMetadata) {
+      nav.value = reconciled.next;
+    }
+
     if (token.forceRefresh) {
       detailsByPackage.value = {};
       metadataErrorByPackage.value = {};
-      if (expandedComponent.value !== null) {
-        const expandedApp = apps.value.find((app) => app.componentName === expandedComponent.value);
-        if (expandedApp) {
-          void loadMetadataIfNeeded(expandedApp);
-        } else {
-          expandedComponent.value = null;
+      if (nav.value.metadataComponent !== null) {
+        const activeMetaApp = apps.value.find(
+          (app) => app.componentName === nav.value.metadataComponent,
+        );
+        if (activeMetaApp) {
+          void loadMetadataIfNeeded(activeMetaApp, { force: true });
         }
       }
     }
@@ -280,13 +560,13 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
     persistCacheIfNeeded(changed);
 
     lastFetchMs.value = elapsedMs;
-    const webApkCount = apps.value.reduce((count, app) => count + (app.isWebApk ? 1 : 0), 0);
+    const totalWebApks = apps.value.reduce((count, app) => count + (app.isWebApk ? 1 : 0), 0);
 
     emitPerf(
       "getApps",
       {
         count: apps.value.length,
-        webApkCount,
+        webApkCount: totalWebApks,
         changed,
         forceRefresh: token.forceRefresh,
         nativeSource: result.source ?? "unknown",
@@ -298,7 +578,7 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
 
     reportListRenderedOnce("native", apps.value.length);
 
-    if (webApkCount > 0) {
+    if (totalWebApks > 0) {
       cancelSummarySchedule?.();
       if (token.forceRefresh) {
         void revalidateWebApkSummaries(token.listGeneration);
@@ -337,9 +617,15 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
   },
 });
 
-async function fetchApps(forceRefresh: boolean): Promise<void> {
+async function fetchApps(
+  forceRefresh: boolean,
+  options?: { preserveError?: boolean },
+): Promise<void> {
   if (!androidPlatform || isUnmounted) {
     return;
+  }
+  if (options?.preserveError) {
+    preserveErrorOnNextFetch = true;
   }
   await runAppsListFetch(forceRefresh);
 }
@@ -369,6 +655,18 @@ async function handleRequestDefaultHome(): Promise<void> {
   }
 }
 
+async function handleOpenHomeSettings(): Promise<void> {
+  if (!androidPlatform) {
+    return;
+  }
+  errorMessage.value = null;
+  try {
+    await Launcher.openHomeSettings();
+  } catch (error) {
+    errorMessage.value = `ホームアプリ設定を開けませんでした: ${getPluginErrorMessage(error)}`;
+  }
+}
+
 async function handleLaunchApp(app: LauncherApp): Promise<void> {
   if (!androidPlatform) {
     return;
@@ -376,97 +674,147 @@ async function handleLaunchApp(app: LauncherApp): Promise<void> {
   errorMessage.value = null;
   try {
     await Launcher.launchApp({ componentName: app.componentName });
+    // 外部アプリ起動成功後はホーム画面へ戻し、ドロワー・検索・スクロールをリセットする
+    nav.value = applyLaunchSuccessReset(nav.value);
   } catch (error) {
     errorMessage.value = `「${app.label}」を起動できませんでした（${getPluginErrorMessage(error)}）。一覧を更新します。`;
-    await fetchApps(true);
+    await fetchApps(true, { preserveError: true });
   }
 }
 
-async function loadMetadataIfNeeded(app: LauncherApp): Promise<void> {
+async function handleLaunchFirstResult(): Promise<void> {
+  const first = filteredApps.value[0];
+  if (!first) {
+    return;
+  }
+  await handleLaunchApp(first);
+}
+
+async function handleOpenAppInfo(app: LauncherApp): Promise<void> {
+  nav.value = closeActionSheetState(nav.value);
   if (!androidPlatform) {
     return;
   }
-  const pkg = app.packageName;
-  if (detailsByPackage.value[pkg] || loadingMetadataPackage.value === pkg) {
+  errorMessage.value = null;
+  try {
+    await Launcher.openAppInfo({
+      componentName: app.componentName,
+      packageName: app.packageName,
+    });
+  } catch (error) {
+    errorMessage.value = `アプリ情報画面を開けませんでした: ${getPluginErrorMessage(error)}`;
+  }
+}
+
+function handleOpenDrawer(): void {
+  drawerContentReady.value = true;
+  nav.value = openDrawerState(nav.value);
+}
+
+function handleCloseDrawer(): void {
+  nav.value = closeDrawerState(nav.value, { resetSearch: true });
+}
+
+function handleOpenSettings(): void {
+  nav.value = openSettingsState(nav.value);
+}
+
+function handleCloseSettings(): void {
+  nav.value = closeSettingsState(nav.value);
+}
+
+function handleOpenActionSheet(app: LauncherApp, origin: MetadataReturnTarget): void {
+  nav.value = openActionSheetState(nav.value, app.componentName, origin);
+}
+
+function handleCloseActionSheet(): void {
+  nav.value = closeActionSheetState(nav.value);
+}
+
+function handleOpenMetadata(app: LauncherApp): void {
+  nav.value = openMetadataFromSheetState(nav.value, app.componentName);
+  void loadMetadataIfNeeded(app);
+}
+
+function handleCloseMetadata(): void {
+  nav.value = closeMetadataState(nav.value);
+}
+
+function handleReloadMetadata(app: LauncherApp): void {
+  void loadMetadataIfNeeded(app, { force: true });
+}
+
+function handleUpdateQuery(nextQuery: string): void {
+  nav.value = setSearchQueryState(nav.value, nextQuery);
+}
+
+function handleClearQuery(): void {
+  nav.value = setSearchQueryState(nav.value, "");
+}
+
+function handleDismissError(): void {
+  errorMessage.value = null;
+}
+
+function handleBackPressed(): void {
+  const { next, outcome } = resolveBackAction(nav.value);
+  nav.value = next;
+  emitPerf(
+    "back",
+    {
+      outcome,
+      layer: activeLayer.value,
+    },
+    vueMountId,
+  );
+}
+
+function handleHomeIntentEvent(
+  seq: number,
+  fromPendingSync: boolean,
+  expectedUserNavigationSeq?: number,
+): void {
+  const { next, applied, reason } = applyExplicitHomeIntent(nav.value, {
+    seq,
+    fromPendingSync,
+    expectedUserNavigationSeq,
+  });
+  nav.value = next;
+  emitPerf(
+    "homeIntent",
+    {
+      seq,
+      fromPendingSync,
+      applied,
+      reason,
+    },
+    vueMountId,
+  );
+}
+
+function handleGlobalKeyDown(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.isComposing) {
     return;
   }
-  const token = syncCoordinator.beginMetadataFetch(pkg);
-  loadingMetadataPackage.value = pkg;
-  if (metadataErrorByPackage.value[pkg]) {
-    const nextErrors = { ...metadataErrorByPackage.value };
-    delete nextErrors[pkg];
-    metadataErrorByPackage.value = nextErrors;
+  const activeEl = document.activeElement;
+  if (activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement) {
+    // Web 環境でも Android の「1回目で入力/IME解除 → 2回目でドロワー閉じ」と整合させる
+    event.preventDefault();
+    activeEl.blur();
+    return;
   }
-
-  const startedAt = performance.now();
-  try {
-    const detail = await Launcher.getAppMetadata({ packageName: pkg });
-    if (isUnmounted || !syncCoordinator.isCurrentMetadataRequest(token)) {
-      return;
-    }
-    detailsByPackage.value = {
-      ...detailsByPackage.value,
-      [pkg]: detail,
-    };
-    if (app.isWebApk) {
-      const updated = applyAppMetadataDetailToApps(apps.value, detail);
-      if (!areAppListsEquivalent(apps.value, updated)) {
-        apps.value = updated;
-        persistCacheIfNeeded(true);
-      }
-    }
-    emitPerf(
-      "getAppMetadata",
-      {
-        isWebApk: app.isWebApk,
-        entryCount: Object.keys(detail.metadata).length,
-        elapsedMs: Math.round(performance.now() - startedAt),
-      },
-      vueMountId,
-    );
-  } catch (error) {
-    if (!isUnmounted && syncCoordinator.isCurrentMetadataRequest(token)) {
-      metadataErrorByPackage.value = {
-        ...metadataErrorByPackage.value,
-        [pkg]: getPluginErrorMessage(error),
-      };
-      emitPerf(
-        "getAppMetadataFailed",
-        {
-          isWebApk: app.isWebApk,
-          code: getSafeErrorLogCode(error),
-          elapsedMs: Math.round(performance.now() - startedAt),
-        },
-        vueMountId,
-      );
-    }
-  } finally {
-    if (loadingMetadataPackage.value === pkg && syncCoordinator.isCurrentMetadataRequest(token)) {
-      loadingMetadataPackage.value = null;
-    }
+  if (activeLayer.value !== "home") {
+    event.preventDefault();
+    handleBackPressed();
   }
-}
-
-function toggleMetadata(app: LauncherApp): void {
-  const next = expandedComponent.value === app.componentName ? null : app.componentName;
-  expandedComponent.value = next;
-  if (next !== null) {
-    void loadMetadataIfNeeded(app);
-  }
-}
-
-function handleQueryInput(event: Event): void {
-  const target = event.target as HTMLInputElement;
-  query.value = target.value;
-}
-
-function clearQuery(): void {
-  query.value = "";
 }
 
 let appStateListener: PluginListenerHandle | null = null;
+let backPressedListener: PluginListenerHandle | null = null;
+let homeIntentListener: PluginListenerHandle | null = null;
 
 function handleNormalReturn(source: "appStateChange" | "visibilitychange"): void {
+  syncClockNow();
   void refreshHomeStatus().then((checked) => {
     emitPerf(
       "resume",
@@ -474,7 +822,8 @@ function handleNormalReturn(source: "appStateChange" | "visibilitychange"): void
         source,
         homeChecked: checked,
         appCount: apps.value.length,
-        hasQuery: query.value.trim().length > 0,
+        hasQuery: nav.value.query.trim().length > 0,
+        layer: activeLayer.value,
       },
       vueMountId,
     );
@@ -483,12 +832,24 @@ function handleNormalReturn(source: "appStateChange" | "visibilitychange"): void
 
 function handleVisibilityChange(): void {
   if (document.visibilityState === "visible") {
+    isAppActive = true;
     handleNormalReturn("visibilitychange");
+  } else {
+    stopClockTimer();
   }
 }
 
 onMounted(() => {
   vueMountId = nextVueMountId();
+  syncClockNow();
+  syncViewportHeight();
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    window.visualViewport?.addEventListener("resize", syncViewportHeight);
+  }
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+
   emitPerf(
     "vue.mounted",
     {
@@ -514,6 +875,8 @@ onMounted(() => {
       },
       vueMountId,
     );
+    // 初回ペイント完了後にドロワー内リストの準備を有効化（初回表示をブロックしない）
+    drawerContentReady.value = true;
   });
 
   if (initialCache.apps.length > 0) {
@@ -524,12 +887,15 @@ onMounted(() => {
     return;
   }
 
-  document.addEventListener("visibilitychange", handleVisibilityChange);
+  const mountNavSeq = nav.value.userNavigationSeq;
 
-  // appStateChange の登録完了を待たず、初期取得と並列で実行して起動クリティカルパスを短縮する
+  // 各リスナー登録を待たず、初期取得と並列で実行して起動クリティカルパスを短縮する
   void CapacitorApp.addListener("appStateChange", ({ isActive }) => {
+    isAppActive = isActive;
     if (isActive) {
       handleNormalReturn("appStateChange");
+    } else {
+      stopClockTimer();
     }
   })
     .then((handle) => {
@@ -543,169 +909,159 @@ onMounted(() => {
       console.warn(`[Vaunch] appStateChange listener failed code=${getSafeErrorLogCode(error)}`);
     });
 
+  void Launcher.addListener("backPressed", () => {
+    handleBackPressed();
+  })
+    .then((handle) => {
+      if (isUnmounted) {
+        void handle.remove();
+        return;
+      }
+      backPressedListener = handle;
+    })
+    .catch((error) => {
+      console.warn(`[Vaunch] backPressed listener failed code=${getSafeErrorLogCode(error)}`);
+    });
+
+  void Launcher.addListener("homeIntent", ({ seq }) => {
+    handleHomeIntentEvent(seq, false);
+  })
+    .then((handle) => {
+      if (isUnmounted) {
+        void handle.remove();
+        return;
+      }
+      homeIntentListener = handle;
+      // リスナー登録前に届いた保留 HOME Intent を取りこぼさないよう初期同期する
+      return Launcher.consumePendingHomeIntent().then(({ seq }) => {
+        if (!isUnmounted && seq !== null) {
+          handleHomeIntentEvent(seq, true, mountNavSeq);
+        }
+      });
+    })
+    .catch((error) => {
+      console.warn(`[Vaunch] homeIntent listener failed code=${getSafeErrorLogCode(error)}`);
+    });
+
   void Promise.all([refreshHomeStatus({ force: true }), fetchApps(false)]);
 });
 
 onUnmounted(() => {
   isUnmounted = true;
+  stopClockTimer();
   syncCoordinator.invalidatePending();
   cancelFirstPaint?.();
   cancelListPaint?.();
   cancelSummarySchedule?.();
+  if (typeof window !== "undefined") {
+    window.removeEventListener("keydown", handleGlobalKeyDown);
+    window.visualViewport?.removeEventListener("resize", syncViewportHeight);
+  }
   document.removeEventListener("visibilitychange", handleVisibilityChange);
   if (appStateListener) {
     void appStateListener.remove();
     appStateListener = null;
+  }
+  if (backPressedListener) {
+    void backPressedListener.remove();
+    backPressedListener = null;
+  }
+  if (homeIntentListener) {
+    void homeIntentListener.remove();
+    homeIntentListener = null;
   }
   emitPerf("vue.unmounted", undefined, vueMountId);
 });
 </script>
 
 <template>
-  <main class="shell">
-    <header class="header">
-      <div class="header-row">
-        <h1 class="title">Vaunch</h1>
-        <div class="status-group">
-          <span class="badge" :class="isDefaultHome ? 'badge-ok' : 'badge-warn'">
-            {{ homeStatusText }}
-          </span>
-          <button
-            v-if="androidPlatform && !isDefaultHome"
-            type="button"
-            class="btn btn-primary btn-small"
-            :disabled="isRequestingHome"
-            @click="handleRequestDefaultHome"
-          >
-            {{ isRequestingHome ? "設定画面を開いています..." : "標準ホームに設定" }}
-          </button>
-        </div>
-      </div>
+  <div
+    class="launcher-root"
+    :style="shellStyle"
+    :data-ime-open="isVisualViewportImeOpen ? 'true' : undefined"
+    :data-active-layer="activeLayer"
+  >
+    <HomeScreen
+      :now="clockNow"
+      :favorite-apps="favoriteApps"
+      :favorites-align="favoritesAlign"
+      :active="activeLayer === 'home'"
+      :error-message="activeLayer === 'home' ? errorMessage : null"
+      :is-loading="isLoading"
+      :android-platform="androidPlatform"
+      @open-drawer="handleOpenDrawer"
+      @open-settings="handleOpenSettings"
+      @launch-app="handleLaunchApp"
+      @open-action-sheet="handleOpenActionSheet($event, 'home')"
+      @refresh-apps="handleRefresh"
+      @dismiss-error="handleDismissError"
+    />
 
-      <p v-if="!androidPlatform" class="notice">
-        この環境は Android ネイティブではないため、アプリ一覧取得およびホーム設定機能は利用できません。Android 実機（APK）で検証してください。
-      </p>
+    <AppsScreen
+      :open="nav.drawerOpen"
+      :active="activeLayer === 'drawer'"
+      :content-ready="drawerContentReady || nav.drawerOpen"
+      :apps="apps"
+      :filtered-apps="filteredApps"
+      :groups="groupedApps"
+      :query="nav.query"
+      :is-loading="isLoading"
+      :error-message="errorMessage"
+      :android-platform="androidPlatform"
+      :scroll-reset-seq="nav.drawerScrollResetSeq"
+      @close="handleCloseDrawer"
+      @update:query="handleUpdateQuery"
+      @clear-query="handleClearQuery"
+      @launch-app="handleLaunchApp"
+      @launch-first="handleLaunchFirstResult"
+      @open-action-sheet="handleOpenActionSheet($event, 'drawer')"
+      @refresh-apps="handleRefresh"
+    />
 
-      <p v-if="roleUnavailable" class="notice">
-        この端末では RoleManager による標準ホーム変更ダイアログを利用できません。一覧から端末の「設定」アプリを開き、「アプリ → デフォルトのアプリ → ホームアプリ」から Vaunch を選択してください。
-      </p>
+    <SettingsScreen
+      v-if="nav.settingsOpen"
+      :active="activeLayer === 'settings'"
+      :android-platform="androidPlatform"
+      :is-default-home="isDefaultHome"
+      :is-checking-home="isCheckingHome"
+      :is-requesting-home="isRequestingHome"
+      :role-unavailable="roleUnavailable"
+      :is-loading-apps="isLoading"
+      :app-count="apps.length"
+      :web-apk-count="webApkCount"
+      :last-fetch-ms="lastFetchMs"
+      :cache-status="initialCache.status"
+      :cache-age-ms="initialCache.ageMs"
+      :error-message="errorMessage"
+      :app-version="APP_VERSION"
+      @back="handleCloseSettings"
+      @request-default-home="handleRequestDefaultHome"
+      @open-home-settings="handleOpenHomeSettings"
+      @refresh-apps="handleRefresh"
+    />
 
-      <div v-if="errorMessage" class="notice notice-error" role="alert">
-        <span>{{ errorMessage }}</span>
-        <button
-          v-if="androidPlatform"
-          type="button"
-          class="btn btn-small"
-          :disabled="isLoading"
-          @click="handleRefresh"
-        >
-          再試行
-        </button>
-      </div>
-    </header>
+    <AppMetadataScreen
+      v-if="metadataApp"
+      :app="metadataApp"
+      :active="activeLayer === 'metadata'"
+      :detail="metadataDetail"
+      :web-apk="metadataWebApk"
+      :entries="metadataEntries"
+      :is-loading="isMetadataLoading"
+      :error-info="metadataErrorInfo"
+      :android-platform="androidPlatform"
+      @back="handleCloseMetadata"
+      @reload="handleReloadMetadata"
+    />
 
-    <section v-if="androidPlatform" aria-label="検索と操作" class="toolbar">
-      <div class="search-row">
-        <input
-          class="search-input"
-          type="search"
-          :value="query"
-          aria-label="アプリを検索"
-          autocapitalize="off"
-          autocomplete="off"
-          placeholder="アプリ名またはパッケージ名で検索"
-          spellcheck="false"
-          @input="handleQueryInput"
-        />
-        <button v-if="query.length > 0" type="button" class="btn" @click="clearQuery">
-          クリア
-        </button>
-      </div>
-
-      <div class="meta-row">
-        <span>
-          {{ appCountText }}
-          <template v-if="lastFetchMs !== null"> · {{ lastFetchMs }} ms</template>
-        </span>
-        <button type="button" class="btn btn-small" :disabled="isLoading" @click="handleRefresh">
-          {{ isLoading ? "更新中..." : "手動更新" }}
-        </button>
-      </div>
-    </section>
-
-    <section v-if="androidPlatform" aria-label="アプリ一覧" class="list-container">
-      <div v-if="isLoading && apps.length === 0" class="state-box">
-        アプリ一覧を取得しています...
-      </div>
-
-      <div v-else-if="filteredApps.length === 0" class="state-box">
-        <span v-if="query.trim().length > 0">
-          「{{ query }}」に一致するアプリがありません。
-        </span>
-        <span v-else>起動可能なアプリが見つかりませんでした。</span>
-      </div>
-
-      <ul v-else class="app-list">
-        <li v-for="app in filteredApps" :key="app.componentName" class="app-item">
-          <div class="app-row">
-            <button type="button" class="app-launch-btn" @click="handleLaunchApp(app)">
-              <span class="app-label-line">
-                <span class="app-label">{{ app.label }}</span>
-                <span v-if="app.isWebApk" class="badge badge-webapk">
-                  WebAPK
-                </span>
-              </span>
-              <span v-if="app.isWebApk && getResolvedWebApk(app)?.startUrl" class="app-sub">
-                {{ getResolvedWebApk(app)?.startUrl }}
-              </span>
-            </button>
-
-            <button type="button" class="btn btn-small" @click.stop="toggleMetadata(app)">
-              {{ expandedComponent === app.componentName ? "閉じる" : "詳細" }}
-            </button>
-          </div>
-
-          <div v-if="expandedComponent === app.componentName" class="webapk-details">
-            <div class="webapk-summary">
-              <div>
-                種別:
-                {{
-                  app.isWebApk ? "WebAPK (Chromium 推定)" : app.isSystemApp ? "システムアプリ" : "通常アプリ"
-                }}
-              </div>
-              <div>package: {{ app.packageName }}</div>
-              <div>component: {{ app.componentName }}</div>
-              <div v-if="app.targetSdkVersion !== undefined">
-                targetSdk: {{ app.targetSdkVersion }}
-              </div>
-              <template v-if="app.isWebApk">
-                <div>startUrl: {{ getResolvedWebApk(app)?.startUrl ?? "(未取得)" }}</div>
-                <div>scope: {{ getResolvedWebApk(app)?.scope ?? "(未取得)" }}</div>
-                <div>themeColor: {{ getResolvedWebApk(app)?.themeColor ?? "(未取得)" }}</div>
-              </template>
-            </div>
-
-            <div v-if="loadingMetadataPackage === app.packageName">
-              GET_META_DATA: 取得しています...
-            </div>
-            <div v-else-if="metadataErrorByPackage[app.packageName]">
-              GET_META_DATA: 取得に失敗しました（{{ metadataErrorByPackage[app.packageName] }}）
-            </div>
-            <div v-else-if="getResolvedMetadataEntries(app).length === 0">
-              GET_META_DATA: メタデータなし（または取得不可）
-            </div>
-            <ul v-else class="webapk-meta-list">
-              <li v-for="entry in getResolvedMetadataEntries(app)" :key="entry.key">
-                {{ entry.key }} ({{ entry.type }}): {{ entry.value }}
-              </li>
-            </ul>
-          </div>
-        </li>
-      </ul>
-    </section>
-
-    <p v-if="androidPlatform" class="footer-hint">
-      元のホームへ戻すには一覧から「設定」を起動し、デフォルトのホームアプリを変更してください。
-    </p>
-  </main>
+    <AppActionSheet
+      v-if="actionSheetApp"
+      :app="actionSheetApp"
+      :active="activeLayer === 'sheet'"
+      :android-platform="androidPlatform"
+      @close="handleCloseActionSheet"
+      @open-app-info="handleOpenAppInfo"
+      @open-metadata="handleOpenMetadata"
+    />
+  </div>
 </template>

@@ -6,9 +6,11 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Process
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.activity.result.ActivityResult
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
@@ -16,6 +18,7 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
+import org.json.JSONObject
 
 @CapacitorPlugin(name = "Launcher")
 class LauncherPlugin : Plugin() {
@@ -91,6 +94,7 @@ class LauncherPlugin : Plugin() {
                 val result = JSObject().apply {
                     put("packageName", inspected.packageName)
                     put("metadata", inspected.metadata)
+                    put("metadataStatus", inspected.metadataStatus)
                     if (inspected.webApk != null) {
                         put("webApk", inspected.webApk)
                     }
@@ -99,16 +103,22 @@ class LauncherPlugin : Plugin() {
             },
             onError = { e ->
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                val errorCode = when (e) {
+                    is PackageManager.NameNotFoundException -> "PACKAGE_NOT_FOUND"
+                    is SecurityException -> "SECURITY_ERROR"
+                    else -> "METADATA_FAILED"
+                }
                 PerfTracker.log(
                     "native.getAppMetadataFailed",
                     fields = arrayOf(
+                        "code" to errorCode,
                         "error" to e.javaClass.simpleName,
                         "elapsedMs" to elapsedMs,
                     ),
                 )
                 call.reject(
                     "Failed to inspect package metadata (${e.javaClass.simpleName}).",
-                    "METADATA_FAILED",
+                    errorCode,
                 )
             },
         )
@@ -342,6 +352,110 @@ class LauncherPlugin : Plugin() {
         call?.resolve()
     }
 
+    @PluginMethod
+    fun openAppInfo(call: PluginCall) {
+        val packageName = call.getString("packageName")?.trim()
+        if (packageName.isNullOrEmpty()) {
+            call.reject("packageName is required.", "INVALID_PACKAGE")
+            return
+        }
+        val rawComponent = call.getString("componentName")?.trim()
+        val component = if (!rawComponent.isNullOrEmpty()) ComponentName.unflattenFromString(rawComponent) else null
+        val launcherApps = context.getSystemService(LauncherApps::class.java)
+
+        if (component != null && launcherApps != null) {
+            try {
+                launcherApps.startAppDetailsActivity(component, Process.myUserHandle(), null, null)
+                PerfTracker.log(
+                    "native.openAppInfo",
+                    fields = arrayOf("ok" to true, "mode" to "launcher_apps"),
+                )
+                call.resolve()
+                return
+            } catch (_: Exception) {
+                // Fall through to ACTION_APPLICATION_DETAILS_SETTINGS
+            }
+        }
+
+        try {
+            val detailsIntent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(detailsIntent)
+            PerfTracker.log(
+                "native.openAppInfo",
+                fields = arrayOf("ok" to true, "mode" to "settings_fallback"),
+            )
+            call.resolve()
+        } catch (e: Exception) {
+            PerfTracker.log(
+                "native.openAppInfo",
+                fields = arrayOf("ok" to false, "error" to e.javaClass.simpleName),
+            )
+            call.reject("Failed to open Android app info (${e.javaClass.simpleName}).", "APP_INFO_FAILED")
+        }
+    }
+
+    @PluginMethod
+    fun openHomeSettings(call: PluginCall) {
+        val actions = listOf(
+            Settings.ACTION_HOME_SETTINGS,
+            Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS,
+            Settings.ACTION_SETTINGS,
+        )
+        var lastError: Exception? = null
+        for ((index, action) in actions.withIndex()) {
+            try {
+                val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                PerfTracker.log(
+                    "native.openHomeSettings",
+                    fields = arrayOf("ok" to true, "fallbackIdx" to index),
+                )
+                call.resolve()
+                return
+            } catch (e: ActivityNotFoundException) {
+                lastError = e
+            } catch (e: SecurityException) {
+                lastError = e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        val errName = lastError?.javaClass?.simpleName ?: "UnknownException"
+        PerfTracker.log(
+            "native.openHomeSettings",
+            fields = arrayOf("ok" to false, "error" to errName),
+        )
+        call.reject("Failed to open Android home settings ($errName).", "HOME_SETTINGS_FAILED")
+    }
+
+    @PluginMethod
+    fun consumePendingHomeIntent(call: PluginCall) {
+        val pendingSeq = PerfTracker.consumePendingHomeIntent(SystemClock.elapsedRealtime())
+        val result = JSObject().apply {
+            put("seq", pendingSeq ?: JSONObject.NULL)
+        }
+        call.resolve(result)
+    }
+
+    fun dispatchBackPressed(): Boolean {
+        if (!hasListeners(EVENT_BACK_PRESSED)) {
+            return false
+        }
+        notifyListeners(EVENT_BACK_PRESSED, JSObject())
+        return true
+    }
+
+    fun dispatchHomeIntent(seq: Long): Boolean {
+        if (!hasListeners(EVENT_HOME_INTENT)) {
+            return false
+        }
+        notifyListeners(EVENT_HOME_INTENT, JSObject().apply { put("seq", seq) })
+        return true
+    }
+
     private fun checkIsDefaultHome(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val roleManager = context.getSystemService(RoleManager::class.java)
@@ -365,5 +479,7 @@ class LauncherPlugin : Plugin() {
 
     companion object {
         private const val MAX_PERF_FIELDS = 16
+        private const val EVENT_BACK_PRESSED = "backPressed"
+        private const val EVENT_HOME_INTENT = "homeIntent"
     }
 }

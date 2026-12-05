@@ -183,4 +183,45 @@ class PerfDiagnosticsTest {
         assertFalse(afterReboot.isCrashLoopLocked(15_000L))
         assertEquals(0, afterReboot.recentCrashCount(15_000L))
     }
+
+    @Test
+    fun homeIntentTracker_preservesPendingBeforeListenerAndDropsStaleOrRecreatedActivityEvents() {
+        val tracker = HomeIntentTracker(maxPendingAgeMs = 5_000L)
+        tracker.resetForActivity("a1@111")
+
+        // Event arrives before JS listener registers -> preserved and consumed once
+        val seq1 = tracker.recordHomeIntent("a1@111", nowElapsedMs = 1_000L)
+        assertEquals(1L, seq1)
+        assertEquals(1L, tracker.consumePending("a1@111", nowElapsedMs = 2_000L))
+        // Second consume returns null (one-shot)
+        assertEquals(null, tracker.consumePending("a1@111", nowElapsedMs = 2_100L))
+
+        // Event delivered immediately via JS listener is cleared by markDelivered
+        val seq2 = tracker.recordHomeIntent("a1@111", nowElapsedMs = 3_000L)
+        assertEquals(2L, seq2)
+        tracker.markDelivered(seq2)
+        assertEquals(null, tracker.consumePending("a1@111", nowElapsedMs = 3_100L))
+
+        // Event older than maxPendingAgeMs is discarded to prevent late unwanted resets
+        val seq3 = tracker.recordHomeIntent("a1@111", nowElapsedMs = 10_000L)
+        assertEquals(3L, seq3)
+        assertEquals(null, tracker.consumePending("a1@111", nowElapsedMs = 16_000L))
+
+        // Activity recreation resets pending event from old activity while keeping seq monotonic
+        tracker.recordHomeIntent("a1@111", nowElapsedMs = 20_000L)
+        tracker.resetForActivity("a2@222")
+        assertEquals(null, tracker.consumePending("a2@222", nowElapsedMs = 20_500L))
+        val seq5 = tracker.recordHomeIntent("a2@222", nowElapsedMs = 21_000L)
+        assertEquals(5L, seq5)
+        assertEquals(null, tracker.consumePending("a1@111", nowElapsedMs = 21_100L))
+    }
+
+    @Test
+    fun isNightModeUiMode_detectsLightAndNightFlagsAccurately() {
+        assertFalse(PerfDiagnostics.isNightModeUiMode(0x00))
+        assertFalse(PerfDiagnostics.isNightModeUiMode(0x10)) // UI_MODE_NIGHT_NO
+        assertTrue(PerfDiagnostics.isNightModeUiMode(0x20)) // UI_MODE_NIGHT_YES
+        assertTrue(PerfDiagnostics.isNightModeUiMode(0x21)) // UI_MODE_TYPE_NORMAL | UI_MODE_NIGHT_YES
+        assertFalse(PerfDiagnostics.isNightModeUiMode(0x11)) // UI_MODE_TYPE_NORMAL | UI_MODE_NIGHT_NO
+    }
 }

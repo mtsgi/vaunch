@@ -6,11 +6,10 @@ const config: CapacitorConfig = {
   webDir: "dist",
   android: {
     allowMixedContent: false,
-    backgroundColor: "#0f1115",
   },
   plugins: {
     SystemBars: {
-      style: "DARK",
+      style: "DEFAULT",
       initialViewportFitValueHint: "cover",
     },
   },

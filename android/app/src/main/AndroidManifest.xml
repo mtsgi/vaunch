@@ -26,6 +26,7 @@
             android:launchMode="singleTask"
             android:clearTaskOnLaunch="true"
             android:stateNotNeeded="true"
+            android:windowSoftInputMode="adjustResize"
             android:exported="true">
 
             <!-- Standard app drawer entry -->

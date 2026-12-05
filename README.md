@@ -1,33 +1,40 @@
-# Vaunch (PoC)
+# Vaunch
 
-Vaunch は Vue 3.6 Pure Vapor + Capacitor（Android）で構成したミニマルな Android ホームアプリの PoC です。
-WebView ベースのアプリを Android の標準ホーム（ランチャー）として利用できるか、通常アプリおよび Chromium WebAPK を列挙・起動できるか、またホーム復帰時の再初期化原因と起動パフォーマンスを実機で検証することを目的としています。
+Vaunch は Vue 3.6 Pure Vapor + Pure CSS + Capacitor（Android）で構成したミニマルな Android ホームランチャーです。
+テキストと余白を主役とした日常利用向けのミニマル UI、通常アプリおよび Chromium WebAPK の列挙・起動・生メタデータ閲覧、ならびにホーム復帰時の再初期化診断基盤と起動パフォーマンス最適化を備えています。
 
 - Application ID: `com.mtsgi.vaunch`
 - アプリ名: `Vaunch`
-- 対象 Issue: [#1](https://github.com/mtsgi/vaunch/issues/1), [#2](https://github.com/mtsgi/vaunch/issues/2)
+- 対象 Issue: [#1](https://github.com/mtsgi/vaunch/issues/1), [#2](https://github.com/mtsgi/vaunch/issues/2), [#3](https://github.com/mtsgi/vaunch/issues/3)
 
 ## 採用バージョンと構成
 
-| カテゴリ           | ツール / パッケージ                                       | 固定バージョン                                   | 備考                                                                              |
-| :----------------- | :-------------------------------------------------------- | :----------------------------------------------- | :-------------------------------------------------------------------------------- |
-| UI フレームワーク  | `vue`                                                     | `3.6.0-rc.16`                                    | Pure Vapor (`createVaporApp()`, `<script setup lang="ts" vapor>`)                 |
-| 言語（Web）        | `typescript`                                              | `7.0.2`                                          | `strict: true`                                                                    |
-| スタイリング       | Pure CSS                                                  | —                                                | Nuxt UI / Tailwind CSS 不使用（下記参照）                                         |
-| 統合ツールチェーン | `vite-plus` (`vp`)                                        | `1.8.0`                                          | Vite 8.3.8 / Rolldown / Vitest 5.1.1 / Oxlint / Oxfmt                             |
-| Vue ツールチェーン | `@vizejs/vite-plugin` (`vize`)                            | `0.797.0`                                        | `@vizejs/vite-plugin/vite-plus` 経由で Vapor コンパイル・lint・型チェック・format |
-| パッケージ管理     | `npm`                                                     | Node 22 / npm 12                                 | `package-lock.json` をコミット                                                    |
-| ネイティブブリッジ | `@capacitor/core`, `@capacitor/cli`, `@capacitor/android` | `8.6.2`                                          | Android のみ、ローカルバンドル (`webDir: 'dist'`)                                 |
-| アプリ状態監視     | `@capacitor/app`                                          | `8.1.2`                                          | 復帰時 (`appStateChange`) の HOME 状態再取得                                      |
-| Android ビルド     | Gradle Wrapper / AGP / Kotlin                             | Gradle `8.14.3` / AGP `8.13.0` / Kotlin `2.2.21` | JDK 21 / `minSdk 24` / `compileSdk 36` / `targetSdk 36`                           |
-| CI                 | GitHub Actions (`voidzero-dev/setup-vp`)                  | `v1.22.0`                                        | PR / push / 手動実行で Debug APK を artifact 保存                                 |
+| カテゴリ           | ツール / パッケージ                                       | 固定バージョン                                   | 備考                                                                                     |
+| :----------------- | :-------------------------------------------------------- | :----------------------------------------------- | :--------------------------------------------------------------------------------------- |
+| UI フレームワーク  | `vue`                                                     | `3.6.0-rc.16`                                    | Pure Vapor (`createVaporApp()`, `<script setup lang="ts" vapor>`)                        |
+| 言語（Web）        | `typescript`                                              | `7.0.2`                                          | `strict: true`                                                                           |
+| スタイリング       | Pure CSS                                                  | —                                                | CSS Custom Properties + `prefers-color-scheme` + CSS Grid/Flexbox（UI ライブラリ不使用） |
+| 統合ツールチェーン | `vite-plus` (`vp`)                                        | `1.8.0`                                          | Vite 8.3.8 / Rolldown / Vitest 5.1.1 / Oxlint / Oxfmt                                    |
+| Vue ツールチェーン | `@vizejs/vite-plugin` (`vize`)                            | `0.797.0`                                        | `@vizejs/vite-plugin/vite-plus` 経由で Vapor コンパイル・lint・型チェック・format        |
+| パッケージ管理     | `npm`                                                     | Node 22 / npm 12                                 | `package-lock.json` をコミット                                                           |
+| ネイティブブリッジ | `@capacitor/core`, `@capacitor/cli`, `@capacitor/android` | `8.6.2`                                          | Android のみ、ローカルバンドル (`webDir: 'dist'`)                                        |
+| アプリ状態監視     | `@capacitor/app`                                          | `8.1.2`                                          | 復帰時 (`appStateChange`) の HOME 状態再取得・時計同期                                   |
+| Android ビルド     | Gradle Wrapper / AGP / Kotlin                             | Gradle `8.14.3` / AGP `8.13.0` / Kotlin `2.2.21` | JDK 21 / `minSdk 24` / `compileSdk 36` / `targetSdk 36`                                  |
+| CI                 | GitHub Actions (`voidzero-dev/setup-vp`)                  | `v1.22.0`                                        | PR / push / 手動実行で Debug APK を artifact 保存                                        |
 
-### Issue #1 原案からの意図的な調整点と互換性メモ
+### 画面構成と基本操作（Issue #3）
 
-1. **Nuxt UI・Tailwind CSS の不採用（Pure Vapor + Pure CSS 化）**
-   - 本 PoC ではバンドルサイズとランタイムを最小化し、Vue 3.6 Pure Vapor (`createVaporApp()`) の素の挙動を検証するため、Nuxt UI および Tailwind CSS を導入せず Pure CSS を採用しました。
-2. **アプリアイコン取得・表示の省略**
-   - 本 PoC では列挙・起動・WebAPK 検証に集中するため、ネイティブ側での `Drawable` / `AdaptiveIconDrawable` 画像変換と UI 上のアイコン表示を省略しています（`LauncherApp.icon` は `null` を返却）。
+- **ホーム画面 (`HomeScreen`)**: 左揃えの大きな横並び時計（秒なし・分単位更新・バックグラウンド抑制）と曜日付き日付、お気に入り領域（#4 実装前は未登録のため見出し・空状態案内なし）、右上の歯車ボタン（設定）、下部中央の全アプリボタン。空白領域の上スワイプでアプリドロワー、空白領域の長押しで設定を開きます。600 CSS px 以上では時計・日付とお気に入りを 2 カラム横並びで配置します。
+- **全画面アプリドロワー (`AppsScreen`)**: 下から CSS `transform` でスライド表示（`prefers-reduced-motion` 対応）。ヘッダーはアプリ件数と閉じるボタンのみ、下部に検索欄を固定配置。通常時は `A〜Z`・`日本語`・`その他` のグループ分け（600 CSS px 以上はグループ内 2 列・行優先）、検索中は見出しを省略し `完全一致 > 前方一致 > 部分一致 > パッケージ名一致` でランク付けして先頭候補を強調表示します。`Enter` で先頭候補を起動（空クエリ・0 件・日本語 IME 変換確定中は起動しない）。起動成功時はホーム画面へ戻して検索状態をリセットし、起動失敗時はエラー表示＋一覧再取得で復旧します。
+- **長押し操作シート (`AppActionSheet`)・生メタデータ閲覧画面 (`AppMetadataScreen`)**: アプリ行の長押し（またはキーボード `Shift+F10` / TalkBack 代替導線）で下部操作シートを開き、Android 標準のアプリ情報画面（`LauncherApps.startAppDetailsActivity`）と Vaunch 独自の生メタデータ閲覧画面を区別して開けます。生メタデータ閲覧画面では通常アプリ・WebAPK 双方の基本情報、`PackageManager.GET_META_DATA` のキー・型・値、WebAPK 情報（`startUrl`/`scope`/`themeColor`）、および「取得成功（0 件）」「取得不可」「取得失敗」を区別して表示します。
+- **設定画面 (`SettingsScreen`)**: 実装済みのカテゴリ（`ランチャー`、`開発・診断`、`Vaunch について`）のみを Vaunch 独自のミニマルデザインで提供します。
+
+### 設計上の意図的な調整点と互換性メモ
+
+1. **Pure Vapor + Pure CSS 構成（Router / Pinia / UI フレームワーク不使用）**
+   - バンドルサイズと起動時間を最小化するため、Vue 標準のリアクティビティと Pure CSS で画面遷移・テーマ・レスポンシブを実装しています。
+2. **アプリアイコンのフォールバック表示（#7 まで）**
+   - 小型オリジナルカラーアイコン（ホーム 24px / ドロワー 22px）のレイアウト枠を用意し、#7 実装まではレイアウトシフトを防ぐモノグラムフォールバックを表示します。
 3. **Vize Corsa 型チェッカーと `createVaporApp` の型互換性（暫定対応）**
    - `@vizejs/vite-plugin@0.797.0` のコンパイラは `<script setup lang="ts" vapor>` を `defineVaporComponent(__vapor: true)` として正しく Vapor 出力しますが、型チェッカー（Corsa 仮想プロジェクト）は `.vue` モジュールのエクスポート型を通常の VDOM コンポーネント型として生成します。
    - このため `src/main.ts` のみ `App as unknown as Parameters<typeof createVaporApp>[0]` の明示的な型適合を行っています。Vize 側の Vapor 型出力対応後に削除可能です。
@@ -54,15 +61,15 @@ npm ci
 
 グローバルの `vp` CLI がない環境では `npx vp ...` でも実行できます。
 
-| コマンド                                                  | 内容                                                                           |
-| :-------------------------------------------------------- | :----------------------------------------------------------------------------- |
-| `vp dev`                                                  | ローカル Web 開発サーバー起動（非 Android では非対応表示を確認可能）           |
-| `vp run check`                                            | 型チェック（Vize Corsa）・Vize lint・Oxlint・フォーマット検査を一括実行        |
-| `vp run fmt`                                              | Vue ファイル（Vize）とその他ファイル（Oxfmt）の自動フォーマット                |
-| `vp test --run`                                           | Web ユニットテスト実行（検索・並べ替え・WebAPK 判定・キャッシュ・Perf ヘルパ） |
-| `vp build`                                                | 本番用 Web バンドルを `dist/` に出力（外部サーバー不要）                       |
-| `npx cap sync android`                                    | `dist/` と Capacitor 設定・プラグインを `android/` へ同期                      |
-| `cd android && ./gradlew testDebugUnitTest assembleDebug` | Android ユニットテストおよび Debug APK をビルド                                |
+| コマンド                                                  | 内容                                                                                                         |
+| :-------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
+| `vp dev`                                                  | ローカル Web 開発サーバー起動（非 Android では最小案内表示を確認可能）                                       |
+| `vp run check`                                            | 型チェック（Vize Corsa）・Vize lint・Oxlint・フォーマット検査を一括実行                                      |
+| `vp run fmt`                                              | Vue ファイル（Vize）とその他ファイル（Oxfmt）の自動フォーマット                                              |
+| `vp test --run`                                           | Web ユニットテスト実行（検索順位・グループ分け・ナビゲーション・ジェスチャー・時計・キャッシュ・同期・Perf） |
+| `vp build`                                                | 本番用 Web バンドルを `dist/` に出力（外部サーバー不要）                                                     |
+| `npx cap sync android`                                    | `dist/` と Capacitor 設定・プラグインを `android/` へ同期                                                    |
+| `cd android && ./gradlew testDebugUnitTest assembleDebug` | Android ユニットテストおよび Debug APK をビルド                                                              |
 
 ## APK インストール手順
 
@@ -85,38 +92,42 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ### 標準ホームに設定する
 
-1. Vaunch を起動する。
-2. ヘッダーの「標準ホームに設定」ボタンをタップし、Android の `RoleManager.ROLE_HOME` 承認ダイアログで Vaunch を選択する。
+1. Vaunch を起動し、ホーム画面右上の歯車ボタン（または空白長押し）から「設定」を開く。
+2. 「ランチャー」セクションの「標準ホームに設定」をタップし、Android の `RoleManager.ROLE_HOME` 承認ダイアログで Vaunch を選択する。
 3. 承認・キャンセルいずれの場合も、ダイアログ終了後に `isDefaultHome()` を自動再取得して状態表示を更新します。
-4. `RoleManager` が利用できない端末では設定手順の案内が表示されるため、端末の「設定」アプリから手動で切り替えてください。
+4. `RoleManager` が利用できない端末では設定手順の案内が表示されるため、同セクションの「ホームアプリ設定を開く」から Vaunch を選択してください。
 
 ### 元のホームアプリ（Pixel Launcher 等）に戻す
 
-1. Vaunch のアプリ一覧で「設定」（または `settings`）を検索して起動する。
-2. `アプリ → デフォルトのアプリ → ホームアプリ` を開き、元のホームアプリを選択する。
+1. ホーム画面右上の歯車ボタン（または空白長押し）から「設定」を開く。
+2. 「ランチャー」セクションの **「ホームアプリ設定を開く」** をタップし、元のホームアプリを選択する（ドロワーから端末の「設定」アプリを開いて変更することも可能です）。
 
 ## 既知の制約・設計仕様
 
-- **戻る操作の無効化**: `MainActivity` で戻る操作を常に消費し、標準ホームとして画面が閉じない最小挙動としています（検索文字列のクリアも行いません）。
-- **一覧の更新タイミング**: 初回起動時（`onCreate` 先読み＋マウント時同期）・手動更新ボタン押下時・アプリ起動失敗からの復旧時のみ `getApps()` を実行します。通常のホーム復帰時はアプリ一覧や WebAPK メタデータを再取得せず、`isDefaultHome()` のみ重複抑止付きで再確認し、検索状態やスクロール位置を妨げません。
+- **Android Back / 明示的 HOME / 通常 Activity 復帰の区別**:
+  - Back 操作は IME が表示中なら OS / `WindowInsetsControllerCompat` で IME のみを閉じ、IME 非表示時は JS 側へ通知して `操作シート → メタデータ閲覧画面 → 設定画面 → ドロワー` の順に閉じます。ホーム画面では何もしません（Activity を終了しません）。
+  - 明示的な HOME Intent（`!isInOnCreate && CATEGORY_HOME`）のみホーム画面へ戻して検索・ドロワーをリセットします（JS リスナー登録前のイベントは短時間保留・初期同期で回収し、Activity 再生成や期限切れイベントによる不要リセットを防止）。
+  - 通常の Activity 復帰（ロック解除、タスク切替、Android アプリ情報画面からの Back 等）では画面・検索・スクロールを維持し、一覧再取得は行いません。
+- **一覧の更新タイミング**: 初回起動時（`onCreate` 先読み＋マウント時同期）・設定画面の手動更新押下時・アプリ起動失敗からの復旧時のみ `getApps()` を実行します。画面切替や画面サイズ変更（折りたたみ開閉等）ではアプリ一覧再取得や Vue 再マウントを行いません。
 - **端末内キャッシュと WebAPK 再検証**: 軽量なアプリ一覧（`GET_META_DATA` を除いた基本情報と WebAPK サマリ）のみ `localStorage` (`vaunch.apps.cache.v1`) に保存し、再初期化時の初回描画を即時化します。スキーマ検証・有効期限（24 時間、ネイティブ確認成功時に 1 時間間隔で更新時刻をリフレッシュ）・破損時自動破棄を行い、初回描画後にインストール済み全 WebAPK の概要情報を再検証して更新・項目削除を反映します（一時失敗 `status=error` は既存キャッシュを保持し、正常な空メタデータ `status=ok` / 不在 `status=not_found` と区別）。世代管理 (`AppsSyncCoordinator`) により、非同期の概要取得・詳細取得と手動更新が競合しても古いレスポンスで新しい状態を上書きしません。
-- **詳細メタデータの遅延取得**: 初回 `getApps()` では全アプリへの `PackageManager.GET_META_DATA` IPC を行わず、`LauncherApps.getActivityList()` のみ実行します。WebAPK の `startUrl` / `scope` / `themeColor` は初回描画後に WebAPK のみ対象で遅延再検証し、各行の「詳細」トグル展開時にのみ対象パッケージ単体の `GET_META_DATA` をオンデマンド取得します。
+- **詳細メタデータの遅延取得**: 初回 `getApps()` では全アプリへの `PackageManager.GET_META_DATA` IPC を行わず、`LauncherApps.getActivityList()` のみ実行します。WebAPK の `startUrl` / `scope` / `themeColor` は初回描画後に WebAPK のみ対象で遅延再検証し、操作シートからメタデータ閲覧画面を開いた時のみ対象パッケージ単体の `GET_META_DATA` をオンデマンド取得します。
 - **WebView レンダラー終了時の安全な復旧とクラッシュループ対策**: `WebViewListener.onRenderProcessGone` で常に `true` を返し、アプリプロセス強制終了→ホーム自動再起動による無限ループを防ぎます。終了済み `WebView` とそれに紐づく Capacitor `Bridge`（および `SystemBars` の Insets リスナー）を即座に切り離して破棄し、以後のライフサイクルが破棄済み `WebView` へアクセスしないようにします。OS によるメモリ回収 (`!didCrash`) は回数計上せず自動復旧し（フォアグラウンド時は即時 `recreate()`、バックグラウンド時は次回 `onStart()` まで遅延）、レンダラー自体のクラッシュ (`didCrash`) は `SharedPreferences` でプロセスをまたいで直近 60 秒間の発生回数を追跡します。連続クラッシュ上限（60 秒内に 3 回目）到達時は `BridgeActivity.load()` での WebView 起動も抑止し、WebView 非依存のネイティブフォールバック画面で「再試行」「ホームアプリ設定を開く」「Android 設定を開く」の脱出手段を提供します。
-- **起動画面と Web UI の背景色統一**: Android 12+ スプラッシュ画面（`android:windowSplashScreenBackground`）・Activity ウィンドウ（`android:windowBackground`）・`CapacitorWebView`（`capacitor.config.ts` の `android.backgroundColor`）・`index.html` インラインスタイル・CSS すべてを `#0f1115` に統一しています。
+- **システム連動ライト／ダークテーマと背景色統一**: Android リソース（`values/colors.xml` Light `#F8F9FA`、`values-night/colors.xml` Dark `#0F1115`）・スプラッシュ画面・Activity ウィンドウ・`WebView`・システムバーアイコン色・`index.html` インラインスタイル・CSS (`prefers-color-scheme`) をシステム設定へ連動させています。
 - **強制常駐の禁止**: Foreground Service やバッテリー最適化除外などによる強制常駐は行わず、Android によるプロセス／レンダラー終了を前提としています。
 - **診断ログのプライバシー保護**: `VaunchPerf` および `VaunchWebApk` のいずれの診断ログにも、機微なアプリ名・パッケージ名・URL・メタデータ値・検索語・生の例外メッセージは出力しません（件数・有無フラグ・所要時間・成功/失敗・例外クラス名・識別子のみ記録）。また `PluginCall.reject` 経由で Capacitor ログへ例外詳細が漏れないよう例外オブジェクトや生メッセージを渡さない設計としています。
 - **パッケージ可視性**: `QUERY_ALL_PACKAGES` は追加せず、`ACTION_MAIN` + `CATEGORY_LAUNCHER` の最小 `<queries>` のみを `AndroidManifest.xml` に宣言しています。実機で列挙漏れが発生した場合は記録して見直します。
-- **WebAPK 識別**: `org.chromium.webapk.` プレフィックスによるヒューリスティック識別です。`PackageManager.GET_META_DATA` の具体的なキー・型・値はアプリ内の各行「詳細」トグル展開時に確認できます（`adb logcat -s VaunchWebApk` には機微情報を含まない取得状態・件数・有無フラグ・所要時間・例外クラスのみ出力されます）。
-- **対象外**: お気に入り、グリッド配置、アイコン表示、時計、ウィジェット、ジェスチャー、テーマ変更、仕事用プロファイル、プライベートスペース、ピン留め Web ショートカット、iOS、Google Play 公開。
+- **WebAPK 識別**: `org.chromium.webapk.` プレフィックスによるヒューリスティック識別です。`PackageManager.GET_META_DATA` の具体的なキー・型・値は操作シートの「メタデータを表示」から確認できます。
+- **後続 Issue の対象範囲**: お気に入り登録・編集・永続化（#4）、アプリ追加/削除/更新の自動検知（#5）、システムバー・Edge-to-Edge 詳細最適化（#6）、実アプリアイコン取得・キャッシュ（#7）、テーマ・サイズ・アクセント選択（#9）、Android 壁紙表示（#10）、時計・カレンダーアプリ起動（#11）、メタデータ閲覧拡張（#12）、ジェスチャーカスタマイズ・通知パネル連携（#13）。
 
-### `AndroidManifest.xml` 設定の調査と方針（Issue #2）
+### `AndroidManifest.xml` 設定の調査と方針（Issue #2 / #3）
 
-| 属性                        | 設定値                                                                                                                                                                                                                            | Android / Capacitor 仕様上の挙動と判断                                                                                                                                                                                                                                                                                                                                                                                                         |
-| :-------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `android:launchMode`        | `singleTask`                                                                                                                                                                                                                      | 維持。HOME Intent を既存タスクの `onNewIntent()` にルーティングし、Activity の重複生成を防ぐ。Capacitor `BridgeActivity.onNewIntent` は WebView を再読み込みしない。                                                                                                                                                                                                                                                                           |
-| `android:clearTaskOnLaunch` | `true`                                                                                                                                                                                                                            | 維持。ルート Activity (`MainActivity`) の上に積まれた同一タスク内サブ Activity（例: `RoleManager` ダイアログ等）をホーム復帰時に整理する。ルート `MainActivity` 自体は再生成されない（AOSP `Launcher3` と同一）。                                                                                                                                                                                                                              |
-| `android:stateNotNeeded`    | `true`                                                                                                                                                                                                                            | 維持。ホーム画面向け標準設定。`onSaveInstanceState` を省略しクラッシュループを防ぐ。Capacitor 8 の `BridgeActivity` は `savedInstanceState == null` で正常起動し、`LauncherPlugin.requestDefaultHome` も AndroidX `ActivityResultLauncher` を利用するため互換性あり。なお `savedState` が常に `false` となるため、診断では `pid` / `proc` / `act` 連番でコールドスタートと再生成を識別する。                                                   |
-| `android:configChanges`     | `orientation\|keyboardHidden\|keyboard\|screenSize\|locale\|smallestScreenSize\|screenLayout\|uiMode\|navigation\|density\|mcc\|mnc\|fontScale\|fontWeightAdjustment\|layoutDirection\|colorMode\|touchscreen\|grammaticalGender` | 拡張。従来の 10 項目に加え、キャリア/SIM 変化 (`mcc\|mnc`, AOSP `Launcher3` も指定)・折りたたみ端末の表示切替等で変わり得る `colorMode`・`touchscreen`・フォント/レイアウト系 (`fontScale\|fontWeightAdjustment\|layoutDirection\|grammaticalGender`) を追加し、Web UI が自動追従できる構成変更による不要な `MainActivity` / `WebView` 再生成を抑制する。発生した構成変更は `activity.onConfigurationChanged` に diff ビット付きで記録される。 |
+| 属性                          | 設定値                                                                                                                                                                                                                            | Android / Capacitor 仕様上の挙動と判断                                                                                                                                                                                                                                                                                                                                                       |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `android:launchMode`          | `singleTask`                                                                                                                                                                                                                      | 維持。HOME Intent を既存タスクの `onNewIntent()` にルーティングし、Activity の重複生成を防ぐ。Capacitor `BridgeActivity.onNewIntent` は WebView を再読み込みしない。                                                                                                                                                                                                                         |
+| `android:clearTaskOnLaunch`   | `true`                                                                                                                                                                                                                            | 維持。ルート Activity (`MainActivity`) の上に積まれた同一タスク内サブ Activity（例: `RoleManager` ダイアログ等）をホーム復帰時に整理する。ルート `MainActivity` 自体は再生成されない（AOSP `Launcher3` と同一）。                                                                                                                                                                            |
+| `android:stateNotNeeded`      | `true`                                                                                                                                                                                                                            | 維持。ホーム画面向け標準設定。`onSaveInstanceState` を省略しクラッシュループを防ぐ。Capacitor 8 の `BridgeActivity` は `savedInstanceState == null` で正常起動し、`LauncherPlugin.requestDefaultHome` も AndroidX `ActivityResultLauncher` を利用するため互換性あり。なお `savedState` が常に `false` となるため、診断では `pid` / `proc` / `act` 連番でコールドスタートと再生成を識別する。 |
+| `android:windowSoftInputMode` | `adjustResize`                                                                                                                                                                                                                    | 追加（#3）。ドロワー下部固定の検索欄が IME 表示時にキーボード直上へ収まり、結果リストをスクロール可能にする（Capacitor `SystemBars` の IME Insets 調整と併用し二重余白を回避）。                                                                                                                                                                                                             |
+| `android:configChanges`       | `orientation\|keyboardHidden\|keyboard\|screenSize\|locale\|smallestScreenSize\|screenLayout\|uiMode\|navigation\|density\|mcc\|mnc\|fontScale\|fontWeightAdjustment\|layoutDirection\|colorMode\|touchscreen\|grammaticalGender` | 拡張維持。折りたたみ開閉やシステムライト／ダーク切替 (`uiMode`) 等で不要な `MainActivity` / `WebView` 再生成を抑止し、`onConfigurationChanged` でシステムバー・背景色を再同期する。発生した構成変更は `activity.onConfigurationChanged` に diff ビット付きで記録される。                                                                                                                     |
 
 ## ライフサイクル診断ログ（`VaunchPerf`）の読み方
 
@@ -136,13 +147,18 @@ Android ネイティブ（`VaunchApplication` / `MainActivity` / `LauncherPlugin
 ### 機能チェックリスト
 
 - [ ] APK のインストール、通常起動、標準ホーム候補への表示
-- [ ] 「標準ホームに設定」での承認・キャンセル、ホームジェスチャーでの復帰
-- [ ] 一覧から「設定」を起動して元のホームアプリへ戻せること
-- [ ] 日本語を含むアプリ名の表示、インクリメンタル検索（全角/半角・大小無視・パッケージ名検索）、手動更新
-- [ ] 通常アプリおよび WebAPK（例: Offtone 等）の起動
-- [ ] 各行の「詳細」トグル展開時にオンデマンドで `GET_META_DATA` が表示されること、および WebAPK 行の `startUrl` 表示を確認
+- [ ] ホーム画面: 左揃えの時計（分単位更新・復帰同期）・曜日付き日付、お気に入り未登録時に見出し・空状態案内が表示されないこと
+- [ ] ホーム画面のジェスチャー: 空白領域の上スワイプでアプリドロワー、空白長押しまたは右上歯車ボタンで設定が開くこと（OS 端ジェスチャーと競合しないこと）
+- [ ] 設定画面: 「標準ホームに設定」の承認・キャンセル、および「ホームアプリ設定を開く」から元のホームアプリ（Pixel Launcher 等）へ戻せること
+- [ ] アプリドロワー: 下からのスライド開閉、A〜Z・日本語・その他のグループ分け、大画面（Pixel 10 Pro Fold 展開時など 600 CSS px 以上）でのホーム 2 カラム・ドロワー 2 列表示、開閉・回転時の検索・画面状態維持
+- [ ] 検索と起動: 日本語を含むアプリ名・パッケージ名検索、優先順位（完全一致 > 前方一致 > 部分一致 > パッケージ名一致）、先頭候補強調、`Enter` 起動、空クエリ・0 件・日本語 IME 変換確定中に誤起動しないこと
+- [ ] IME と Back 操作: 検索欄フォーカス中の 1 回目 Back で IME のみ閉じ、2 回目 Back でドロワーが閉じること。下部検索欄がキーボード直上に収まり二重余白がないこと。ホーム画面で Back を押しても何もしないこと
+- [ ] 明示的 HOME vs 通常復帰: アプリ起動成功時はホーム復帰＋検索リセット、明示的 HOME ジェスチャー時はホーム復帰、ロック解除・アプリ情報からの Back 等の通常復帰時は現在画面・検索・スクロールを維持すること
+- [ ] 長押し操作シートと生メタデータ閲覧: 長押し後に誤ってアプリ起動しないこと、次の正常タップが抑止されないこと、操作シートから「アプリ情報（Android 標準）」と「メタデータを表示（Vaunch 独自）」を区別して開けること
+- [ ] 通常アプリ（メタデータあり・0 件）および WebAPK（例: Offtone 等）の双方で `GET_META_DATA` のキー・型・値および WebAPK 情報（`startUrl` / `scope` / `themeColor`）が表示され、取得不可・取得失敗時に再取得できること
+- [ ] システムのライト／ダーク切替時に起動画面・背景・テキスト・システムバーアイコン色が一致し、不要な Activity/WebView 再生成が起きないこと
 - [ ] `adb logcat -s VaunchPerf VaunchWebApk Capacitor/Plugin Capacitor/Console` にパッケージ名・アプリ名・URL・メタデータ値・生例外メッセージが出力されないことを確認
-- [ ] 他アプリのインストール / アンインストール / WebAPK 更新後に、コールドスタート後の再検証または手動更新で古い情報が消えて最新状態になること、および削除済みアプリをタップした際にクラッシュせずエラー表示＋一覧再取得で復旧すること
+- [ ] 他アプリのインストール / アンインストール / WebAPK 更新後に、コールドスタート後の再検証または設定画面の手動更新で古い情報が消えて最新状態になること、および削除済みアプリをタップした際にクラッシュせずエラー表示＋一覧再取得で復旧すること
 - [ ] プロセス終了・端末再起動・折りたたみ開閉（Pixel 10 Pro Fold）・機内モード（オフライン）後の起動・復帰
 - [ ] WebView レンダラー終了時の自動復旧（1〜2 回目）および連続クラッシュ抑止時のネイティブフォールバック画面（「再試行」「ホームアプリ設定を開く」「Android 設定を開く」）が動作すること
 
@@ -216,9 +232,9 @@ adb shell dumpsys activity activities | grep -E 'Task\{|com\.mtsgi\.vaunch'
 - 通常のホーム復帰速度は体感上問題なし。
 - ホーム復帰時に時々画面の再読み込みが発生し、復帰が遅くなる事象を確認（発生頻度は不定、原因未特定）。
 
-#### Issue #2 改善後の実測結果
+#### Issue #2 / #3 改善後の実測結果
 
-- **未確認（実機検証待ち）**: 改善前後の初回描画時間・操作可能までの時間・一覧取得時間・`dumpsys meminfo`・再読み込み頻度および実機での真因（プロセス LMK / WebView レンダラー終了 / 構成変更 / その他）は、本 PR の APK を実機（Pixel 10 Pro Fold / Pixel 6a）へ導入して計測した後に記録します。
+- **未確認（実機検証待ち）**: 改善前後の初回描画時間・操作可能までの時間・一覧取得時間・`dumpsys meminfo`・再読み込み頻度および実機での真因（プロセス LMK / WebView レンダラー終了 / 構成変更 / その他）、ならびに Issue #3 の実機ジェスチャー・IME・予測型 Back・システムバー・折りたたみ端末表示は、本 PR の APK を実機（Pixel 10 Pro Fold / Pixel 6a）へ導入して計測した後に記録します。
 
 #### 未解決事項・次回実機検証で確認すること
 
@@ -229,17 +245,19 @@ adb shell dumpsys activity activities | grep -E 'Task\{|com\.mtsgi\.vaunch'
   4. 同一 WebView 内でのリロードや別タスク重複（`pageStartSeq` / `startKind=concurrent_activity` / `taskId` で判別）
 - `onRenderProcessGone` のフォアグラウンド／バックグラウンド復旧および連続クラッシュ抑止時のネイティブフォールバック UI（「再試行」「ホームアプリ設定」「Android 設定」）の実機動作確認。
 - キャッシュ併用＋`onCreate` 先読み＋WebAPK 概要再検証＋メタデータ遅延取得によるコールドスタート／再初期化時の体感および数値改善効果、ならびにログ出力に機微情報が含まれないことの実機確認。
+- 実機 Android IME（Gboard 等）・予測型 Back ジェスチャー・OS 端スワイプ・システムライト／ダーク切替時のステータスバー／ナビゲーションバー視認性と二重余白の有無。
 
 ## 確認状況
 
-### 確認済み（開発環境 / 自動チェック）
+### 確認済み（開発環境 / 自動チェック / ブラウザモック統合検証）
 
 - `vp run check`（Vize Corsa 型チェック・Vize lint・Oxlint・Vize fmt・Oxfmt）
-- `vp test --run`（検索・並べ替え・WebAPK 判定・重複実行ガード・ローカルキャッシュ整合性・非同期競合制御・Perf サニタイズのユニットテスト）
+- `vp test --run`（検索順位・グループ分け・IME/Enter ガード・ナビゲーション/Back/HOME・ジェスチャー・時計・キャッシュ・同期・Perf サニタイズ）
 - `vp build`（Vue 3.6 Pure Vapor ローカルバンドル出力）
+- ブラウザモック環境（Playwright + Chromium）での実ビルド Vue コンポーネント統合回帰検証（お気に入り未登録表示、ライト/ダークテーマ、スマホ幅/大画面幅の 2 列表示、画面リサイズ時の状態維持・再マウントなし、検索順位・IME ガード・Enter 起動・起動失敗復旧、長押し操作シートとクリック抑止・次タップ維持、生メタデータ 4 状態、Back 優先順位、明示的 HOME Intent vs 通常復帰）
 - `npx cap sync android`
-- `./gradlew testDebugUnitTest assembleDebug`（Android JUnit テスト：ログ無害化・プロセス横断クラッシュループ判定含む、および Debug APK 生成）
+- `./gradlew testDebugUnitTest assembleDebug`（Android JUnit テスト：ログ無害化・クラッシュループ判定・HOME Intent 保留制御・夜間モード判定、および Debug APK 生成）
 
-### 未確認（開発者による実機検証待ち）
+### 未確認（Android 実機での検証待ち）
 
-- Pixel 10 Pro Fold / Pixel 6a 実機での全実機検証項目（通常復帰・長時間利用・メモリ負荷・折りたたみ開閉・ロック解除・プロセス終了後の `VaunchPerf` 実測、`chrome://crash` 等を用いた WebView レンダラー終了復旧・ネイティブフォールバック脱出確認、実機 Logcat のプライバシー確認、メモリ使用量計測、WebAPK 更新・削除時の再検証および遅延 `GET_META_DATA` 取得確認）
+- Pixel 10 Pro Fold / Pixel 6a 実機での全実機検証項目（通常復帰・長時間利用・メモリ負荷・折りたたみ開閉・ロック解除・プロセス終了後の `VaunchPerf` 実測、実機 IME 表示時の検索欄追従と 2 段階 Back・予測型 Back・OS 端ジェスチャー競合、システムライト／ダーク切替時の起動画面／システムバー視認性、`LauncherApps.startAppDetailsActivity` / `ACTION_HOME_SETTINGS` の実機遷移、実機通常アプリ／WebAPK での生 `GET_META_DATA` 閲覧と Logcat プライバシー確認、`chrome://crash` による WebView レンダラー終了復旧・ネイティブフォールバック脱出確認）

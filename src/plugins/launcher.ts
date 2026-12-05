@@ -1,4 +1,4 @@
-import { Capacitor, registerPlugin } from "@capacitor/core";
+import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 
 export interface AppMetadataEntry {
   type: string;
@@ -49,10 +49,21 @@ export interface GetAppsResult {
   nativeElapsedMs?: number;
 }
 
+export type AppMetadataStatus = "ok" | "empty";
+
 export interface AppMetadataResult {
   packageName: string;
   metadata: Record<string, AppMetadataEntry>;
+  metadataStatus?: AppMetadataStatus;
   webApk?: WebApkInfo;
+}
+
+export interface HomeIntentPayload {
+  seq: number;
+}
+
+export interface PendingHomeIntentResult {
+  seq: number | null;
 }
 
 export interface PerfEventPayload {
@@ -69,9 +80,17 @@ export interface LauncherPlugin {
     packageNames: string[];
   }): Promise<{ entries: Record<string, WebApkSummaryEntry> }>;
   launchApp(options: { componentName: string }): Promise<void>;
+  openAppInfo(options: { componentName?: string; packageName: string }): Promise<void>;
+  openHomeSettings(): Promise<void>;
+  consumePendingHomeIntent(): Promise<PendingHomeIntentResult>;
   isDefaultHome(): Promise<{ value: boolean }>;
   requestDefaultHome(): Promise<void>;
   logPerfEvent(options: PerfEventPayload): Promise<void>;
+  addListener(eventName: "backPressed", listenerFunc: () => void): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "homeIntent",
+    listenerFunc: (payload: HomeIntentPayload) => void,
+  ): Promise<PluginListenerHandle>;
 }
 
 export const Launcher = registerPlugin<LauncherPlugin>("Launcher", {
@@ -118,4 +137,38 @@ export function getPluginErrorMessage(error: unknown): string {
     }
   }
   return "不明なエラーが発生しました。";
+}
+
+export interface MetadataErrorInfo {
+  kind: "unavailable" | "failed";
+  code: string;
+  message: string;
+}
+
+/**
+ * getAppMetadata 失敗時のエラーコードから、API で判別可能な範囲で
+ * 「取得不可（パッケージ不在・アクセス制限）」と「取得失敗」を区別する。
+ */
+export function classifyMetadataError(error: unknown): MetadataErrorInfo {
+  const code = getPluginErrorCode(error) ?? "METADATA_FAILED";
+  if (code === "PACKAGE_NOT_FOUND") {
+    return {
+      kind: "unavailable",
+      code,
+      message:
+        "対象パッケージが見つからないか、公開 API から参照できません（アンインストール済み、または可視性制限）。",
+    };
+  }
+  if (code === "SECURITY_ERROR") {
+    return {
+      kind: "unavailable",
+      code,
+      message: "アクセス制限によりこのパッケージのメタデータを参照できませんでした。",
+    };
+  }
+  return {
+    kind: "failed",
+    code,
+    message: getPluginErrorMessage(error),
+  };
 }

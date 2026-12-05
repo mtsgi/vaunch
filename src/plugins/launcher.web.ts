@@ -3,6 +3,7 @@ import type {
   AppMetadataResult,
   GetAppsResult,
   LauncherPlugin,
+  PendingHomeIntentResult,
   WebApkSummaryEntry,
 } from "./launcher";
 
@@ -21,6 +22,18 @@ export class LauncherWeb extends WebPlugin implements LauncherPlugin {
 
   async launchApp(): Promise<void> {
     throw this.unavailable("Launcher プラグインは Android 環境専用です。");
+  }
+
+  async openAppInfo(): Promise<void> {
+    throw this.unavailable("Launcher プラグインは Android 環境専用です。");
+  }
+
+  async openHomeSettings(): Promise<void> {
+    throw this.unavailable("Launcher プラグインは Android 環境専用です。");
+  }
+
+  async consumePendingHomeIntent(): Promise<PendingHomeIntentResult> {
+    return { seq: null };
   }
 
   async isDefaultHome(): Promise<{ value: boolean }> {

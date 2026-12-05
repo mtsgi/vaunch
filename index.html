@@ -3,15 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="light dark" />
     <title>Vaunch</title>
     <style>
       html,
       body,
       #app {
         margin: 0;
-        background-color: #0f1115;
-        color: #eef1f6;
+        background-color: #f8f9fa;
+        color: #20242a;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        html,
+        body,
+        #app {
+          background-color: #0f1115;
+          color: #eef0f3;
+        }
       }
     </style>
   </head>

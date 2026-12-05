@@ -61,6 +61,7 @@ class MainActivity : BridgeActivity() {
 
         val meta = PerfTracker.registerActivityCreated(System.identityHashCode(this), startedAt)
         activityId = meta.activityId
+        PerfTracker.resetHomeIntentForActivity(activityId)
 
         val launchIntent = intent
         val isHome = launchIntent?.hasCategory(Intent.CATEGORY_HOME) == true
@@ -100,13 +101,39 @@ class MainActivity : BridgeActivity() {
 
         lastConfiguration = Configuration(resources.configuration)
 
-        // ホームアプリとしての最小挙動: 戻る操作を常に無効化して画面を維持する
+        // ホームアプリとしての Back 処理:
+        // - フォールバック UI 表示中や Bridge 未接続時は画面維持のみ
+        // - IME が可視なら OS/WindowInsetsController で IME のみ閉じる（JS へ伝播しない）
+        // - IME 非表示時は LauncherPlugin 経由で JS へ通知し、Activity 自体は終了しない
         // （AppPlugin のコールバックより後に登録されるため、WebView 破棄後も優先して消費される）
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    // Intentionally ignored on home screen
+                    if (isShowingFallbackUi || bridge == null) {
+                        return
+                    }
+                    val decorView = window?.decorView
+                    if (
+                        decorView != null &&
+                        ViewCompat.getRootWindowInsets(decorView)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+                    ) {
+                        WindowCompat.getInsetsController(window, decorView).hide(WindowInsetsCompat.Type.ime())
+                        PerfTracker.log(
+                            "activity.back",
+                            activityId = activityId,
+                            webViewId = webViewId,
+                            "handledBy" to "ime_hide",
+                        )
+                        return
+                    }
+                    val delivered = getLauncherPlugin()?.dispatchBackPressed() == true
+                    PerfTracker.log(
+                        "activity.back",
+                        activityId = activityId,
+                        webViewId = webViewId,
+                        "handledBy" to if (delivered) "js" else "ignored_no_listener",
+                    )
                 }
             },
         )
@@ -126,6 +153,12 @@ class MainActivity : BridgeActivity() {
 
         webViewId = PerfTracker.registerWebView(currentWebView)
         PerfTracker.setActiveContext(activityId, webViewId, createdAtElapsedMs)
+        syncSystemThemeAppearance(resources.configuration)
+        mainHandler.post {
+            if (!isFinishing && !isDestroyed && !isShowingFallbackUi) {
+                syncSystemThemeAppearance(resources.configuration)
+            }
+        }
 
         val initMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
         val wvVersion = readWebViewVersion()
@@ -239,6 +272,21 @@ class MainActivity : BridgeActivity() {
             "categories" to categories,
             "taskId" to taskId,
         )
+
+        if (!isInOnCreate && isHome && !isShowingFallbackUi && bridge != null) {
+            val seq = PerfTracker.recordHomeIntent(activityId, nowMs)
+            val delivered = getLauncherPlugin()?.dispatchHomeIntent(seq) == true
+            if (delivered) {
+                PerfTracker.markHomeIntentDelivered(seq)
+            }
+            PerfTracker.log(
+                "activity.homeIntent",
+                activityId = activityId,
+                webViewId = webViewId,
+                "seq" to seq,
+                "delivered" to delivered,
+            )
+        }
     }
 
     override fun onResume() {
@@ -307,8 +355,12 @@ class MainActivity : BridgeActivity() {
             "hDp" to newConfig.screenHeightDp,
             "dpi" to newConfig.densityDpi,
             "ori" to newConfig.orientation,
+            "night" to PerfDiagnostics.isNightModeUiMode(newConfig.uiMode),
         )
         super.onConfigurationChanged(newConfig)
+        // Capacitor SystemBars は初回初期化時に STYLE_DEFAULT を具体値へ固定するため、
+        // super.onConfigurationChanged の後に現在の uiMode と再同期する
+        syncSystemThemeAppearance(newConfig)
     }
 
     override fun onDestroy() {
@@ -764,6 +816,29 @@ class MainActivity : BridgeActivity() {
             if (!isFinishing && !isDestroyed) {
                 recreate()
             }
+        }
+    }
+
+    private fun getLauncherPlugin(): LauncherPlugin? {
+        return bridge?.getPlugin("Launcher")?.instance as? LauncherPlugin
+    }
+
+    private fun syncSystemThemeAppearance(config: Configuration) {
+        if (isShowingFallbackUi) {
+            return
+        }
+        val isNight = PerfDiagnostics.isNightModeUiMode(config.uiMode)
+        val bgColor = if (isNight) {
+            Color.parseColor("#0F1115")
+        } else {
+            Color.parseColor("#F8F9FA")
+        }
+        window?.decorView?.setBackgroundColor(bgColor)
+        bridge?.webView?.setBackgroundColor(bgColor)
+        window?.let { win ->
+            val controller = WindowCompat.getInsetsController(win, win.decorView)
+            controller.isAppearanceLightStatusBars = !isNight
+            controller.isAppearanceLightNavigationBars = !isNight
         }
     }
 
