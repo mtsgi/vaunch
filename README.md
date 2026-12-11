@@ -5,7 +5,7 @@ Vaunch は Vue 3.6 Pure Vapor + Pure CSS + Capacitor（Android）で構成した
 
 - Application ID: `com.mtsgi.vaunch`
 - アプリ名: `Vaunch`
-- 対象 Issue: [#1](https://github.com/mtsgi/vaunch/issues/1), [#2](https://github.com/mtsgi/vaunch/issues/2), [#3](https://github.com/mtsgi/vaunch/issues/3)
+- 対象 Issue: [#1](https://github.com/mtsgi/vaunch/issues/1), [#2](https://github.com/mtsgi/vaunch/issues/2), [#3](https://github.com/mtsgi/vaunch/issues/3), [#4](https://github.com/mtsgi/vaunch/issues/4)
 
 ## 採用バージョンと構成
 
@@ -22,12 +22,12 @@ Vaunch は Vue 3.6 Pure Vapor + Pure CSS + Capacitor（Android）で構成した
 | Android ビルド     | Gradle Wrapper / AGP / Kotlin                             | Gradle `8.14.3` / AGP `8.13.0` / Kotlin `2.2.21` | JDK 21 / `minSdk 24` / `compileSdk 36` / `targetSdk 36`                                  |
 | CI                 | GitHub Actions (`voidzero-dev/setup-vp`)                  | `v1.22.0`                                        | PR / push / 手動実行で Debug APK を artifact 保存                                        |
 
-### 画面構成と基本操作（Issue #3）
+### 画面構成と基本操作（Issue #3 / #4）
 
-- **ホーム画面 (`HomeScreen`)**: 左揃えの大きな横並び時計（秒なし・分単位更新・バックグラウンド抑制）と曜日付き日付、お気に入り領域（#4 実装前は未登録のため見出し・空状態案内なし）、右上の歯車ボタン（設定）、下部中央の全アプリボタン。空白領域の上スワイプでアプリドロワー、空白領域の長押しで設定を開きます。600 CSS px 以上では時計・日付とお気に入りを 2 カラム横並びで配置します。
+- **ホーム画面 (`HomeScreen`)**: 左揃えの大きな横並び時計（秒なし・分単位更新・バックグラウンド抑制）と曜日付き日付、お気に入り一覧（見出しなし・0 件時は非表示・配置は上寄り／中央／下寄りから設定可能・初期値下寄り、多数登録時は先頭見切れのない安全スクロール＋上スワイプ共存）、右上の歯車ボタン（設定）、下部中央の全アプリボタン。空白領域の上スワイプでアプリドロワー、空白領域の長押しで設定を開きます。600 CSS px 以上では時計・日付とお気に入りを 2 カラム横並びで配置します。
 - **全画面アプリドロワー (`AppsScreen`)**: 下から CSS `transform` でスライド表示（`prefers-reduced-motion` 対応）。ヘッダーはアプリ件数と閉じるボタンのみ、下部に検索欄を固定配置。通常時は `A〜Z`・`日本語`・`その他` のグループ分け（600 CSS px 以上はグループ内 2 列・行優先）、検索中は見出しを省略し `完全一致 > 前方一致 > 部分一致 > パッケージ名一致` でランク付けして先頭候補を強調表示します。`Enter` で先頭候補を起動（空クエリ・0 件・日本語 IME 変換確定中は起動しない）。起動成功時はホーム画面へ戻して検索状態をリセットし、起動失敗時はエラー表示＋一覧再取得で復旧します。
-- **長押し操作シート (`AppActionSheet`)・生メタデータ閲覧画面 (`AppMetadataScreen`)**: アプリ行の長押し（またはキーボード `Shift+F10` / TalkBack 代替導線）で下部操作シートを開き、Android 標準のアプリ情報画面（`LauncherApps.startAppDetailsActivity`）と Vaunch 独自の生メタデータ閲覧画面を区別して開けます。生メタデータ閲覧画面では通常アプリ・WebAPK 双方の基本情報、`PackageManager.GET_META_DATA` のキー・型・値、WebAPK 情報（`startUrl`/`scope`/`themeColor`）、および「取得成功（0 件）」「取得不可」「取得失敗」を区別して表示します。
-- **設定画面 (`SettingsScreen`)**: 実装済みのカテゴリ（`ランチャー`、`開発・診断`、`Vaunch について`）のみを Vaunch 独自のミニマルデザインで提供します。
+- **長押し操作シート (`AppActionSheet`)・生メタデータ閲覧画面 (`AppMetadataScreen`)**: アプリ行の長押し（またはキーボード `Shift+F10` / TalkBack 代替導線）で下部操作シートを開き、「お気に入りに追加／解除」（タップで即時反映＋シート自動閉じ・ドロワー状態維持）、Android 標準のアプリ情報画面（`LauncherApps.startAppDetailsActivity`）、Vaunch 独自の生メタデータ閲覧画面を実行できます。生メタデータ閲覧画面では通常アプリ・WebAPK 双方の基本情報、`PackageManager.GET_META_DATA` のキー・型・値、WebAPK 情報（`startUrl`/`scope`/`themeColor`）、および「取得成功（0 件）」「取得不可」「取得失敗」を区別して表示します。
+- **設定画面 (`SettingsScreen`)・お気に入り管理画面 (`FavoritesSettingsScreen`)**: 実装済みのカテゴリ（`ホーム画面`、`ランチャー`、`開発・診断`、`Vaunch について`）を Vaunch 独自のミニマルデザインで提供します。`ホーム画面` ではお気に入り配置の 3 択切替と専用子画面「お気に入りの管理」（上へ／下へボタンによる並べ替え・即時解除・利用不可アプリの表示）を提供し、共通のバージョン付き設定永続化基盤（Android `SharedPreferences` 正本＋`localStorage` 初回描画ミラー、初期読込前操作キュー再適用、未来スキーマ保護、保存失敗時の再試行／復元）で端末内保存します。
 
 ### 設計上の意図的な調整点と互換性メモ
 
@@ -146,6 +146,9 @@ Android ネイティブ（`VaunchApplication` / `MainActivity` / `LauncherPlugin
 
 ### 機能チェックリスト
 
+- [ ] お気に入りの登録・解除・起動: 全アプリ一覧およびホーム画面の長押し操作シートから通常アプリ・WebAPK 双方を追加／解除でき、シート自動閉じ・ドロワー状態維持・重複防止・タップ起動が動作すること
+- [ ] お気に入り管理画面と配置設定: 「設定 > ホーム画面」から配置（上寄り／中央／下寄り）を切替・即時反映でき、「お気に入りの管理」で上へ／下へ並べ替え・即時解除できること。Back 1 回目で設定トップ、2 回目でホームへ戻り、明示的 HOME ジェスチャーでは一括でホームへ戻ること
+- [ ] お気に入りの永続化と異常系: `adb shell am force-stop com.mtsgi.vaunch` や端末再起動後もお気に入り順序と配置が復元されること、多数お気に入り登録時に上寄り／中央／下寄りいずれでも先頭切れなくスクロールできて空白上スワイプと競合しないこと、対象アプリのアンインストール後にホームでは非表示・管理画面では「現在利用できません」と表示され再インストールで元位置へ復帰すること
 - [ ] APK のインストール、通常起動、標準ホーム候補への表示
 - [ ] ホーム画面: 左揃えの時計（分単位更新・復帰同期）・曜日付き日付、お気に入り未登録時に見出し・空状態案内が表示されないこと
 - [ ] ホーム画面のジェスチャー: 空白領域の上スワイプでアプリドロワー、空白長押しまたは右上歯車ボタンで設定が開くこと（OS 端ジェスチャーと競合しないこと）
@@ -252,12 +255,12 @@ adb shell dumpsys activity activities | grep -E 'Task\{|com\.mtsgi\.vaunch'
 ### 確認済み（開発環境 / 自動チェック / ブラウザモック統合検証）
 
 - `vp run check`（Vize Corsa 型チェック・Vize lint・Oxlint・Vize fmt・Oxfmt）
-- `vp test --run`（検索順位・グループ分け・IME/Enter ガード・ナビゲーション/Back/HOME・ジェスチャー・時計・キャッシュ・同期・Perf サニタイズ）
+- `vp test --run`（検索順位・グループ分け・IME/Enter ガード・ナビゲーション/設定子画面/Back/HOME・ジェスチャー・時計・キャッシュ・同期・Perf サニタイズ・共通設定スキーマ/移行/部分復旧/お気に入り操作・設定競合制御/初期読込前操作再適用/正本読込失敗非上書き/未来スキーマ保護/保存中復元/ミラー更新失敗分離）
 - `vp build`（Vue 3.6 Pure Vapor ローカルバンドル出力）
-- ブラウザモック環境（Playwright + Chromium）での実ビルド Vue コンポーネント統合回帰検証（お気に入り未登録表示、ライト/ダークテーマ、スマホ幅/大画面幅の 2 列表示、画面リサイズ時の状態維持・再マウントなし、検索順位・IME ガード・Enter 起動・起動失敗復旧、長押し操作シートとクリック抑止・次タップ維持、生メタデータ 4 状態、Back 優先順位、明示的 HOME Intent vs 通常復帰）
+- ブラウザモック環境（Playwright + Chromium）での実ビルド Vue コンポーネント統合回帰検証（初回 0 件空状態、通常アプリ・WebAPK の操作シート登録/解除・シート自動閉じ・ドロワー/検索維持、管理画面の↑↓並べ替え/即時削除/利用不可表示/再インストール自動復帰、配置 3 択・多数お気に入り安全スクロール先頭到達・大画面 2 カラム、リロード復元、保存失敗時の楽観維持/再試行/元に戻す、未来スキーマ保護と明示 2 段階初期化、正本読込失敗保護、設定子画面の Back/HOME 遷移、生メタデータ閲覧の非退行）
 - `npx cap sync android`
-- `./gradlew testDebugUnitTest assembleDebug`（Android JUnit テスト：ログ無害化・クラッシュループ判定・HOME Intent 保留制御・夜間モード判定、および Debug APK 生成）
+- `./gradlew testDebugUnitTest assembleDebug`（Android JUnit テスト：ログ無害化・クラッシュループ判定・HOME Intent 保留制御・夜間モード判定・`SettingsStore` 直列 I/O と `commit()` 失敗検知、および Debug APK 生成）
 
 ### 未確認（Android 実機での検証待ち）
 
-- Pixel 10 Pro Fold / Pixel 6a 実機での全実機検証項目（通常復帰・長時間利用・メモリ負荷・折りたたみ開閉・ロック解除・プロセス終了後の `VaunchPerf` 実測、実機 IME 表示時の検索欄追従と 2 段階 Back・予測型 Back・OS 端ジェスチャー競合、システムライト／ダーク切替時の起動画面／システムバー視認性、`LauncherApps.startAppDetailsActivity` / `ACTION_HOME_SETTINGS` の実機遷移、実機通常アプリ／WebAPK での生 `GET_META_DATA` 閲覧と Logcat プライバシー確認、`chrome://crash` による WebView レンダラー終了復旧・ネイティブフォールバック脱出確認）
+- Pixel 10 Pro Fold / Pixel 6a 実機での全実機検証項目（通常アプリ・WebAPK のお気に入り登録/並べ替え/配置切替/起動、`am force-stop`・端末再起動後の `SharedPreferences` 復元、アンインストール→管理画面利用不可表示→再インストール復帰、多数お気に入りスクロールと上スワイプ共存、通常復帰・長時間利用・メモリ負荷・折りたたみ開閉・ロック解除・プロセス終了後の `VaunchPerf` 実測、実機 IME 表示時の検索欄追従と 2 段階 Back・予測型 Back・OS 端ジェスチャー競合、システムライト／ダーク切替時の起動画面／システムバー視認性、`LauncherApps.startAppDetailsActivity` / `ACTION_HOME_SETTINGS` の実機遷移、実機通常アプリ／WebAPK での生 `GET_META_DATA` 閲覧と Logcat プライバシー確認、`chrome://crash` による WebView レンダラー終了復旧・ネイティブフォールバック脱出確認）

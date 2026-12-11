@@ -73,6 +73,14 @@ export interface PerfEventPayload {
   fields?: Record<string, string | number | boolean | null | undefined>;
 }
 
+export interface LoadSettingsResult {
+  raw: string | null;
+}
+
+export interface SaveSettingsResult {
+  bytes?: number;
+}
+
 export interface LauncherPlugin {
   getApps(options?: GetAppsOptions): Promise<GetAppsResult>;
   getAppMetadata(options: { packageName: string }): Promise<AppMetadataResult>;
@@ -83,6 +91,8 @@ export interface LauncherPlugin {
   openAppInfo(options: { componentName?: string; packageName: string }): Promise<void>;
   openHomeSettings(): Promise<void>;
   consumePendingHomeIntent(): Promise<PendingHomeIntentResult>;
+  loadSettings(): Promise<LoadSettingsResult>;
+  saveSettings(options: { raw: string }): Promise<SaveSettingsResult>;
   isDefaultHome(): Promise<{ value: boolean }>;
   requestDefaultHome(): Promise<void>;
   logPerfEvent(options: PerfEventPayload): Promise<void>;

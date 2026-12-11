@@ -3,6 +3,7 @@ import {
   applyExplicitHomeIntent,
   applyLaunchSuccessReset,
   closeDrawerState,
+  closeSettingsSubpageState,
   createInitialNavigationState,
   getActiveLayer,
   isAtHomeScreen,
@@ -10,6 +11,7 @@ import {
   openDrawerState,
   openMetadataFromSheetState,
   openSettingsState,
+  openSettingsSubpageState,
   reconcileNavigationWithApps,
   resolveBackAction,
   setSearchQueryState,
@@ -217,5 +219,56 @@ describe("launcher navigation state machine", () => {
       openActionSheetState(createInitialNavigationState(), "com.example.gone/.Main", "home"),
     );
     expect(getActiveLayer(homeMetaState, { hasMetadataApp: false })).toBe("home");
+  });
+
+  it("navigates settings subpage with Back priority (subpage -> settings -> home) and HOME Intent full reset", () => {
+    let state = createInitialNavigationState();
+    state = openSettingsState(state);
+    expect(getActiveLayer(state)).toBe("settings");
+
+    state = openSettingsSubpageState(state, "favorites");
+    expect(getActiveLayer(state)).toBe("settings_subpage");
+    expect(state.settingsOpen).toBe(true);
+    expect(state.settingsSubpage).toBe("favorites");
+
+    // 1st Back closes subpage and returns to settings top
+    const back1 = resolveBackAction(state);
+    expect(back1.outcome).toBe("closed_settings_subpage");
+    expect(getActiveLayer(back1.next)).toBe("settings");
+    expect(back1.next.settingsOpen).toBe(true);
+    expect(back1.next.settingsSubpage).toBeNull();
+
+    // 2nd Back closes settings top and returns to home
+    const back2 = resolveBackAction(back1.next);
+    expect(back2.outcome).toBe("closed_settings");
+    expect(getActiveLayer(back2.next)).toBe("home");
+
+    // Explicit HOME Intent from settings subpage resets straight to home
+    const subpageAgain = openSettingsSubpageState(openSettingsState(back2.next), "favorites");
+    const homeReset = applyExplicitHomeIntent(subpageAgain, { seq: 10 });
+    expect(homeReset.applied).toBe(true);
+    expect(homeReset.reason).toBe("reset_to_home");
+    expect(getActiveLayer(homeReset.next)).toBe("home");
+    expect(homeReset.next.settingsOpen).toBe(false);
+    expect(homeReset.next.settingsSubpage).toBeNull();
+
+    // closeSettingsSubpageState is a no-op when no subpage is open
+    expect(closeSettingsSubpageState(homeReset.next)).toBe(homeReset.next);
+  });
+
+  it("increments userNavigationSeq on subpage transition to guard delayed pending HOME Intent", () => {
+    const initial = createInitialNavigationState();
+    const seqBefore = initial.userNavigationSeq;
+    const inSubpage = openSettingsSubpageState(initial, "favorites");
+    expect(inSubpage.userNavigationSeq).toBeGreaterThan(seqBefore);
+
+    const synced = applyExplicitHomeIntent(inSubpage, {
+      seq: 2,
+      fromPendingSync: true,
+      expectedUserNavigationSeq: seqBefore,
+    });
+    expect(synced.applied).toBe(false);
+    expect(synced.reason).toBe("superseded_by_user_navigation");
+    expect(getActiveLayer(synced.next)).toBe("settings_subpage");
   });
 });

@@ -1,10 +1,19 @@
-export type ActiveLayer = "home" | "drawer" | "settings" | "metadata" | "sheet";
+export type ActiveLayer =
+  | "home"
+  | "drawer"
+  | "settings"
+  | "settings_subpage"
+  | "metadata"
+  | "sheet";
+
+export type SettingsSubpage = "favorites";
 
 export type MetadataReturnTarget = "home" | "drawer";
 
 export type BackOutcome =
   | "closed_sheet"
   | "closed_metadata"
+  | "closed_settings_subpage"
   | "closed_settings"
   | "closed_drawer"
   | "noop_home";
@@ -12,6 +21,7 @@ export type BackOutcome =
 export interface LauncherNavigationState {
   drawerOpen: boolean;
   settingsOpen: boolean;
+  settingsSubpage: SettingsSubpage | null;
   actionSheetComponent: string | null;
   actionSheetOrigin: MetadataReturnTarget;
   metadataComponent: string | null;
@@ -26,6 +36,7 @@ export function createInitialNavigationState(): LauncherNavigationState {
   return {
     drawerOpen: false,
     settingsOpen: false,
+    settingsSubpage: null,
     actionSheetComponent: null,
     actionSheetOrigin: "drawer",
     metadataComponent: null,
@@ -57,6 +68,9 @@ export function getActiveLayer(
   if (state.metadataComponent !== null && availability?.hasMetadataApp !== false) {
     return "metadata";
   }
+  if (state.settingsOpen && state.settingsSubpage !== null) {
+    return "settings_subpage";
+  }
   if (state.settingsOpen) {
     return "settings";
   }
@@ -77,6 +91,7 @@ export function openDrawerState(state: LauncherNavigationState): LauncherNavigat
   if (
     state.drawerOpen &&
     !state.settingsOpen &&
+    state.settingsSubpage === null &&
     state.actionSheetComponent === null &&
     state.metadataComponent === null
   ) {
@@ -86,6 +101,7 @@ export function openDrawerState(state: LauncherNavigationState): LauncherNavigat
     ...state,
     drawerOpen: true,
     settingsOpen: false,
+    settingsSubpage: null,
     actionSheetComponent: null,
     metadataComponent: null,
     userNavigationSeq: state.userNavigationSeq + 1,
@@ -113,6 +129,7 @@ export function closeDrawerState(
 export function openSettingsState(state: LauncherNavigationState): LauncherNavigationState {
   if (
     state.settingsOpen &&
+    state.settingsSubpage === null &&
     state.actionSheetComponent === null &&
     state.metadataComponent === null
   ) {
@@ -121,6 +138,7 @@ export function openSettingsState(state: LauncherNavigationState): LauncherNavig
   return {
     ...state,
     settingsOpen: true,
+    settingsSubpage: null,
     actionSheetComponent: null,
     metadataComponent: null,
     userNavigationSeq: state.userNavigationSeq + 1,
@@ -128,12 +146,46 @@ export function openSettingsState(state: LauncherNavigationState): LauncherNavig
 }
 
 export function closeSettingsState(state: LauncherNavigationState): LauncherNavigationState {
-  if (!state.settingsOpen) {
+  if (!state.settingsOpen && state.settingsSubpage === null) {
     return state;
   }
   return {
     ...state,
     settingsOpen: false,
+    settingsSubpage: null,
+    userNavigationSeq: state.userNavigationSeq + 1,
+  };
+}
+
+export function openSettingsSubpageState(
+  state: LauncherNavigationState,
+  subpage: SettingsSubpage,
+): LauncherNavigationState {
+  if (
+    state.settingsOpen &&
+    state.settingsSubpage === subpage &&
+    state.actionSheetComponent === null &&
+    state.metadataComponent === null
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    settingsOpen: true,
+    settingsSubpage: subpage,
+    actionSheetComponent: null,
+    metadataComponent: null,
+    userNavigationSeq: state.userNavigationSeq + 1,
+  };
+}
+
+export function closeSettingsSubpageState(state: LauncherNavigationState): LauncherNavigationState {
+  if (state.settingsSubpage === null) {
+    return state;
+  }
+  return {
+    ...state,
+    settingsSubpage: null,
     userNavigationSeq: state.userNavigationSeq + 1,
   };
 }
@@ -208,7 +260,7 @@ export function setSearchQueryState(
 
 /**
  * Android Back 操作（IME 処理後）を優先順位に従って解決する。
- * 操作シート → メタデータ画面 → 設定画面 → ドロワー → ホーム無動作
+ * 操作シート → メタデータ画面 → 設定子画面 → 設定画面 → ドロワー → ホーム無動作
  */
 export function resolveBackAction(state: LauncherNavigationState): {
   next: LauncherNavigationState;
@@ -219,6 +271,9 @@ export function resolveBackAction(state: LauncherNavigationState): {
   }
   if (state.metadataComponent !== null) {
     return { next: closeMetadataState(state), outcome: "closed_metadata" };
+  }
+  if (state.settingsOpen && state.settingsSubpage !== null) {
+    return { next: closeSettingsSubpageState(state), outcome: "closed_settings_subpage" };
   }
   if (state.settingsOpen) {
     return { next: closeSettingsState(state), outcome: "closed_settings" };
@@ -237,6 +292,7 @@ export function applyLaunchSuccessReset(state: LauncherNavigationState): Launche
     ...state,
     drawerOpen: false,
     settingsOpen: false,
+    settingsSubpage: null,
     actionSheetComponent: null,
     metadataComponent: null,
     query: "",
@@ -286,6 +342,7 @@ export function applyExplicitHomeIntent(
   const needsReset =
     state.drawerOpen ||
     state.settingsOpen ||
+    state.settingsSubpage !== null ||
     state.actionSheetComponent !== null ||
     state.metadataComponent !== null ||
     state.query.length > 0;
@@ -295,6 +352,7 @@ export function applyExplicitHomeIntent(
       ...state,
       drawerOpen: false,
       settingsOpen: false,
+      settingsSubpage: null,
       actionSheetComponent: null,
       metadataComponent: null,
       query: "",

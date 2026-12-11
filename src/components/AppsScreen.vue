@@ -1,9 +1,11 @@
 <script setup lang="ts" vapor>
 import { computed, nextTick, ref, watch } from "vue";
 import type { AppGroup } from "../launcher/logic";
+import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
 import type { LauncherApp } from "../plugins/launcher";
 import AppRow from "./AppRow.vue";
 import AppSearch from "./AppSearch.vue";
+import SettingsStatusBanner from "./SettingsStatusBanner.vue";
 
 const {
   open,
@@ -15,6 +17,7 @@ const {
   query,
   isLoading,
   errorMessage,
+  settingsSnapshot,
   androidPlatform,
   scrollResetSeq,
 } = defineProps<{
@@ -27,6 +30,7 @@ const {
   query: string;
   isLoading: boolean;
   errorMessage: string | null;
+  settingsSnapshot: SettingsPersistenceSnapshot;
   androidPlatform: boolean;
   scrollResetSeq: number;
 }>();
@@ -39,6 +43,10 @@ const emit = defineEmits<{
   launchFirst: [];
   openActionSheet: [app: LauncherApp];
   refreshApps: [];
+  retrySettingsLoad: [];
+  retrySettingsSave: [];
+  revertSettings: [];
+  resetUnsupportedSettings: [];
 }>();
 
 const drawerRef = ref<HTMLElement | null>(null);
@@ -125,6 +133,16 @@ watch(
           </svg>
         </button>
       </header>
+
+      <div class="drawer-settings-banner">
+        <SettingsStatusBanner
+          :snapshot="settingsSnapshot"
+          @retry-load="emit('retrySettingsLoad')"
+          @retry-save="emit('retrySettingsSave')"
+          @revert="emit('revertSettings')"
+          @reset-unsupported="emit('resetUnsupportedSettings')"
+        />
+      </div>
 
       <div
         v-if="errorMessage"

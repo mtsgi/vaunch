@@ -3,9 +3,13 @@ import type {
   AppMetadataResult,
   GetAppsResult,
   LauncherPlugin,
+  LoadSettingsResult,
   PendingHomeIntentResult,
+  SaveSettingsResult,
   WebApkSummaryEntry,
 } from "./launcher";
+
+const WEB_SETTINGS_STORAGE_KEY = "vaunch.settings.v1";
 
 export class LauncherWeb extends WebPlugin implements LauncherPlugin {
   async getApps(): Promise<GetAppsResult> {
@@ -34,6 +38,21 @@ export class LauncherWeb extends WebPlugin implements LauncherPlugin {
 
   async consumePendingHomeIntent(): Promise<PendingHomeIntentResult> {
     return { seq: null };
+  }
+
+  async loadSettings(): Promise<LoadSettingsResult> {
+    if (typeof window === "undefined" || !("localStorage" in window)) {
+      return { raw: null };
+    }
+    return { raw: window.localStorage.getItem(WEB_SETTINGS_STORAGE_KEY) };
+  }
+
+  async saveSettings(options: { raw: string }): Promise<SaveSettingsResult> {
+    if (typeof window === "undefined" || !("localStorage" in window)) {
+      throw this.unavailable("ブラウザストレージが利用できません。");
+    }
+    window.localStorage.setItem(WEB_SETTINGS_STORAGE_KEY, options.raw);
+    return { bytes: new TextEncoder().encode(options.raw).length };
   }
 
   async isDefaultHome(): Promise<{ value: boolean }> {

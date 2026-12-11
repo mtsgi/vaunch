@@ -5,6 +5,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import AppActionSheet from "./components/AppActionSheet.vue";
 import AppMetadataScreen from "./components/AppMetadataScreen.vue";
 import AppsScreen from "./components/AppsScreen.vue";
+import FavoritesSettingsScreen from "./components/FavoritesSettingsScreen.vue";
 import HomeScreen from "./components/HomeScreen.vue";
 import SettingsScreen from "./components/SettingsScreen.vue";
 import {
@@ -32,12 +33,14 @@ import {
   closeDrawerState,
   closeMetadataState,
   closeSettingsState,
+  closeSettingsSubpageState,
   createInitialNavigationState,
   getActiveLayer,
   openActionSheetState,
   openDrawerState,
   openMetadataFromSheetState,
   openSettingsState,
+  openSettingsSubpageState,
   reconcileNavigationWithApps,
   resolveBackAction,
   setSearchQueryState,
@@ -45,6 +48,21 @@ import {
   type MetadataReturnTarget,
 } from "./launcher/navigation";
 import { emitPerf, nextVueMountId, scheduleAfterPaint } from "./launcher/perf";
+import {
+  addFavorite,
+  createFavoriteEntryFromApp,
+  isFavoriteComponent,
+  moveFavorite,
+  removeFavorite,
+  resolveFavoriteItems,
+  setFavoritesAlign,
+  type FavoritesAlign,
+  type ResolvedFavoriteItem,
+} from "./launcher/settings";
+import {
+  createSettingsPersistenceController,
+  type SettingsPersistenceSnapshot,
+} from "./launcher/settingsSync";
 import { AppsSyncCoordinator, createAppsFetchRunner } from "./launcher/sync";
 import {
   classifyMetadataError,
@@ -83,9 +101,53 @@ const detailsByPackage = ref<Record<string, AppMetadataResult>>({});
 const loadingMetadataPackage = ref<string | null>(null);
 const metadataErrorByPackage = ref<Record<string, MetadataErrorInfo>>({});
 
-// 将来の #4（お気に入り永続化・配置設定）接続用の受け口（#3 では空配列・下寄り固定）
-const favoriteComponents = ref<readonly string[]>([]);
-const favoritesAlign = ref<"top" | "center" | "bottom">("bottom");
+let vueMountId = 0;
+
+// 共通設定ストア（Android は SharedPreferences 正本＋localStorage 同期ミラー、Web は localStorage）
+const settingsController = createSettingsPersistenceController({
+  loadRaw: () => Launcher.loadSettings().then((res) => res.raw),
+  saveRaw: (raw) => Launcher.saveSettings({ raw }).then(() => undefined),
+  mirrorStorage: androidPlatform ? storage : null,
+  formatError: getPluginErrorMessage,
+  onStateChange: (snapshot) => {
+    settingsSnapshot.value = snapshot;
+  },
+  onMirrorWriteFailed: (error) => {
+    emitPerf(
+      "settings.mirrorFailed",
+      {
+        code: getSafeErrorLogCode(error),
+      },
+      vueMountId,
+    );
+  },
+  onLoadComplete: (info) => {
+    emitPerf(
+      "settings.load",
+      {
+        status: info.status,
+        version: info.detectedVersion,
+        replayedOps: info.replayedOps,
+        elapsedMs: info.elapsedMs,
+      },
+      vueMountId,
+    );
+  },
+  onSaveComplete: (info) => {
+    emitPerf(
+      "settings.save",
+      {
+        ok: info.ok,
+        bytes: info.bytes,
+        elapsedMs: info.elapsedMs,
+        ...(info.error ? { code: getSafeErrorLogCode(info.error) } : {}),
+      },
+      vueMountId,
+    );
+  },
+});
+
+const settingsSnapshot = ref<SettingsPersistenceSnapshot>(settingsController.getSnapshot());
 
 // ナビゲーション状態
 const nav = ref<LauncherNavigationState>(createInitialNavigationState());
@@ -101,7 +163,6 @@ const isVisualViewportImeOpen = ref(false);
 
 const syncCoordinator = new AppsSyncCoordinator();
 
-let vueMountId = 0;
 let isUnmounted = false;
 let isAppActive = true;
 let lastCacheSavedAt: number | null = initialCache.status === "hit" ? initialCache.savedAt : null;
@@ -129,24 +190,42 @@ const appByComponentMap = computed(() => {
   return map;
 });
 
+const favoritesAlign = computed<FavoritesAlign>(
+  () => settingsSnapshot.value.settings.home.favoritesAlign,
+);
+
+const resolvedFavoriteItems = computed<ResolvedFavoriteItem[]>(() =>
+  resolveFavoriteItems(settingsSnapshot.value.settings.home.favorites, appByComponentMap.value),
+);
+
 const favoriteApps = computed<LauncherApp[]>(() => {
-  if (favoriteComponents.value.length === 0) {
-    return [];
-  }
-  const byComponent = appByComponentMap.value;
   const resolved: LauncherApp[] = [];
-  for (const componentName of favoriteComponents.value) {
-    const found = byComponent.get(componentName);
-    if (found) {
-      resolved.push(found);
+  for (const item of resolvedFavoriteItems.value) {
+    if (item.app) {
+      resolved.push(item.app);
     }
   }
   return resolved;
 });
 
+const unavailableFavoriteCount = computed(() =>
+  resolvedFavoriteItems.value.reduce((count, item) => count + (item.available ? 0 : 1), 0),
+);
+
+const isSettingsWriteBlocked = computed(
+  () => settingsSnapshot.value.hydrationPhase === "unsupported_version",
+);
+
 const actionSheetApp = computed<LauncherApp | null>(() => {
   const component = nav.value.actionSheetComponent;
   return component ? (appByComponentMap.value.get(component) ?? null) : null;
+});
+
+const isActionSheetAppFavorite = computed(() => {
+  const target = actionSheetApp.value;
+  return (
+    target !== null && isFavoriteComponent(settingsSnapshot.value.settings, target.componentName)
+  );
 });
 
 const metadataApp = computed<LauncherApp | null>(() => {
@@ -723,6 +802,71 @@ function handleCloseSettings(): void {
   nav.value = closeSettingsState(nav.value);
 }
 
+function handleOpenFavoritesManage(): void {
+  nav.value = openSettingsSubpageState(nav.value, "favorites");
+}
+
+function handleCloseSettingsSubpage(): void {
+  nav.value = closeSettingsSubpageState(nav.value);
+}
+
+function handleToggleFavorite(app: LauncherApp): void {
+  nav.value = closeActionSheetState(nav.value);
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  // 初期読込完了前に操作された場合も「追加/解除」の明示意図を正本へ安全に再適用する
+  const shouldAdd = !isFavoriteComponent(settingsSnapshot.value.settings, app.componentName);
+  const entry = createFavoriteEntryFromApp(app);
+  void settingsController.mutate((current) =>
+    shouldAdd ? addFavorite(current, entry) : removeFavorite(current, app.componentName),
+  );
+}
+
+function handleUpdateFavoritesAlign(align: FavoritesAlign): void {
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  void settingsController.mutate((current) => setFavoritesAlign(current, align));
+}
+
+function handleMoveFavoriteUp(index: number): void {
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  void settingsController.mutate((current) => moveFavorite(current, index, "up"));
+}
+
+function handleMoveFavoriteDown(index: number): void {
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  void settingsController.mutate((current) => moveFavorite(current, index, "down"));
+}
+
+function handleRemoveFavorite(componentName: string): void {
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  void settingsController.mutate((current) => removeFavorite(current, componentName));
+}
+
+function handleRetrySettingsLoad(): void {
+  void settingsController.retryLoad();
+}
+
+function handleRetrySettingsSave(): void {
+  void settingsController.retrySave();
+}
+
+function handleRevertSettings(): void {
+  void settingsController.revertToPersisted();
+}
+
+function handleResetUnsupportedSettings(): void {
+  void settingsController.resetUnsupportedVersionSettings();
+}
+
 function handleOpenActionSheet(app: LauncherApp, origin: MetadataReturnTarget): void {
   nav.value = openActionSheetState(nav.value, app.componentName, origin);
 }
@@ -857,6 +1001,7 @@ onMounted(() => {
       cacheState: initialCache.status,
       cachedCount: initialCache.apps.length,
       cacheAgeMs: initialCache.ageMs,
+      settingsMirror: settingsSnapshot.value.mirrorLoadStatus,
       atMs: Math.round(performance.now()),
     },
     vueMountId,
@@ -884,6 +1029,7 @@ onMounted(() => {
   }
 
   if (!androidPlatform) {
+    void settingsController.hydrate();
     return;
   }
 
@@ -943,11 +1089,16 @@ onMounted(() => {
       console.warn(`[Vaunch] homeIntent listener failed code=${getSafeErrorLogCode(error)}`);
     });
 
-  void Promise.all([refreshHomeStatus({ force: true }), fetchApps(false)]);
+  void Promise.all([
+    refreshHomeStatus({ force: true }),
+    fetchApps(false),
+    settingsController.hydrate(),
+  ]);
 });
 
 onUnmounted(() => {
   isUnmounted = true;
+  settingsController.dispose();
   stopClockTimer();
   syncCoordinator.invalidatePending();
   cancelFirstPaint?.();
@@ -987,6 +1138,7 @@ onUnmounted(() => {
       :favorites-align="favoritesAlign"
       :active="activeLayer === 'home'"
       :error-message="activeLayer === 'home' ? errorMessage : null"
+      :settings-snapshot="settingsSnapshot"
       :is-loading="isLoading"
       :android-platform="androidPlatform"
       @open-drawer="handleOpenDrawer"
@@ -995,6 +1147,10 @@ onUnmounted(() => {
       @open-action-sheet="handleOpenActionSheet($event, 'home')"
       @refresh-apps="handleRefresh"
       @dismiss-error="handleDismissError"
+      @retry-settings-load="handleRetrySettingsLoad"
+      @retry-settings-save="handleRetrySettingsSave"
+      @revert-settings="handleRevertSettings"
+      @reset-unsupported-settings="handleResetUnsupportedSettings"
     />
 
     <AppsScreen
@@ -1007,6 +1163,7 @@ onUnmounted(() => {
       :query="nav.query"
       :is-loading="isLoading"
       :error-message="errorMessage"
+      :settings-snapshot="settingsSnapshot"
       :android-platform="androidPlatform"
       :scroll-reset-seq="nav.drawerScrollResetSeq"
       @close="handleCloseDrawer"
@@ -1016,6 +1173,10 @@ onUnmounted(() => {
       @launch-first="handleLaunchFirstResult"
       @open-action-sheet="handleOpenActionSheet($event, 'drawer')"
       @refresh-apps="handleRefresh"
+      @retry-settings-load="handleRetrySettingsLoad"
+      @retry-settings-save="handleRetrySettingsSave"
+      @revert-settings="handleRevertSettings"
+      @reset-unsupported-settings="handleResetUnsupportedSettings"
     />
 
     <SettingsScreen
@@ -1029,15 +1190,40 @@ onUnmounted(() => {
       :is-loading-apps="isLoading"
       :app-count="apps.length"
       :web-apk-count="webApkCount"
+      :favorite-count="resolvedFavoriteItems.length"
+      :unavailable-favorite-count="unavailableFavoriteCount"
+      :favorites-align="favoritesAlign"
+      :settings-snapshot="settingsSnapshot"
       :last-fetch-ms="lastFetchMs"
       :cache-status="initialCache.status"
       :cache-age-ms="initialCache.ageMs"
       :error-message="errorMessage"
       :app-version="APP_VERSION"
       @back="handleCloseSettings"
+      @open-favorites-manage="handleOpenFavoritesManage"
+      @update-favorites-align="handleUpdateFavoritesAlign"
+      @retry-settings-load="handleRetrySettingsLoad"
+      @retry-settings-save="handleRetrySettingsSave"
+      @revert-settings="handleRevertSettings"
+      @reset-unsupported-settings="handleResetUnsupportedSettings"
       @request-default-home="handleRequestDefaultHome"
       @open-home-settings="handleOpenHomeSettings"
       @refresh-apps="handleRefresh"
+    />
+
+    <FavoritesSettingsScreen
+      v-if="nav.settingsOpen && nav.settingsSubpage === 'favorites'"
+      :active="activeLayer === 'settings_subpage'"
+      :items="resolvedFavoriteItems"
+      :settings-snapshot="settingsSnapshot"
+      @back="handleCloseSettingsSubpage"
+      @move-up="handleMoveFavoriteUp"
+      @move-down="handleMoveFavoriteDown"
+      @remove="handleRemoveFavorite"
+      @retry-settings-load="handleRetrySettingsLoad"
+      @retry-settings-save="handleRetrySettingsSave"
+      @revert-settings="handleRevertSettings"
+      @reset-unsupported-settings="handleResetUnsupportedSettings"
     />
 
     <AppMetadataScreen
@@ -1059,7 +1245,10 @@ onUnmounted(() => {
       :app="actionSheetApp"
       :active="activeLayer === 'sheet'"
       :android-platform="androidPlatform"
+      :is-favorite="isActionSheetAppFavorite"
+      :favorite-disabled="isSettingsWriteBlocked"
       @close="handleCloseActionSheet"
+      @toggle-favorite="handleToggleFavorite"
       @open-app-info="handleOpenAppInfo"
       @open-metadata="handleOpenMetadata"
     />

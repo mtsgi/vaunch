@@ -1,6 +1,9 @@
 <script setup lang="ts" vapor>
 import { computed, nextTick, onMounted, ref } from "vue";
 import type { CacheLoadStatus } from "../launcher/cache";
+import type { FavoritesAlign } from "../launcher/settings";
+import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
+import SettingsStatusBanner from "./SettingsStatusBanner.vue";
 
 const {
   active,
@@ -12,6 +15,10 @@ const {
   isLoadingApps,
   appCount,
   webApkCount,
+  favoriteCount,
+  unavailableFavoriteCount,
+  favoritesAlign,
+  settingsSnapshot,
   lastFetchMs,
   cacheStatus,
   cacheAgeMs,
@@ -27,6 +34,10 @@ const {
   isLoadingApps: boolean;
   appCount: number;
   webApkCount: number;
+  favoriteCount: number;
+  unavailableFavoriteCount: number;
+  favoritesAlign: FavoritesAlign;
+  settingsSnapshot: SettingsPersistenceSnapshot;
   lastFetchMs: number | null;
   cacheStatus: CacheLoadStatus;
   cacheAgeMs: number | null;
@@ -36,10 +47,22 @@ const {
 
 const emit = defineEmits<{
   back: [];
+  openFavoritesManage: [];
+  updateFavoritesAlign: [align: FavoritesAlign];
+  retrySettingsLoad: [];
+  retrySettingsSave: [];
+  revertSettings: [];
+  resetUnsupportedSettings: [];
   requestDefaultHome: [];
   openHomeSettings: [];
   refreshApps: [];
 }>();
+
+const ALIGN_OPTIONS: ReadonlyArray<{ value: FavoritesAlign; label: string }> = [
+  { value: "top", label: "上寄り" },
+  { value: "center", label: "中央" },
+  { value: "bottom", label: "下寄り" },
+];
 
 const screenRef = ref<HTMLElement | null>(null);
 
@@ -47,6 +70,20 @@ onMounted(() => {
   void nextTick(() => {
     screenRef.value?.focus({ preventScroll: true });
   });
+});
+
+const isSettingsWriteBlocked = computed(
+  () => settingsSnapshot.hydrationPhase === "unsupported_version",
+);
+
+const favoritesManageSummary = computed(() => {
+  if (favoriteCount === 0) {
+    return "登録なし（アプリ一覧の長押しから追加）";
+  }
+  if (unavailableFavoriteCount > 0) {
+    return `${favoriteCount} 件登録済み（うち ${unavailableFavoriteCount} 件が利用不可）`;
+  }
+  return `${favoriteCount} 件登録済み・並べ替えや解除`;
 });
 
 const homeStatusText = computed(() => {
@@ -83,6 +120,41 @@ const cacheStatusText = computed(() => {
       return cacheStatus;
   }
 });
+
+const settingsStorageText = computed(() => {
+  const backendLabel = androidPlatform ? "SharedPreferences" : "localStorage (Web)";
+  let statusLabel: string;
+  switch (settingsSnapshot.nativeLoadStatus) {
+    case "pending":
+      statusLabel = "読込中...";
+      break;
+    case "ok":
+      statusLabel = `正常 (v${settingsSnapshot.detectedSchemaVersion ?? 1})`;
+      break;
+    case "empty":
+      statusLabel = "初期状態（未保存）";
+      break;
+    case "sanitized":
+      statusLabel = `一部正規化して復旧 (v${settingsSnapshot.detectedSchemaVersion ?? 1})`;
+      break;
+    case "corrupt":
+      statusLabel = "破損を検出し初期化";
+      break;
+    case "unsupported_version":
+      statusLabel = `保護中（未知の v${settingsSnapshot.detectedSchemaVersion ?? "?"}）`;
+      break;
+    case "load_error":
+      statusLabel = "読込失敗（保存一時停止中）";
+      break;
+    default:
+      statusLabel = settingsSnapshot.nativeLoadStatus;
+  }
+
+  if (androidPlatform && settingsSnapshot.mirrorSyncState === "write_failed") {
+    return `${backendLabel}: ${statusLabel} / 起動ミラー更新失敗（正本は保存済み）`;
+  }
+  return `${backendLabel}: ${statusLabel}`;
+});
 </script>
 
 <template>
@@ -116,11 +188,73 @@ const cacheStatusText = computed(() => {
       </header>
 
       <div class="subpage-scroll">
+        <SettingsStatusBanner
+          :snapshot="settingsSnapshot"
+          show-corrupt-notice
+          @retry-load="emit('retrySettingsLoad')"
+          @retry-save="emit('retrySettingsSave')"
+          @revert="emit('revertSettings')"
+          @reset-unsupported="emit('resetUnsupportedSettings')"
+        />
+
         <div v-if="errorMessage" class="inline-banner inline-banner--error" role="alert">
           <span class="inline-banner-text">{{ errorMessage }}</span>
         </div>
 
-        <!-- ホーム画面(#4/#10)・外観(#9)・ジェスチャー(#13)は後続Issueでここへ追加 -->
+        <section aria-label="ホーム画面" class="settings-section">
+          <h2 class="section-label">ホーム画面</h2>
+
+          <div class="settings-control-block">
+            <div class="settings-row-main">
+              <span class="settings-row-title">お気に入りの配置</span>
+              <span class="settings-row-desc">
+                ホーム画面でのお気に入り一覧の縦位置を調整します（大画面では右側カラム内で配置）
+              </span>
+            </div>
+            <div aria-label="お気に入りの配置" class="segmented-control" role="radiogroup">
+              <button
+                v-for="option in ALIGN_OPTIONS"
+                :key="option.value"
+                type="button"
+                class="segmented-btn"
+                role="radio"
+                :class="{ 'is-selected': favoritesAlign === option.value }"
+                :aria-checked="favoritesAlign === option.value"
+                :disabled="isSettingsWriteBlocked"
+                @click="emit('updateFavoritesAlign', option.value)"
+              >
+                {{ option.label }}
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="settings-action-row settings-nav-row"
+            @click="emit('openFavoritesManage')"
+          >
+            <span class="settings-row-main">
+              <span class="settings-row-title">お気に入りの管理</span>
+              <span class="settings-row-desc">{{ favoritesManageSummary }}</span>
+            </span>
+            <svg
+              aria-hidden="true"
+              class="settings-nav-chevron"
+              fill="none"
+              height="18"
+              stroke="currentColor"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="1.8"
+              viewBox="0 0 24 24"
+              width="18"
+            >
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+          </button>
+        </section>
+
+        <!-- 外観(#9)・壁紙(#10)・ジェスチャー(#13)は後続Issueでここへ追加 -->
         <section aria-label="ランチャー" class="settings-section">
           <h2 class="section-label">ランチャー</h2>
 
@@ -191,6 +325,10 @@ const cacheStatusText = computed(() => {
             <div class="info-row">
               <dt>初期キャッシュ</dt>
               <dd>{{ cacheStatusText }}</dd>
+            </div>
+            <div class="info-row">
+              <dt>設定ストレージ</dt>
+              <dd>{{ settingsStorageText }}</dd>
             </div>
             <div class="info-row">
               <dt>診断ログ</dt>
