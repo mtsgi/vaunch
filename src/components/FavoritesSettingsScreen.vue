@@ -13,8 +13,8 @@ const { active, items, settingsSnapshot } = defineProps<{
 
 const emit = defineEmits<{
   back: [];
-  moveUp: [index: number];
-  moveDown: [index: number];
+  moveUp: [componentName: string];
+  moveDown: [componentName: string];
   remove: [componentName: string];
   retrySettingsLoad: [];
   retrySettingsSave: [];
@@ -125,7 +125,7 @@ function getUnavailableMonogram(label: string): string {
                 class="icon-btn favorites-manage-btn"
                 :aria-label="`${item.displayLabel} を上へ移動`"
                 :disabled="index === 0 || isEditBlocked"
-                @click="emit('moveUp', index)"
+                @click="emit('moveUp', item.entry.componentName)"
               >
                 <svg
                   aria-hidden="true"
@@ -147,7 +147,7 @@ function getUnavailableMonogram(label: string): string {
                 class="icon-btn favorites-manage-btn"
                 :aria-label="`${item.displayLabel} を下へ移動`"
                 :disabled="index === items.length - 1 || isEditBlocked"
-                @click="emit('moveDown', index)"
+                @click="emit('moveDown', item.entry.componentName)"
               >
                 <svg
                   aria-hidden="true"

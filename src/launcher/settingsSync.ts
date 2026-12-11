@@ -26,6 +26,7 @@ export interface SettingsPersistenceSnapshot {
   detectedSchemaVersion: number | null;
   mirrorLoadStatus: MirrorLoadStatus;
   mirrorSyncState: SettingsMirrorSyncState;
+  nativeStateUncertain: boolean;
   isLoading: boolean;
   isSaving: boolean;
   isResettingUnsupported: boolean;
@@ -126,6 +127,9 @@ export function createSettingsPersistenceController(
   let isLoading = false;
   let isSaving = false;
   let isResettingUnsupported = false;
+  // SharedPreferences.commit() は false を返しても内部メモリ値が更新されている可能性があるため、
+  // 一度でも書き込み失敗が起きた後は次の保存成功までネイティブ状態を不確定とみなす。
+  let nativeStateUncertain = false;
   let loadError: string | null = null;
   let saveError: string | null = null;
   let resetError: string | null = null;
@@ -140,7 +144,7 @@ export function createSettingsPersistenceController(
   function buildSnapshot(): SettingsPersistenceSnapshot {
     const hasUnsavedChanges =
       hydrationPhase === "ready"
-        ? !areSettingsEquivalent(desiredSettings, lastConfirmedSettings)
+        ? nativeStateUncertain || !areSettingsEquivalent(desiredSettings, lastConfirmedSettings)
         : hydrationPhase === "pending" || hydrationPhase === "load_failed"
           ? pendingEarlyOps.length > 0
           : false;
@@ -153,6 +157,7 @@ export function createSettingsPersistenceController(
       detectedSchemaVersion,
       mirrorLoadStatus: mirrorInit.status,
       mirrorSyncState,
+      nativeStateUncertain,
       isLoading,
       isSaving,
       isResettingUnsupported,
@@ -196,7 +201,10 @@ export function createSettingsPersistenceController(
     const loopPromise = (async () => {
       try {
         while (!disposed && hydrationPhase === "ready") {
-          if (areSettingsEquivalent(desiredSettings, lastConfirmedSettings)) {
+          if (
+            !nativeStateUncertain &&
+            areSettingsEquivalent(desiredSettings, lastConfirmedSettings)
+          ) {
             saveError = null;
             break;
           }
@@ -220,6 +228,7 @@ export function createSettingsPersistenceController(
             // ネイティブ正本の書き込みが確定。
             // desiredSettings は決して巻き戻さず、lastConfirmedSettings のみを更新する。
             lastConfirmedSettings = targetSnapshot;
+            nativeStateUncertain = false;
             syncMirror(targetSnapshot);
             onSaveComplete?.({ ok: true, bytes, elapsedMs });
 
@@ -233,10 +242,13 @@ export function createSettingsPersistenceController(
             if (disposed) {
               break;
             }
+            // commit() 失敗時もネイティブ側メモリが更新済みである可能性があるため不確定フラグを立てる
+            nativeStateUncertain = true;
             onSaveComplete?.({ ok: false, bytes, elapsedMs, error });
 
             // 保存失敗したリビジョンより新しい変更または復元がすでに入っている場合、
-            // 古いエラーで停止せず最新状態の収束へ進む。
+            // 古いエラーで停止せず最新状態の収束へ進む（nativeStateUncertain=true により
+            // desired === lastConfirmed でも明示的な書き戻しが行われる）。
             if (desiredRevision !== targetRevision) {
               continue;
             }
@@ -440,18 +452,18 @@ export function createSettingsPersistenceController(
     const hadInFlightWrite = activeWritePromise !== null;
     const differsFromDesired = !areSettingsEquivalent(desiredSettings, rollbackTarget);
 
-    if (!differsFromDesired && !hadInFlightWrite && saveError === null) {
+    if (!differsFromDesired && !hadInFlightWrite && !nativeStateUncertain && saveError === null) {
       return;
     }
 
-    // 進行中の保存が後から成功しても復元先（rollbackTarget）へ収束させるため、
-    // desiredRevision を確実に進めて書き込みループへ合流させる。
+    // 進行中の保存完了や直前の commit() 失敗によるネイティブ内部メモリのズレを確実に解消するため、
+    // desiredRevision を進めて必要に応じて lastConfirmedSettings の明示的な書き戻しを実行する。
     desiredSettings = rollbackTarget;
     desiredRevision += 1;
     saveError = null;
     emit();
 
-    if (hadInFlightWrite) {
+    if (hadInFlightWrite || nativeStateUncertain) {
       await ensureWriteLoop();
     }
   }
@@ -487,6 +499,7 @@ export function createSettingsPersistenceController(
         desiredSettings = cloneSettings(defaults);
         desiredRevision += 1;
         pendingEarlyOps = [];
+        nativeStateUncertain = false;
         saveError = null;
         loadError = null;
         resetError = null;

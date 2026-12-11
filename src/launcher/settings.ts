@@ -396,6 +396,22 @@ export function moveFavorite(
   };
 }
 
+/**
+ * componentName をキーに適用時点の配列から対象位置を解決して並べ替える。
+ * 対象が消失している場合や移動境界に達している場合は安全に無操作とする。
+ */
+export function moveFavoriteByComponent(
+  settings: VaunchSettings,
+  componentName: string,
+  direction: "up" | "down",
+): VaunchSettings {
+  const index = settings.home.favorites.findIndex((entry) => entry.componentName === componentName);
+  if (index < 0) {
+    return settings;
+  }
+  return moveFavorite(settings, index, direction);
+}
+
 export function setFavoritesAlign(settings: VaunchSettings, align: FavoritesAlign): VaunchSettings {
   if (!VALID_FAVORITES_ALIGNS.has(align) || settings.home.favoritesAlign === align) {
     return settings;

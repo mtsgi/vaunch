@@ -52,7 +52,7 @@ import {
   addFavorite,
   createFavoriteEntryFromApp,
   isFavoriteComponent,
-  moveFavorite,
+  moveFavoriteByComponent,
   removeFavorite,
   resolveFavoriteItems,
   setFavoritesAlign,
@@ -830,18 +830,22 @@ function handleUpdateFavoritesAlign(align: FavoritesAlign): void {
   void settingsController.mutate((current) => setFavoritesAlign(current, align));
 }
 
-function handleMoveFavoriteUp(index: number): void {
+function handleMoveFavoriteUp(componentName: string): void {
   if (isSettingsWriteBlocked.value) {
     return;
   }
-  void settingsController.mutate((current) => moveFavorite(current, index, "up"));
+  void settingsController.mutate((current) =>
+    moveFavoriteByComponent(current, componentName, "up"),
+  );
 }
 
-function handleMoveFavoriteDown(index: number): void {
+function handleMoveFavoriteDown(componentName: string): void {
   if (isSettingsWriteBlocked.value) {
     return;
   }
-  void settingsController.mutate((current) => moveFavorite(current, index, "down"));
+  void settingsController.mutate((current) =>
+    moveFavoriteByComponent(current, componentName, "down"),
+  );
 }
 
 function handleRemoveFavorite(componentName: string): void {

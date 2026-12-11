@@ -3,6 +3,7 @@ import {
   addFavorite,
   createDefaultSettings,
   moveFavorite,
+  moveFavoriteByComponent,
   removeFavorite,
   serializeSettings,
   setFavoritesAlign,
@@ -410,15 +411,32 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     expect(controller.getSnapshot().saveError).toBeNull();
     expect(controller.getSnapshot().hasUnsavedChanges).toBe(false);
 
-    // ケース 2: 進行中の保存 S1 が失敗した場合 → 追加書き込み不要で S0 に収束しエラーも残らない
+    // ケース 2: 進行中の保存 S1 が commit() 失敗（内部メモリのみ S1 へ汚染）した場合
+    // → nativeStateUncertain により明示的な S0 書き戻しが実行され、正本メモリ・ディスク・ミラー・JS が S0 へ収束する
+    let dirtyMemoryRaw = serializeSettings(initialS0);
+    let diskRaw = serializeSettings(initialS0);
     const dFail = createDeferred<void>();
-    const failSaveRaw = vi.fn(async () => {
-      await dFail.promise;
+    const writtenCase2: string[] = [];
+    let callCount = 0;
+    const failSaveRaw = vi.fn(async (raw: string) => {
+      callCount += 1;
+      writtenCase2.push(raw);
+      if (callCount === 1) {
+        // SharedPreferences.commit() 失敗時と同様に内部メモリだけ S1 へ変更された後に失敗する
+        dirtyMemoryRaw = raw;
+        await dFail.promise;
+        return;
+      }
+      dirtyMemoryRaw = raw;
+      diskRaw = raw;
+    });
+    const mockMirror2 = createMockStorage({
+      initial: { [SETTINGS_MIRROR_STORAGE_KEY]: serializeSettings(initialS0) },
     });
     const controller2 = createSettingsPersistenceController({
-      loadRaw: async () => serializeSettings(initialS0),
+      loadRaw: async () => dirtyMemoryRaw,
       saveRaw: failSaveRaw,
-      mirrorStorage: createMockStorage().storage,
+      mirrorStorage: mockMirror2.storage,
       onStateChange: () => {},
     });
     await controller2.hydrate();
@@ -428,8 +446,13 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     dFail.reject(new Error("WRITE_FAIL"));
     await Promise.all([m2, r2]);
 
-    expect(failSaveRaw).toHaveBeenCalledTimes(1);
+    expect(failSaveRaw).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(writtenCase2[1])).toEqual(initialS0);
+    expect(JSON.parse(dirtyMemoryRaw)).toEqual(initialS0);
+    expect(JSON.parse(diskRaw)).toEqual(initialS0);
+    expect(JSON.parse(mockMirror2.data.get(SETTINGS_MIRROR_STORAGE_KEY)!)).toEqual(initialS0);
     expect(controller2.getSnapshot().settings).toEqual(initialS0);
+    expect(controller2.getSnapshot().nativeStateUncertain).toBe(false);
     expect(controller2.getSnapshot().saveError).toBeNull();
     expect(controller2.getSnapshot().hasUnsavedChanges).toBe(false);
   });
@@ -466,6 +489,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     ]);
     expect(failedSnap.saveError).toContain("SETTINGS_WRITE_FAILED");
     expect(failedSnap.hasUnsavedChanges).toBe(true);
+    expect(failedSnap.nativeStateUncertain).toBe(true);
     expect(JSON.parse(mockMirror.data.get(SETTINGS_MIRROR_STORAGE_KEY)!)).toEqual(initialS0);
 
     // 再試行が成功すれば正本・ミラー・メモリすべて更新されエラー解消
@@ -475,6 +499,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     const recoveredSnap = controller.getSnapshot();
     expect(recoveredSnap.saveError).toBeNull();
     expect(recoveredSnap.hasUnsavedChanges).toBe(false);
+    expect(recoveredSnap.nativeStateUncertain).toBe(false);
     expect(
       JSON.parse(nativeRaw).home.favorites.map((f: { componentName: string }) => f.componentName),
     ).toEqual(["com.retry/.Main"]);
@@ -587,5 +612,327 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     expect(JSON.parse(mockMirror.data.get(SETTINGS_MIRROR_STORAGE_KEY)!)).toEqual(
       controller.getSnapshot().settings,
     );
+  });
+
+  it("replays componentName-based reorder accurately when stale mirror and native truth differ in order and count", async () => {
+    // ケース 1: ミラー [A, B, C] (3件) に対し、正本は [X, C, A, B, Y] (5件・順序も異なる)
+    const staleMirror = makeSettings(["com.a/.Main", "com.b/.Main", "com.c/.Main"], "bottom");
+    const nativeTruth = makeSettings(
+      ["com.x/.Main", "com.c/.Main", "com.a/.Main", "com.b/.Main", "com.y/.Main"],
+      "bottom",
+    );
+    const mockMirror = createMockStorage({
+      initial: { [SETTINGS_MIRROR_STORAGE_KEY]: serializeSettings(staleMirror) },
+    });
+    const loadDeferred = createDeferred<string | null>();
+    const saved: string[] = [];
+
+    const controller = createSettingsPersistenceController({
+      loadRaw: () => loadDeferred.promise,
+      saveRaw: async (raw) => {
+        saved.push(raw);
+      },
+      mirrorStorage: mockMirror.storage,
+      onStateChange: () => {},
+    });
+
+    const hydratePromise = controller.hydrate();
+
+    // 初期読込完了前に B（ミラー上は index 1）を上へ移動する
+    await controller.mutate((s) => moveFavoriteByComponent(s, "com.b/.Main", "up"));
+    expect(saved).toHaveLength(0);
+
+    loadDeferred.resolve(serializeSettings(nativeTruth));
+    await hydratePromise;
+
+    // 正本上で B（index 3）が A（index 2）と入れ替わる（古い index=1 の C が誤移動しない）
+    expect(saved).toHaveLength(1);
+    expect(
+      (JSON.parse(saved[0]) as VaunchSettings).home.favorites.map((f) => f.componentName),
+    ).toEqual(["com.x/.Main", "com.c/.Main", "com.b/.Main", "com.a/.Main", "com.y/.Main"]);
+
+    // ケース 2: ミラーに存在したが正本では既に削除済みの項目・既に先頭にある項目の移動は安全に no-op（書き込みなし）
+    const staleMirror2 = makeSettings(["com.a/.Main", "com.gone/.Main", "com.b/.Main"], "bottom");
+    const nativeTruth2 = makeSettings(["com.b/.Main", "com.a/.Main"], "bottom");
+    const loadDeferred2 = createDeferred<string | null>();
+    const saveRaw2 = vi.fn(async () => {});
+
+    const controller2 = createSettingsPersistenceController({
+      loadRaw: () => loadDeferred2.promise,
+      saveRaw: saveRaw2,
+      mirrorStorage: createMockStorage({
+        initial: { [SETTINGS_MIRROR_STORAGE_KEY]: serializeSettings(staleMirror2) },
+      }).storage,
+      onStateChange: () => {},
+    });
+
+    const hydratePromise2 = controller2.hydrate();
+    await controller2.mutate((s) => moveFavoriteByComponent(s, "com.gone/.Main", "up"));
+    await controller2.mutate((s) => moveFavoriteByComponent(s, "com.b/.Main", "up"));
+    loadDeferred2.resolve(serializeSettings(nativeTruth2));
+    await hydratePromise2;
+
+    expect(saveRaw2).not.toHaveBeenCalled();
+    expect(controller2.getSnapshot().settings.home.favorites.map((f) => f.componentName)).toEqual([
+      "com.b/.Main",
+      "com.a/.Main",
+    ]);
+  });
+
+  it("explicitly rewrites native backend after commit() failure dirties in-memory SharedPreferences, including failed revert retry and concurrent edits", async () => {
+    // SharedPreferencesImpl.commit() が false を返しても内部メモリ値だけ更新される挙動を模擬
+    const initialS0 = makeSettings(["com.a/.Main"], "bottom");
+    let memoryRaw = serializeSettings(initialS0);
+    let diskRaw = serializeSettings(initialS0);
+    let failNextWrites = 0;
+
+    const mockMirror = createMockStorage({
+      initial: { [SETTINGS_MIRROR_STORAGE_KEY]: memoryRaw },
+    });
+
+    const saveRaw = vi.fn(async (raw: string) => {
+      // Android SharedPreferences と同様に、commit 失敗時でも内部メモリは更新される
+      memoryRaw = raw;
+      if (failNextWrites > 0) {
+        failNextWrites -= 1;
+        throw new Error("SETTINGS_WRITE_FAILED");
+      }
+      diskRaw = raw;
+    });
+
+    const controller = createSettingsPersistenceController({
+      loadRaw: async () => memoryRaw,
+      saveRaw,
+      mirrorStorage: mockMirror.storage,
+      onStateChange: () => {},
+    });
+
+    await controller.hydrate();
+
+    // 1. S1 の保存失敗（memoryRaw が S1 へ汚染されるが diskRaw は S0）
+    failNextWrites = 1;
+    await controller.mutate((s) => addFavorite(s, { componentName: "com.b/.Main", label: "B" }));
+    expect(JSON.parse(memoryRaw).home.favorites).toHaveLength(2);
+    expect(JSON.parse(diskRaw)).toEqual(initialS0);
+    expect(controller.getSnapshot().nativeStateUncertain).toBe(true);
+    expect(controller.getSnapshot().saveError).toContain("SETTINGS_WRITE_FAILED");
+
+    // 2. 進行中書き込みが無い状態で revertToPersisted() → 復元書き込み自体も失敗させる
+    failNextWrites = 1;
+    await controller.revertToPersisted();
+    // 復元保存が失敗したのでエラーを保持し、再試行可能な状態を維持する
+    expect(controller.getSnapshot().settings).toEqual(initialS0);
+    expect(controller.getSnapshot().saveError).toContain("SETTINGS_WRITE_FAILED");
+    expect(controller.getSnapshot().nativeStateUncertain).toBe(true);
+    expect(controller.getSnapshot().hasUnsavedChanges).toBe(true);
+
+    // 3. retrySave() で S0 を明示的に再書き込み → 正本メモリ・ディスク・ミラー・JS すべて S0 へ収束
+    await controller.retrySave();
+    expect(controller.getSnapshot().saveError).toBeNull();
+    expect(controller.getSnapshot().nativeStateUncertain).toBe(false);
+    expect(controller.getSnapshot().hasUnsavedChanges).toBe(false);
+    expect(JSON.parse(memoryRaw)).toEqual(initialS0);
+    expect(JSON.parse(diskRaw)).toEqual(initialS0);
+    expect(JSON.parse(mockMirror.data.get(SETTINGS_MIRROR_STORAGE_KEY)!)).toEqual(initialS0);
+
+    // 4. 保存失敗後に revert ではなく手動で元の値（S0）へ戻した場合も明示的に再書き込みして汚染を解消する
+    failNextWrites = 1;
+    await controller.mutate((s) => setFavoritesAlign(s, "top"));
+    expect((JSON.parse(memoryRaw) as VaunchSettings).home.favoritesAlign).toBe("top");
+    expect(controller.getSnapshot().nativeStateUncertain).toBe(true);
+
+    await controller.mutate((s) => setFavoritesAlign(s, "bottom"));
+    expect(controller.getSnapshot().nativeStateUncertain).toBe(false);
+    expect(controller.getSnapshot().saveError).toBeNull();
+    expect(JSON.parse(memoryRaw)).toEqual(initialS0);
+    expect(JSON.parse(diskRaw)).toEqual(initialS0);
+
+    // 5. 復元書き込み進行中に連続変更（S2 → S3）が競合しても最終状態 S3 へ収束する
+    failNextWrites = 1;
+    await controller.mutate((s) => addFavorite(s, { componentName: "com.temp/.Main", label: "T" }));
+    expect(controller.getSnapshot().nativeStateUncertain).toBe(true);
+
+    const revertDeferred = createDeferred<void>();
+    const finalDeferred = createDeferred<void>();
+    let interceptStage = 0;
+    const racingController = createSettingsPersistenceController({
+      loadRaw: async () => memoryRaw,
+      saveRaw: async (raw) => {
+        memoryRaw = raw;
+        if (interceptStage === 0) {
+          interceptStage = 1;
+          throw new Error("INITIAL_COMMIT_FAIL");
+        }
+        if (interceptStage === 1) {
+          interceptStage = 2;
+          await revertDeferred.promise;
+          diskRaw = raw;
+          return;
+        }
+        await finalDeferred.promise;
+        diskRaw = raw;
+      },
+      mirrorStorage: mockMirror.storage,
+      onStateChange: () => {},
+    });
+
+    // racingController を S0 で初期化
+    memoryRaw = serializeSettings(initialS0);
+    diskRaw = serializeSettings(initialS0);
+    await racingController.hydrate();
+
+    // 失敗で nativeStateUncertain=true になる
+    await racingController.mutate((s) =>
+      addFavorite(s, { componentName: "com.fail/.Main", label: "Fail" }),
+    );
+    expect(racingController.getSnapshot().nativeStateUncertain).toBe(true);
+
+    // 復元書き込みを開始し、その完了前に連続変更（C 追加 + center 変更）を投入
+    const revertP = racingController.revertToPersisted();
+    const edit1P = racingController.mutate((s) =>
+      addFavorite(s, { componentName: "com.c/.Main", label: "com.c/.Main" }),
+    );
+    const edit2P = racingController.mutate((s) => setFavoritesAlign(s, "center"));
+
+    revertDeferred.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    finalDeferred.resolve();
+    await Promise.all([revertP, edit1P, edit2P]);
+
+    const expectedFinal = makeSettings(["com.a/.Main", "com.c/.Main"], "center");
+    expect(racingController.getSnapshot().settings).toEqual(expectedFinal);
+    expect(racingController.getSnapshot().nativeStateUncertain).toBe(false);
+    expect(racingController.getSnapshot().saveError).toBeNull();
+    expect(JSON.parse(memoryRaw)).toEqual(expectedFinal);
+    expect(JSON.parse(diskRaw)).toEqual(expectedFinal);
+    expect(JSON.parse(mockMirror.data.get(SETTINGS_MIRROR_STORAGE_KEY)!)).toEqual(expectedFinal);
+  });
+
+  it("handles load failure edge cases: edits during load_failed replayed onto different native truth, discard before retryLoad, and future schema discarding pending ops", async () => {
+    // ケース A: 古いミラー [A, B]/bottom で起動 → 読込失敗 → 失敗中に編集（C 追加 + B 上移動）
+    // → 再読込でミラーと異なる正本 [X, A, B]/top を取得 → 正本へ順序通り再適用される
+    const staleMirror = makeSettings(["com.a/.Main", "com.b/.Main"], "bottom");
+    const differentNative = makeSettings(["com.x/.Main", "com.a/.Main", "com.b/.Main"], "top");
+    const mockMirrorA = createMockStorage({
+      initial: { [SETTINGS_MIRROR_STORAGE_KEY]: serializeSettings(staleMirror) },
+    });
+    let failLoadA = true;
+    const savedA: string[] = [];
+
+    const controllerA = createSettingsPersistenceController({
+      loadRaw: async () => {
+        if (failLoadA) {
+          throw new Error("NATIVE_READ_FAIL");
+        }
+        return serializeSettings(differentNative);
+      },
+      saveRaw: async (raw) => {
+        savedA.push(raw);
+      },
+      mirrorStorage: mockMirrorA.storage,
+      onStateChange: () => {},
+    });
+
+    await controllerA.hydrate();
+    expect(controllerA.getSnapshot().hydrationPhase).toBe("load_failed");
+
+    await controllerA.mutate((s) => addFavorite(s, { componentName: "com.c/.Main", label: "C" }));
+    await controllerA.mutate((s) => moveFavoriteByComponent(s, "com.b/.Main", "up"));
+    expect(savedA).toHaveLength(0);
+    expect(controllerA.getSnapshot().pendingEarlyOpCount).toBe(2);
+
+    failLoadA = false;
+    await controllerA.retryLoad();
+
+    expect(controllerA.getSnapshot().hydrationPhase).toBe("ready");
+    expect(savedA).toHaveLength(1);
+    const savedObjA = JSON.parse(savedA[0]) as VaunchSettings;
+    expect(savedObjA.home.favorites.map((f) => f.componentName)).toEqual([
+      "com.x/.Main",
+      "com.b/.Main",
+      "com.a/.Main",
+      "com.c/.Main",
+    ]);
+    expect(savedObjA.home.favoritesAlign).toBe("top");
+
+    // ケース B: 読込失敗中に編集 → revertToPersisted（変更破棄）→ 再読込成功
+    // → 破棄した編集は再適用されず、正本をそのまま反映（ネイティブ書き込み 0 回）
+    const nativeB = makeSettings(["com.n1/.Main", "com.n2/.Main"], "center");
+    let failLoadB = true;
+    const saveRawB = vi.fn(async () => {});
+    const mockMirrorB = createMockStorage({
+      initial: { [SETTINGS_MIRROR_STORAGE_KEY]: serializeSettings(staleMirror) },
+    });
+
+    const controllerB = createSettingsPersistenceController({
+      loadRaw: async () => {
+        if (failLoadB) {
+          throw new Error("NATIVE_READ_FAIL");
+        }
+        return serializeSettings(nativeB);
+      },
+      saveRaw: saveRawB,
+      mirrorStorage: mockMirrorB.storage,
+      onStateChange: () => {},
+    });
+
+    await controllerB.hydrate();
+    await controllerB.mutate((s) =>
+      addFavorite(s, { componentName: "com.discarded/.Main", label: "Discarded" }),
+    );
+    expect(controllerB.getSnapshot().pendingEarlyOpCount).toBe(1);
+
+    await controllerB.revertToPersisted();
+    expect(controllerB.getSnapshot().pendingEarlyOpCount).toBe(0);
+    expect(saveRawB).not.toHaveBeenCalled();
+
+    failLoadB = false;
+    await controllerB.retryLoad();
+
+    expect(saveRawB).not.toHaveBeenCalled();
+    expect(controllerB.getSnapshot().hydrationPhase).toBe("ready");
+    expect(controllerB.getSnapshot().settings).toEqual(nativeB);
+    expect(JSON.parse(mockMirrorB.data.get(SETTINGS_MIRROR_STORAGE_KEY)!)).toEqual(nativeB);
+
+    // ケース C: 読込失敗中に早期編集を積んだ後、再読込で未来スキーマ (v2) を検出
+    // → 早期操作はすべて破棄され、未来スキーマデータは一切上書きされない
+    const futureRawC = JSON.stringify({
+      schemaVersion: 2,
+      home: { favorites: [{ componentName: "com.v2/.Main" }], favoritesAlign: "top" },
+    });
+    let failLoadC = true;
+    const saveRawC = vi.fn(async () => {});
+    const mockMirrorC = createMockStorage({
+      initial: { [SETTINGS_MIRROR_STORAGE_KEY]: serializeSettings(staleMirror) },
+    });
+
+    const controllerC = createSettingsPersistenceController({
+      loadRaw: async () => {
+        if (failLoadC) {
+          throw new Error("NATIVE_READ_FAIL");
+        }
+        return futureRawC;
+      },
+      saveRaw: saveRawC,
+      mirrorStorage: mockMirrorC.storage,
+      onStateChange: () => {},
+    });
+
+    await controllerC.hydrate();
+    await controllerC.mutate((s) =>
+      addFavorite(s, { componentName: "com.early/.Main", label: "Early" }),
+    );
+    await controllerC.mutate((s) => setFavoritesAlign(s, "top"));
+    expect(controllerC.getSnapshot().pendingEarlyOpCount).toBe(2);
+
+    failLoadC = false;
+    await controllerC.retryLoad();
+
+    expect(saveRawC).not.toHaveBeenCalled();
+    expect(controllerC.getSnapshot().hydrationPhase).toBe("unsupported_version");
+    expect(controllerC.getSnapshot().detectedSchemaVersion).toBe(2);
+    expect(controllerC.getSnapshot().pendingEarlyOpCount).toBe(0);
+    expect(controllerC.getSnapshot().settings).toEqual(createDefaultSettings());
   });
 });

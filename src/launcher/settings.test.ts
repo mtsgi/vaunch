@@ -8,6 +8,7 @@ import {
   isFavoriteComponent,
   loadSettingsMirror,
   moveFavorite,
+  moveFavoriteByComponent,
   parseAndMigrateSettings,
   removeFavorite,
   resolveFavoriteItems,
@@ -201,6 +202,34 @@ describe("settings schema, migration, sanitization, and favorites operations", (
     settings = setFavoritesAlign(settings, "top");
     expect(settings.home.favoritesAlign).toBe("top");
     expect(setFavoritesAlign(settings, "top")).toBe(settings);
+  });
+
+  it("moves favorites safely by componentName and treats missing targets or boundaries as no-op", () => {
+    let settings = createDefaultSettings();
+    settings = addFavorite(settings, { componentName: "com.a/.Main", label: "Alpha" });
+    settings = addFavorite(settings, { componentName: "com.b/.Main", label: "Beta" });
+    settings = addFavorite(settings, { componentName: "com.c/.Main", label: "Gamma" });
+
+    // 存在しない componentName は無操作
+    expect(moveFavoriteByComponent(settings, "com.missing/.Main", "up")).toBe(settings);
+    // 境界の移動は無操作
+    expect(moveFavoriteByComponent(settings, "com.a/.Main", "up")).toBe(settings);
+    expect(moveFavoriteByComponent(settings, "com.c/.Main", "down")).toBe(settings);
+
+    // 正常移動
+    settings = moveFavoriteByComponent(settings, "com.c/.Main", "up");
+    expect(settings.home.favorites.map((f) => f.componentName)).toEqual([
+      "com.a/.Main",
+      "com.c/.Main",
+      "com.b/.Main",
+    ]);
+
+    settings = moveFavoriteByComponent(settings, "com.a/.Main", "down");
+    expect(settings.home.favorites.map((f) => f.componentName)).toEqual([
+      "com.c/.Main",
+      "com.a/.Main",
+      "com.b/.Main",
+    ]);
   });
 
   it("resolves installed and unavailable favorites while preserving original order", () => {
