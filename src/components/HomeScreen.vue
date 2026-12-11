@@ -1,9 +1,11 @@
 <script setup lang="ts" vapor>
 import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { armGlobalPostGestureClickGuard, createHomeGestureController } from "../launcher/gestures";
+import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
 import type { LauncherApp } from "../plugins/launcher";
 import AppRow from "./AppRow.vue";
 import ClockDisplay from "./ClockDisplay.vue";
+import SettingsStatusBanner from "./SettingsStatusBanner.vue";
 
 const {
   now,
@@ -11,6 +13,7 @@ const {
   favoritesAlign = "bottom",
   active,
   errorMessage,
+  settingsSnapshot,
   isLoading,
   androidPlatform,
 } = defineProps<{
@@ -19,6 +22,7 @@ const {
   favoritesAlign?: "top" | "center" | "bottom";
   active: boolean;
   errorMessage: string | null;
+  settingsSnapshot: SettingsPersistenceSnapshot;
   isLoading: boolean;
   androidPlatform: boolean;
 }>();
@@ -30,6 +34,10 @@ const emit = defineEmits<{
   openActionSheet: [app: LauncherApp];
   refreshApps: [];
   dismissError: [];
+  retrySettingsLoad: [];
+  retrySettingsSave: [];
+  revertSettings: [];
+  resetUnsupportedSettings: [];
 }>();
 
 const homeRef = ref<HTMLElement | null>(null);
@@ -145,7 +153,7 @@ watch(
 );
 
 watch(
-  () => favoriteApps.length,
+  () => [favoriteApps.length, favoritesAlign] as const,
   () => {
     void nextTick(updateFavoritesScrollable);
   },
@@ -332,6 +340,15 @@ function handleContextMenu(event: MouseEvent): void {
           </svg>
         </button>
       </header>
+
+      <SettingsStatusBanner
+        v-if="active"
+        :snapshot="settingsSnapshot"
+        @retry-load="emit('retrySettingsLoad')"
+        @retry-save="emit('retrySettingsSave')"
+        @revert="emit('revertSettings')"
+        @reset-unsupported="emit('resetUnsupportedSettings')"
+      />
 
       <div v-if="errorMessage" class="inline-banner inline-banner--error" role="alert">
         <span class="inline-banner-text">{{ errorMessage }}</span>

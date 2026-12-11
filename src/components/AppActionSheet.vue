@@ -3,14 +3,23 @@ import { nextTick, onMounted, ref } from "vue";
 import type { LauncherApp } from "../plugins/launcher";
 import AppIcon from "./AppIcon.vue";
 
-const { app, active, androidPlatform } = defineProps<{
+const {
+  app,
+  active,
+  androidPlatform,
+  isFavorite,
+  favoriteDisabled = false,
+} = defineProps<{
   app: LauncherApp;
   active: boolean;
   androidPlatform: boolean;
+  isFavorite: boolean;
+  favoriteDisabled?: boolean;
 }>();
 
 const emit = defineEmits<{
   close: [];
+  toggleFavorite: [app: LauncherApp];
   openAppInfo: [app: LauncherApp];
   openMetadata: [app: LauncherApp];
 }>();
@@ -25,6 +34,10 @@ onMounted(() => {
 
 function handleBackdropClick(): void {
   emit("close");
+}
+
+function handleToggleFavorite(): void {
+  emit("toggleFavorite", app);
 }
 
 function handleOpenAppInfo(): void {
@@ -66,8 +79,27 @@ function handleOpenMetadata(): void {
         </div>
       </div>
 
-      <!-- お気に入り追加/解除アクションは #4（永続化）実装時にここへ統合予定 -->
       <div class="sheet-actions">
+        <button
+          type="button"
+          class="sheet-action-btn"
+          :disabled="favoriteDisabled"
+          @click="handleToggleFavorite"
+        >
+          <span class="sheet-action-label">
+            {{ isFavorite ? "お気に入りから解除" : "お気に入りに追加" }}
+          </span>
+          <span class="sheet-action-desc">
+            {{
+              favoriteDisabled
+                ? "新しい形式の設定データを保護中のため変更できません"
+                : isFavorite
+                  ? "ホーム画面のお気に入りから外す"
+                  : "ホーム画面のお気に入りに表示する"
+            }}
+          </span>
+        </button>
+
         <button
           v-if="androidPlatform"
           type="button"

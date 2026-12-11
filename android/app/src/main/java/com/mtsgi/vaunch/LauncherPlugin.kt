@@ -440,6 +440,91 @@ class LauncherPlugin : Plugin() {
         call.resolve(result)
     }
 
+    @PluginMethod
+    fun loadSettings(call: PluginCall) {
+        val startedAt = SystemClock.elapsedRealtime()
+        SettingsRepository.getStore(context).loadRawAsync(
+            onSuccess = { raw ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                val bytes = raw?.toByteArray(Charsets.UTF_8)?.size ?: 0
+                PerfTracker.log(
+                    "native.loadSettings",
+                    fields = arrayOf(
+                        "hasData" to (raw != null),
+                        "bytes" to bytes,
+                        "elapsedMs" to elapsedMs,
+                    ),
+                )
+                val result = JSObject().apply {
+                    put("raw", raw ?: JSONObject.NULL)
+                }
+                call.resolve(result)
+            },
+            onError = { e ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                PerfTracker.log(
+                    "native.loadSettingsFailed",
+                    fields = arrayOf(
+                        "error" to e.javaClass.simpleName,
+                        "elapsedMs" to elapsedMs,
+                    ),
+                )
+                call.reject(
+                    "Failed to load persisted settings (${e.javaClass.simpleName}).",
+                    "SETTINGS_LOAD_FAILED",
+                )
+            },
+        )
+    }
+
+    @PluginMethod
+    fun saveSettings(call: PluginCall) {
+        val raw = call.getString("raw")
+        if (raw.isNullOrBlank()) {
+            call.reject("raw settings JSON is required.", "INVALID_SETTINGS")
+            return
+        }
+
+        val startedAt = SystemClock.elapsedRealtime()
+        SettingsRepository.getStore(context).saveRawAsync(
+            raw = raw,
+            onSuccess = { bytes ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                PerfTracker.log(
+                    "native.saveSettings",
+                    fields = arrayOf(
+                        "bytes" to bytes,
+                        "elapsedMs" to elapsedMs,
+                    ),
+                )
+                val result = JSObject().apply {
+                    put("bytes", bytes)
+                }
+                call.resolve(result)
+            },
+            onError = { e ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                val errorCode = when (e) {
+                    is IllegalArgumentException -> "INVALID_SETTINGS"
+                    is SettingsWriteException -> "SETTINGS_WRITE_FAILED"
+                    else -> "SETTINGS_SAVE_FAILED"
+                }
+                PerfTracker.log(
+                    "native.saveSettingsFailed",
+                    fields = arrayOf(
+                        "code" to errorCode,
+                        "error" to e.javaClass.simpleName,
+                        "elapsedMs" to elapsedMs,
+                    ),
+                )
+                call.reject(
+                    "Failed to save persisted settings (${e.javaClass.simpleName}).",
+                    errorCode,
+                )
+            },
+        )
+    }
+
     fun dispatchBackPressed(): Boolean {
         if (!hasListeners(EVENT_BACK_PRESSED)) {
             return false
