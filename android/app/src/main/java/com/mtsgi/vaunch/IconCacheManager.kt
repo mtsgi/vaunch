@@ -182,17 +182,25 @@ object IconCacheManager {
     }
 
     /**
-     * 将来の #5 (LauncherApps.Callback) 向けパッケージ単位無効化 API。
+     * #5 (LauncherApps.Callback) 向け 2 段階パッケージ単位無効化 API。
+     * - Phase 1（同期・ディスク I/O なし）: 世代加算・minValidPackageGen 更新・versionCache/L1 削除を即時実行し、
+     *   L2 削除完了前の旧 L2 再利用や進行中バッチによる復活を遮断する。
+     * - Phase 2（非同期ワーカー）: 旧世代 L2 ファイルのみ安全に削除する（先行生成された最新世代は保護）。
      */
-    fun invalidatePackagesAsync(context: Context, packageNames: Collection<String>) {
+    fun invalidatePackagesImmediateThenDiskAsync(context: Context, packageNames: Collection<String>) {
         if (packageNames.isEmpty()) {
             return
         }
         val appContext = context.applicationContext
         val targets = packageNames.toList()
+        val coordinator = getCoordinator(appContext)
+        val token = coordinator.beginInvalidatePackages(targets)
+        if (token.isEmpty()) {
+            return
+        }
         workerPool.execute {
             try {
-                val removed = getCoordinator(appContext).invalidatePackages(targets)
+                val removed = coordinator.completeInvalidatePackagesDisk(token)
                 PerfTracker.log(
                     "native.iconCacheInvalidate",
                     fields = arrayOf(
@@ -207,16 +215,30 @@ object IconCacheManager {
     }
 
     /**
+     * 互換ラッパ: 2 段階パッケージ無効化へ委譲する。
+     */
+    fun invalidatePackagesAsync(context: Context, packageNames: Collection<String>) {
+        invalidatePackagesImmediateThenDiskAsync(context, packageNames)
+    }
+
+    /**
      * 正常な getApps() 完了直後（JS 返却前）にディスク I/O なしで最新の正規アクティブ一覧を記録する。
+     * snapshotChangeSeq / snapshotQueryOrderSeq / currentChangeSeq により古い一覧結果による巻き戻しを防ぐ。
      */
     fun recordAuthoritativeAppList(
         context: Context,
         activeComponents: List<String>,
         expectedClearSeq: Long,
+        snapshotChangeSeq: Long? = null,
+        snapshotQueryOrderSeq: Long? = null,
+        currentChangeSeq: Long? = null,
     ): Long? {
         return getCoordinator(context).recordAuthoritativeAppList(
             activeComponents = activeComponents,
             expectedClearSeq = expectedClearSeq,
+            snapshotChangeSeq = snapshotChangeSeq,
+            snapshotQueryOrderSeq = snapshotQueryOrderSeq,
+            currentChangeSeq = currentChangeSeq,
         )
     }
 
@@ -228,6 +250,8 @@ object IconCacheManager {
         activeComponents: List<String>,
         expectedActiveListEpoch: Long,
         expectedClearSeq: Long,
+        snapshotChangeSeq: Long? = null,
+        currentChangeSeqProvider: (() -> Long)? = null,
     ) {
         val appContext = context.applicationContext
         workerPool.execute {
@@ -237,6 +261,8 @@ object IconCacheManager {
                     activeComponents = activeComponents,
                     expectedActiveListEpoch = expectedActiveListEpoch,
                     expectedClearSeq = expectedClearSeq,
+                    snapshotChangeSeq = snapshotChangeSeq,
+                    currentChangeSeq = currentChangeSeqProvider?.invoke(),
                 )
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
                 if (result.prunedFiles > 0 || result.skippedDueToEpochChange) {

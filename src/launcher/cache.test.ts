@@ -242,6 +242,13 @@ describe("apps local cache", () => {
     expect(extractWebApkSummaryMap(carried)).toEqual({
       "org.chromium.webapk.keep": { startUrl: "https://keep.example.com/" },
     });
+
+    const carriedWithExclude = carryOverCachedWebApkSummaries(
+      freshNative,
+      cachedApps,
+      new Set(["org.chromium.webapk.keep"]),
+    );
+    expect(carriedWithExclude[0].webApk).toBeUndefined();
   });
 
   it("revalidates WebAPK summaries: replaces updated fields, clears deleted fields/empty metadata, and preserves on transient error", () => {

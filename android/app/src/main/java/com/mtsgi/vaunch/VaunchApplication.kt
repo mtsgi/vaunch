@@ -12,6 +12,7 @@ class VaunchApplication : Application() {
         super.onCreate()
         PerfTracker.initCrashStore(applicationContext)
         PerfTracker.onProcessCreate()
+        PackageChangeMonitor.ensureRegistered(applicationContext, source = "process_create")
         scheduleHistoricalExitLog()
     }
 

@@ -12,6 +12,8 @@ import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.result.ActivityResult
+import androidx.lifecycle.Lifecycle
+import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -22,6 +24,22 @@ import org.json.JSONObject
 
 @CapacitorPlugin(name = "Launcher")
 class LauncherPlugin : Plugin() {
+    override fun load() {
+        super.load()
+        val isStarted = activity?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == true
+        PackageChangeMonitor.attachPlugin(
+            context = context,
+            plugin = this,
+            activityId = PerfTracker.currentActivityId.takeIf { it != "-" },
+            isActivityStarted = isStarted,
+        )
+    }
+
+    override fun handleOnDestroy() {
+        PackageChangeMonitor.detachPlugin(this)
+        super.handleOnDestroy()
+    }
+
     @PluginMethod
     fun getApps(call: PluginCall) {
         val forceRefresh = call.getBoolean("forceRefresh", false) ?: false
@@ -42,6 +60,7 @@ class LauncherPlugin : Plugin() {
                         "forceRefresh" to forceRefresh,
                         "count" to appsArray.length(),
                         "webApkCount" to outcome.snapshot.webApkCount,
+                        "changeSeq" to outcome.snapshot.baseChangeSeq,
                         "queryMs" to outcome.snapshot.queryElapsedMs,
                         "waitMs" to outcome.waitElapsedMs,
                     ),
@@ -49,28 +68,34 @@ class LauncherPlugin : Plugin() {
 
                 val activeComponents = outcome.snapshot.apps.map { it.componentName }
                 // JS 返却前にディスク I/O なしで正規アクティブ一覧を即時記録し、
-                // 消失アプリの進行中／遅延取得による復活と、新規アプリの誤拒否の両方を防ぐ
+                // 消失アプリの進行中／遅延取得による復活、新規アプリの誤拒否、古い一覧結果による巻き戻しを防ぐ
                 val recordedListEpoch = IconCacheManager.recordAuthoritativeAppList(
                     context = context,
                     activeComponents = activeComponents,
                     expectedClearSeq = clearSeqAtStart,
+                    snapshotChangeSeq = outcome.snapshot.baseChangeSeq,
+                    snapshotQueryOrderSeq = outcome.snapshot.queryOrderSeq,
+                    currentChangeSeq = PackageChangeMonitor.currentChangeSeq(),
                 )
 
                 val result = JSObject().apply {
                     put("apps", appsArray)
                     put("source", outcome.source)
                     put("nativeElapsedMs", outcome.snapshot.queryElapsedMs)
+                    put("changeSeq", outcome.snapshot.baseChangeSeq)
                 }
                 call.resolve(result)
 
-                // 正常なアプリ一覧取得後にのみ消失アプリの孤立ディスクキャッシュをバックグラウンド掃除する
-                // （一覧取得失敗時やクリア競合時は削除しない）
+                // 正常な最新アプリ一覧取得後にのみ消失アプリの孤立ディスクキャッシュをバックグラウンド掃除する
+                // （一覧取得失敗時・クリア競合時・古い一覧結果・新規変更到着時は削除しない）
                 if (recordedListEpoch != null) {
                     IconCacheManager.pruneDiskOrphansAsync(
                         context = context,
                         activeComponents = activeComponents,
                         expectedActiveListEpoch = recordedListEpoch,
                         expectedClearSeq = clearSeqAtStart,
+                        snapshotChangeSeq = outcome.snapshot.baseChangeSeq,
+                        currentChangeSeqProvider = { PackageChangeMonitor.currentChangeSeq() },
                     )
                 }
             },
@@ -685,6 +710,44 @@ class LauncherPlugin : Plugin() {
         )
     }
 
+    @PluginMethod
+    fun consumePendingAppsChanged(call: PluginCall) {
+        val appliedSeq = if (call.data.has("appliedSeq") && !call.data.isNull("appliedSeq")) {
+            call.data.optLong("appliedSeq", 0L).takeIf { it > 0L }
+        } else {
+            null
+        }
+        val isStarted = activity?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == true
+        val pendingBatch = PackageChangeMonitor.consumePendingBatch(
+            context = context,
+            plugin = this,
+            appliedSeq = appliedSeq,
+            activityId = PerfTracker.currentActivityId.takeIf { it != "-" },
+            isActivityStarted = isStarted,
+        )
+        val result = JSObject().apply {
+            put("event", if (pendingBatch != null) batchToJSObject(pendingBatch) else JSONObject.NULL)
+            put("monitoring", PackageChangeMonitor.isMonitoring())
+            put("currentChangeSeq", PackageChangeMonitor.currentChangeSeq())
+        }
+        call.resolve(result)
+    }
+
+    @PluginMethod
+    fun ackAppsChanged(call: PluginCall) {
+        val seq = if (call.data.has("seq") && !call.data.isNull("seq")) {
+            call.data.optLong("seq", 0L)
+        } else {
+            0L
+        }
+        val acked = PackageChangeMonitor.ackAppliedSeq(seq)
+        val result = JSObject().apply {
+            put("acked", acked)
+            put("currentChangeSeq", PackageChangeMonitor.currentChangeSeq())
+        }
+        call.resolve(result)
+    }
+
     fun dispatchBackPressed(): Boolean {
         if (!hasListeners(EVENT_BACK_PRESSED)) {
             return false
@@ -699,6 +762,34 @@ class LauncherPlugin : Plugin() {
         }
         notifyListeners(EVENT_HOME_INTENT, JSObject().apply { put("seq", seq) })
         return true
+    }
+
+    fun dispatchAppsChanged(batch: PackageChangeBatch): Boolean {
+        if (!hasListeners(EVENT_APPS_CHANGED)) {
+            return false
+        }
+        notifyListeners(EVENT_APPS_CHANGED, batchToJSObject(batch))
+        return true
+    }
+
+    private fun batchToJSObject(batch: PackageChangeBatch): JSObject {
+        val reasonsArr = JSArray()
+        for (reason in batch.reasons) {
+            reasonsArr.put(reason)
+        }
+        val packagesArr = JSArray()
+        for (pkg in batch.packages) {
+            packagesArr.put(pkg)
+        }
+        return JSObject().apply {
+            put("seq", batch.seq)
+            put("reasons", reasonsArr)
+            put("packages", packagesArr)
+            put("packageCount", batch.packageCount)
+            put("eventCount", batch.eventCount)
+            put("webApkAffected", batch.webApkAffected)
+            put("overflowed", batch.overflowed)
+        }
     }
 
     private fun checkIsDefaultHome(): Boolean {
@@ -726,5 +817,6 @@ class LauncherPlugin : Plugin() {
         private const val MAX_PERF_FIELDS = 16
         private const val EVENT_BACK_PRESSED = "backPressed"
         private const val EVENT_HOME_INTENT = "homeIntent"
+        private const val EVENT_APPS_CHANGED = "appsChanged"
     }
 }

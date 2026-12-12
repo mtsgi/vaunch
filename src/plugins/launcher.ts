@@ -47,6 +47,37 @@ export interface GetAppsResult {
   apps: LauncherApp[];
   source?: string;
   nativeElapsedMs?: number;
+  changeSeq?: number;
+}
+
+export type AppChangeReason =
+  | "added"
+  | "removed"
+  | "changed"
+  | "available"
+  | "unavailable"
+  | "suspended"
+  | "unsuspended";
+
+export interface AppsChangedPayload {
+  seq: number;
+  reasons: AppChangeReason[];
+  packages: string[];
+  packageCount: number;
+  eventCount: number;
+  webApkAffected: boolean;
+  overflowed: boolean;
+}
+
+export interface PendingAppsChangedResult {
+  event: AppsChangedPayload | null;
+  monitoring: boolean;
+  currentChangeSeq: number;
+}
+
+export interface AckAppsChangedResult {
+  acked: boolean;
+  currentChangeSeq: number;
 }
 
 export type AppMetadataStatus = "ok" | "empty";
@@ -125,6 +156,8 @@ export interface LauncherPlugin {
   openAppInfo(options: { componentName?: string; packageName: string }): Promise<void>;
   openHomeSettings(): Promise<void>;
   consumePendingHomeIntent(): Promise<PendingHomeIntentResult>;
+  consumePendingAppsChanged(options?: { appliedSeq?: number }): Promise<PendingAppsChangedResult>;
+  ackAppsChanged(options: { seq: number }): Promise<AckAppsChangedResult>;
   loadSettings(): Promise<LoadSettingsResult>;
   saveSettings(options: { raw: string }): Promise<SaveSettingsResult>;
   isDefaultHome(): Promise<{ value: boolean }>;
@@ -134,6 +167,10 @@ export interface LauncherPlugin {
   addListener(
     eventName: "homeIntent",
     listenerFunc: (payload: HomeIntentPayload) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "appsChanged",
+    listenerFunc: (payload: AppsChangedPayload) => void,
   ): Promise<PluginListenerHandle>;
 }
 

@@ -88,6 +88,8 @@ class MainActivity : BridgeActivity() {
             "recentCrashes" to PerfTracker.recentRendererCrashCount(startedAt),
         )
 
+        PackageChangeMonitor.ensureRegistered(applicationContext, source = "activity_create")
+
         if (!startInFallbackMode) {
             // WebView 初期化と並列でアプリ一覧を先読みし、初回描画までの待ち時間を短縮する
             LauncherAppRepository.prefetchOnCreate(applicationContext)
@@ -239,6 +241,11 @@ class MainActivity : BridgeActivity() {
             )
             PerfTracker.markPendingRecovery(reason, nowMs)
             scheduleSafeRecreate()
+            return
+        }
+
+        if (!isShowingFallbackUi && bridge != null) {
+            PackageChangeMonitor.onActivityForeground(applicationContext, activityId)
         }
     }
 
@@ -319,6 +326,10 @@ class MainActivity : BridgeActivity() {
             "pendingRecovery" to pendingRendererRecovery,
             "inFallback" to isShowingFallbackUi,
         )
+
+        if (!isShowingFallbackUi && !pendingRendererRecovery && bridge != null) {
+            PackageChangeMonitor.onActivityForeground(applicationContext, activityId)
+        }
     }
 
     override fun onPause() {
@@ -334,6 +345,7 @@ class MainActivity : BridgeActivity() {
 
     override fun onStop() {
         lastStopElapsedMs = SystemClock.elapsedRealtime()
+        PackageChangeMonitor.onActivityBackground(activityId)
         PerfTracker.log(
             "activity.onStop",
             activityId = activityId,
@@ -369,6 +381,7 @@ class MainActivity : BridgeActivity() {
     override fun onDestroy() {
         val nowMs = SystemClock.elapsedRealtime()
         val lifetimeMs = (nowMs - createdAtElapsedMs).coerceAtLeast(0L)
+        PackageChangeMonitor.onActivityDestroyed(activityId)
         val remaining = PerfTracker.registerActivityDestroyed(
             activityId = activityId,
             isFinishing = isFinishing,
@@ -526,6 +539,7 @@ class MainActivity : BridgeActivity() {
      * BridgeActivity の各ライフサイクルは bridge == null ならスキップされるため、破棄済み WebView へのアクセスを防げる。
      */
     private fun teardownDeadBridgeAndWebView(deadWebView: WebView) {
+        PackageChangeMonitor.onActivityBackground(activityId)
         val decorView = window?.decorView
         if (decorView != null) {
             ViewCompat.setOnApplyWindowInsetsListener(decorView, null)

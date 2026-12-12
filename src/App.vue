@@ -65,6 +65,7 @@ import {
   createSettingsPersistenceController,
   type SettingsPersistenceSnapshot,
 } from "./launcher/settingsSync";
+import { AutoSyncRetryController } from "./launcher/autoSync";
 import { AppsSyncCoordinator, createAppsFetchRunner } from "./launcher/sync";
 import {
   classifyMetadataError,
@@ -74,6 +75,7 @@ import {
   isAndroidNative,
   Launcher,
   type AppMetadataResult,
+  type AppsChangedPayload,
   type GetAppsResult,
   type IconCacheStats,
   type LauncherApp,
@@ -106,6 +108,9 @@ const metadataErrorByPackage = ref<Record<string, MetadataErrorInfo>>({});
 const iconMap = ref<IconDisplayMap>({});
 const iconCacheStats = ref<IconCacheStats | null>(null);
 const isClearingIconCache = ref(false);
+const autoSyncMonitoring = ref<boolean | null>(null);
+const autoSyncCount = ref(0);
+const autoSyncHasPendingError = ref(false);
 
 let vueMountId = 0;
 let favoritesIconsReadyReported = false;
@@ -213,6 +218,7 @@ const viewportOverrideHeightPx = ref<number | null>(null);
 const isVisualViewportImeOpen = ref(false);
 
 const syncCoordinator = new AppsSyncCoordinator();
+const autoSyncController = new AutoSyncRetryController();
 
 let isUnmounted = false;
 let isAppActive = true;
@@ -441,20 +447,27 @@ function reportListRenderedOnce(source: "cache" | "native", count: number): void
   });
 }
 
-async function revalidateWebApkSummaries(expectedListGeneration: number): Promise<void> {
+async function revalidateWebApkSummaries(
+  expectedListGeneration: number,
+  targetPackages?: readonly string[],
+  isFullRevalidation = true,
+): Promise<void> {
   if (!androidPlatform || isUnmounted) {
     return;
   }
-  const token = syncCoordinator.beginSummaryRevalidation(expectedListGeneration);
-  if (!token) {
+  const uniquePackages =
+    targetPackages !== undefined
+      ? Array.from(new Set(targetPackages.map((pkg) => pkg.trim()).filter((pkg) => pkg.length > 0)))
+      : Array.from(new Set(apps.value.filter((app) => app.isWebApk).map((app) => app.packageName)));
+  if (uniquePackages.length === 0) {
     return;
   }
 
-  // キャッシュに startUrl が既に存在する場合も含め、インストール済み全 WebAPK を再検証する
-  const uniquePackages = Array.from(
-    new Set(apps.value.filter((app) => app.isWebApk).map((app) => app.packageName)),
-  );
-  if (uniquePackages.length === 0) {
+  const token = syncCoordinator.beginSummaryRevalidation(expectedListGeneration, {
+    targetPackages: uniquePackages,
+    isFullRevalidation,
+  });
+  if (!token) {
     return;
   }
 
@@ -472,6 +485,8 @@ async function revalidateWebApkSummaries(expectedListGeneration: number): Promis
       );
       return;
     }
+
+    syncCoordinator.markWebApkRevalidationCompleted(token);
 
     const updated = applyWebApkSummaryRevalidation(apps.value, entries);
     const changed = !areAppListsEquivalent(apps.value, updated);
@@ -496,6 +511,7 @@ async function revalidateWebApkSummaries(expectedListGeneration: number): Promis
       "webApkSummaries",
       {
         requested: uniquePackages.length,
+        full: isFullRevalidation,
         okCount,
         notFoundCount,
         errorCount,
@@ -592,8 +608,164 @@ async function loadMetadataIfNeeded(
   }
 }
 
+function isCurrentForeground(): boolean {
+  return isAppActive && (typeof document === "undefined" || document.visibilityState !== "hidden");
+}
+
+function sendAckAppsChanged(seq: number | null): void {
+  if (!androidPlatform || isUnmounted || seq === null || seq <= 0) {
+    return;
+  }
+  void Launcher.ackAppsChanged({ seq }).catch(() => {
+    // Ack 送信失敗でも次回 Ack または初期同期で安全に再収束する
+  });
+}
+
+function clearMetadataStateForPackages(packages: ReadonlySet<string>, clearAll: boolean): void {
+  if (clearAll) {
+    if (Object.keys(detailsByPackage.value).length > 0) {
+      detailsByPackage.value = {};
+    }
+    if (Object.keys(metadataErrorByPackage.value).length > 0) {
+      metadataErrorByPackage.value = {};
+    }
+    loadingMetadataPackage.value = null;
+    return;
+  }
+  if (packages.size === 0) {
+    return;
+  }
+  if (loadingMetadataPackage.value !== null && packages.has(loadingMetadataPackage.value)) {
+    loadingMetadataPackage.value = null;
+  }
+
+  let detailsChanged = false;
+  const nextDetails = { ...detailsByPackage.value };
+  for (const pkg of packages) {
+    if (pkg in nextDetails) {
+      delete nextDetails[pkg];
+      detailsChanged = true;
+    }
+  }
+  if (detailsChanged) {
+    detailsByPackage.value = nextDetails;
+  }
+
+  let errorsChanged = false;
+  const nextErrors = { ...metadataErrorByPackage.value };
+  for (const pkg of packages) {
+    if (pkg in nextErrors) {
+      delete nextErrors[pkg];
+      errorsChanged = true;
+    }
+  }
+  if (errorsChanged) {
+    metadataErrorByPackage.value = nextErrors;
+  }
+}
+
+function applyPackageCacheInvalidationsOnly(
+  packages: readonly string[],
+  fullInvalidation: boolean,
+  seq: number,
+): void {
+  const targetSet = new Set(packages);
+  if (fullInvalidation) {
+    syncCoordinator.invalidateAllMetadata();
+    clearMetadataStateForPackages(targetSet, true);
+    iconLoader.invalidateForRefresh();
+  } else if (targetSet.size > 0) {
+    syncCoordinator.invalidateMetadataForPackages(targetSet);
+    clearMetadataStateForPackages(targetSet, false);
+    iconLoader.invalidatePackages(targetSet);
+  }
+
+  if (nav.value.metadataComponent !== null) {
+    const activeMetaApp = apps.value.find(
+      (app) => app.componentName === nav.value.metadataComponent,
+    );
+    if (activeMetaApp && (fullInvalidation || targetSet.has(activeMetaApp.packageName))) {
+      void loadMetadataIfNeeded(activeMetaApp, { force: true });
+    }
+  }
+
+  const installedWebApks = Array.from(
+    new Set(apps.value.filter((app) => app.isWebApk).map((app) => app.packageName)),
+  );
+  if (fullInvalidation) {
+    syncCoordinator.markWebApkRevalidationNeeded({ full: true });
+  } else {
+    const affectedWebApks = installedWebApks.filter((pkg) => targetSet.has(pkg));
+    if (affectedWebApks.length > 0) {
+      syncCoordinator.markWebApkRevalidationNeeded({ packages: affectedWebApks });
+    }
+  }
+  const webApkPlan = syncCoordinator.getPendingWebApkRevalidationTargets(installedWebApks);
+  if (webApkPlan.packages.length > 0) {
+    cancelSummarySchedule?.();
+    void revalidateWebApkSummaries(
+      syncCoordinator.currentListGeneration,
+      webApkPlan.packages,
+      webApkPlan.isFullRevalidation,
+    );
+  }
+
+  const ackableSeq = autoSyncController.markCacheInvalidationOnlyCompleted({
+    seq,
+    packages,
+    fullInvalidation,
+  });
+  sendAckAppsChanged(ackableSeq);
+}
+
+function handleAppsChangedEvent(payload: AppsChangedPayload, fromPending: boolean): void {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+
+  // 変更通知受信時点で対象パッケージの進行中メタデータ要求を先行無効化し、旧データの書き戻しを防ぐ
+  if (payload.overflowed) {
+    syncCoordinator.invalidateAllMetadata();
+  } else if (payload.packages.length > 0) {
+    syncCoordinator.invalidateMetadataForPackages(payload.packages);
+  }
+
+  const decision = autoSyncController.onEventReceived(payload);
+  emitPerf(
+    "appsChangedReceived",
+    {
+      seq: payload.seq,
+      fromPending,
+      reasons: payload.reasons.join("|") || "none",
+      pkgCount: payload.packageCount,
+      eventCount: payload.eventCount,
+      webApk: payload.webApkAffected,
+      overflowed: payload.overflowed,
+      applied: decision.shouldSyncList || decision.shouldInvalidateCachesOnly,
+      skipReason: decision.skipReason,
+    },
+    vueMountId,
+  );
+
+  if (decision.shouldSyncList) {
+    void runAppsListFetch({
+      trigger: "auto",
+      packages: decision.packages,
+      changeSeq: decision.targetChangeSeq,
+      fullInvalidation: decision.fullInvalidation,
+    });
+  } else if (decision.shouldInvalidateCachesOnly) {
+    applyPackageCacheInvalidationsOnly(
+      decision.packages,
+      decision.fullInvalidation,
+      decision.targetChangeSeq,
+    );
+  }
+}
+
 const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
   coordinator: syncCoordinator,
+  extractChangeSeq: (result) => result.changeSeq,
   isUnmounted: () => isUnmounted,
   onLoadingChange: (loading) => {
     isLoading.value = loading;
@@ -604,16 +776,41 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
       detailsByPackage.value = {};
       metadataErrorByPackage.value = {};
       loadingMetadataPackage.value = null;
+    } else if (token.trigger === "auto") {
+      if (token.fullInvalidation) {
+        syncCoordinator.invalidateAllMetadata();
+      } else if (token.changedPackages.length > 0) {
+        syncCoordinator.invalidateMetadataForPackages(token.changedPackages);
+      }
     }
-    if (!preserveErrorOnNextFetch) {
-      errorMessage.value = null;
+    if (token.trigger !== "auto") {
+      if (!preserveErrorOnNextFetch) {
+        errorMessage.value = null;
+      }
+      preserveErrorOnNextFetch = false;
     }
-    preserveErrorOnNextFetch = false;
   },
   executeFetch: (forceRefresh) => Launcher.getApps({ forceRefresh }),
-  onSuccess: (result, token, elapsedMs) => {
+  onSuccess: (result, token, elapsedMs, context) => {
     const previousPackages = new Set(apps.value.map((app) => app.packageName));
-    const withTemporarySummaries = carryOverCachedWebApkSummaries(result.apps, apps.value);
+    const previousWebApkPackages = new Set(
+      apps.value.filter((app) => app.isWebApk).map((app) => app.packageName),
+    );
+    const effectiveFullInvalidation = token.forceRefresh || context.effectiveFullInvalidation;
+    const changedPackagesSet = new Set(context.effectiveChangedPackages);
+
+    const excludeWebApkCarryOver =
+      token.trigger === "auto"
+        ? effectiveFullInvalidation
+          ? previousWebApkPackages
+          : changedPackagesSet
+        : undefined;
+
+    const withTemporarySummaries = carryOverCachedWebApkSummaries(
+      result.apps,
+      apps.value,
+      excludeWebApkCarryOver,
+    );
     const sortedFresh = sortApps(withTemporarySummaries);
     const changed = !areAppListsEquivalent(apps.value, sortedFresh);
     if (changed) {
@@ -621,6 +818,9 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
     }
     if (apps.value.length > 0 && currentListSource === "empty") {
       currentListSource = "native";
+    }
+    if (token.trigger === "auto" && !preserveErrorOnNextFetch) {
+      errorMessage.value = null;
     }
 
     const availableComponents = new Set(apps.value.map((app) => app.componentName));
@@ -632,77 +832,73 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
       }
     }
 
-    if (removedPackages.length > 0) {
-      // 消失パッケージの進行中メタデータ要求を無効化し、遅延レスポンスによる不整合を防ぐ
-      syncCoordinator.invalidateMetadataForPackages(removedPackages);
-      if (
-        loadingMetadataPackage.value !== null &&
-        !availablePackages.has(loadingMetadataPackage.value)
-      ) {
-        loadingMetadataPackage.value = null;
-      }
-      if (!token.forceRefresh) {
-        let detailsChanged = false;
-        const nextDetails = { ...detailsByPackage.value };
-        for (const pkg of removedPackages) {
-          if (pkg in nextDetails) {
-            delete nextDetails[pkg];
-            detailsChanged = true;
-          }
-        }
-        if (detailsChanged) {
-          detailsByPackage.value = nextDetails;
-        }
-
-        let errorsChanged = false;
-        const nextErrors = { ...metadataErrorByPackage.value };
-        for (const pkg of removedPackages) {
-          if (pkg in nextErrors) {
-            delete nextErrors[pkg];
-            errorsChanged = true;
-          }
-        }
-        if (errorsChanged) {
-          metadataErrorByPackage.value = nextErrors;
-        }
-      }
+    const affectedMetadataPackages = new Set<string>(removedPackages);
+    for (const pkg of changedPackagesSet) {
+      affectedMetadataPackages.add(pkg);
     }
 
-    // 強制更新に限定せず、正常な最新一覧の反映ごとに操作シート・メタデータ画面の整合を確認する
+    if (effectiveFullInvalidation) {
+      syncCoordinator.invalidateAllMetadata();
+      clearMetadataStateForPackages(affectedMetadataPackages, true);
+    } else if (affectedMetadataPackages.size > 0) {
+      // 消失・更新パッケージの進行中メタデータ要求とキャッシュを無効化し、旧データ残留を防ぐ
+      syncCoordinator.invalidateMetadataForPackages(affectedMetadataPackages);
+      clearMetadataStateForPackages(affectedMetadataPackages, false);
+    }
+
+    // 正常な最新一覧の反映ごとに操作シート・メタデータ画面の整合を確認する（検索・スクロール維持）
     const reconciled = reconcileNavigationWithApps(nav.value, availableComponents);
     if (reconciled.closedSheet || reconciled.closedMetadata) {
       nav.value = reconciled.next;
     }
 
-    // 正常取得時のみ消失アプリのアイコン状態を掃除する（取得失敗時は削除しない）
+    // アイコン無効化順序: (1) 消失コンポーネント整理 -> (2) 変更パッケージのみ無効化/再取得
     iconLoader.pruneMissingComponents(availableComponents);
-
-    if (token.forceRefresh) {
-      detailsByPackage.value = {};
-      metadataErrorByPackage.value = {};
+    if (effectiveFullInvalidation) {
       iconLoader.invalidateForRefresh();
-      if (nav.value.metadataComponent !== null) {
-        const activeMetaApp = apps.value.find(
-          (app) => app.componentName === nav.value.metadataComponent,
-        );
-        if (activeMetaApp) {
-          void loadMetadataIfNeeded(activeMetaApp, { force: true });
-        }
+    } else if (changedPackagesSet.size > 0) {
+      iconLoader.invalidatePackages(changedPackagesSet);
+    }
+
+    if (nav.value.metadataComponent !== null) {
+      const activeMetaApp = apps.value.find(
+        (app) => app.componentName === nav.value.metadataComponent,
+      );
+      if (
+        activeMetaApp &&
+        (effectiveFullInvalidation || changedPackagesSet.has(activeMetaApp.packageName))
+      ) {
+        void loadMetadataIfNeeded(activeMetaApp, { force: true });
       }
     }
 
     persistCacheIfNeeded(changed);
 
     lastFetchMs.value = elapsedMs;
-    const totalWebApks = apps.value.reduce((count, app) => count + (app.isWebApk ? 1 : 0), 0);
+    const installedWebApks = Array.from(
+      new Set(apps.value.filter((app) => app.isWebApk).map((app) => app.packageName)),
+    );
+    const totalWebApks = installedWebApks.length;
+
+    const syncOutcome = autoSyncController.onSyncSuccess({
+      trigger: token.trigger,
+      completedChangeSeq: result.changeSeq,
+      invalidatedPackages: context.effectiveChangedPackages,
+      fullInvalidation: effectiveFullInvalidation,
+    });
+    autoSyncCount.value = syncOutcome.autoSyncCount;
+    autoSyncHasPendingError.value = syncOutcome.hasPendingError;
+    sendAckAppsChanged(syncOutcome.ackableSeq);
 
     emitPerf(
       "getApps",
       {
+        trigger: token.trigger,
         count: apps.value.length,
         webApkCount: totalWebApks,
         changed,
         forceRefresh: token.forceRefresh,
+        changeSeq: result.changeSeq ?? -1,
         nativeSource: result.source ?? "unknown",
         nativeMs: result.nativeElapsedMs ?? -1,
         elapsedMs,
@@ -712,22 +908,59 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
 
     reportListRenderedOnce("native", apps.value.length);
 
-    if (totalWebApks > 0) {
+    if (token.trigger === "initial" || effectiveFullInvalidation) {
+      if (totalWebApks > 0) {
+        syncCoordinator.markWebApkRevalidationNeeded({ full: true });
+      }
+    } else if (totalWebApks > 0) {
+      const affectedWebApks = installedWebApks.filter(
+        (pkg) => changedPackagesSet.has(pkg) || !previousWebApkPackages.has(pkg),
+      );
+      if (affectedWebApks.length > 0) {
+        syncCoordinator.markWebApkRevalidationNeeded({ packages: affectedWebApks });
+      }
+    }
+
+    const webApkPlan = syncCoordinator.getPendingWebApkRevalidationTargets(installedWebApks);
+    if (webApkPlan.packages.length > 0) {
       cancelSummarySchedule?.();
-      if (token.forceRefresh) {
-        void revalidateWebApkSummaries(token.listGeneration);
-      } else {
+      if (token.trigger === "initial") {
         // 初回表示の高速性を維持しつつ、描画後に全 WebAPK の概要情報を再検証する
         cancelSummarySchedule = scheduleAfterPaint(() => {
-          void revalidateWebApkSummaries(token.listGeneration);
+          void revalidateWebApkSummaries(
+            token.listGeneration,
+            webApkPlan.packages,
+            webApkPlan.isFullRevalidation,
+          );
         });
+      } else {
+        void revalidateWebApkSummaries(
+          token.listGeneration,
+          webApkPlan.packages,
+          webApkPlan.isFullRevalidation,
+        );
       }
+    }
+
+    if (nav.value.settingsOpen && !isClearingIconCache.value) {
+      void refreshIconCacheStats();
+    }
+
+    // completedChangeSeq より新しい未反映変更が残っていれば取りこぼさず後続同期へ繋ぐ
+    if (syncOutcome.hasRemainingPending && !syncCoordinator.hasQueuedFollowUp()) {
+      void runAppsListFetch({
+        trigger: "auto",
+        packages: syncOutcome.remainingPackages,
+        changeSeq: syncOutcome.remainingMaxChangeSeq,
+        fullInvalidation: syncOutcome.remainingFullInvalidation,
+      });
     }
   },
   onDiscarded: (token, elapsedMs) => {
     emitPerf(
       "getAppsDiscarded",
       {
+        trigger: token.trigger,
         forceRefresh: token.forceRefresh,
         elapsedMs,
       },
@@ -735,14 +968,61 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
     );
   },
   onError: (error, token, isCurrent, elapsedMs) => {
-    if (isCurrent) {
+    const code = getSafeErrorLogCode(error);
+    if (token.trigger === "auto" && isCurrent) {
+      const failureOutcome = autoSyncController.onAutoSyncFailure({
+        packages: token.changedPackages,
+        fullInvalidation: token.fullInvalidation,
+        targetChangeSeq: token.minChangeSeq,
+        isForeground: isCurrentForeground(),
+        onRetryTrigger: (retryRequest) => {
+          if (isUnmounted || !isCurrentForeground()) {
+            autoSyncController.onBackground();
+            autoSyncHasPendingError.value = autoSyncController.hasPendingError();
+            return;
+          }
+          void runAppsListFetch({
+            trigger: "auto",
+            packages: retryRequest.packages,
+            changeSeq: retryRequest.changeSeq,
+            fullInvalidation: retryRequest.fullInvalidation,
+          });
+        },
+      });
+      autoSyncHasPendingError.value = failureOutcome.hasPendingError;
+      if (failureOutcome.scheduledRetryAttempt !== null) {
+        emitPerf(
+          "autoSyncRetry",
+          {
+            attempt: failureOutcome.scheduledRetryAttempt,
+            delayMs: failureOutcome.delayMs ?? 0,
+            pkgCount: token.changedPackages.length,
+            code,
+          },
+          vueMountId,
+        );
+      } else if (failureOutcome.shouldShowErrorBanner) {
+        errorMessage.value = `アプリ一覧の自動更新に失敗しました: ${getPluginErrorMessage(error)}`;
+        emitPerf(
+          "autoSyncFailed",
+          {
+            attempts: failureOutcome.attemptsUsed,
+            pkgCount: token.changedPackages.length,
+            code,
+            keptCachedCount: apps.value.length,
+          },
+          vueMountId,
+        );
+      }
+    } else if (isCurrent) {
       errorMessage.value = `アプリ一覧の取得に失敗しました: ${getPluginErrorMessage(error)}`;
     }
     emitPerf(
       "getAppsFailed",
       {
+        trigger: token.trigger,
         forceRefresh: token.forceRefresh,
-        code: getSafeErrorLogCode(error),
+        code,
         keptCachedCount: apps.value.length,
         elapsedMs,
       },
@@ -1200,9 +1480,29 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
 let appStateListener: PluginListenerHandle | null = null;
 let backPressedListener: PluginListenerHandle | null = null;
 let homeIntentListener: PluginListenerHandle | null = null;
+let appsChangedListener: PluginListenerHandle | null = null;
 
 function handleNormalReturn(source: "appStateChange" | "visibilitychange"): void {
   syncClockNow();
+  const recovery = autoSyncController.onForegroundReturn();
+  autoSyncHasPendingError.value = autoSyncController.hasPendingError();
+  if (recovery.shouldRecover) {
+    emitPerf(
+      "autoSyncRecovery",
+      {
+        source,
+        pkgCount: recovery.packages.length,
+        full: recovery.fullInvalidation,
+      },
+      vueMountId,
+    );
+    void runAppsListFetch({
+      trigger: "auto",
+      packages: recovery.packages,
+      changeSeq: recovery.changeSeq,
+      fullInvalidation: recovery.fullInvalidation,
+    });
+  }
   void refreshHomeStatus().then((checked) => {
     emitPerf(
       "resume",
@@ -1218,12 +1518,18 @@ function handleNormalReturn(source: "appStateChange" | "visibilitychange"): void
   });
 }
 
+function handleEnterBackground(): void {
+  stopClockTimer();
+  autoSyncController.onBackground();
+  autoSyncHasPendingError.value = autoSyncController.hasPendingError();
+}
+
 function handleVisibilityChange(): void {
   if (document.visibilityState === "visible") {
     isAppActive = true;
     handleNormalReturn("visibilitychange");
   } else {
-    stopClockTimer();
+    handleEnterBackground();
   }
 }
 
@@ -1285,7 +1591,7 @@ onMounted(() => {
     if (isActive) {
       handleNormalReturn("appStateChange");
     } else {
-      stopClockTimer();
+      handleEnterBackground();
     }
   })
     .then((handle) => {
@@ -1333,6 +1639,33 @@ onMounted(() => {
       console.warn(`[Vaunch] homeIntent listener failed code=${getSafeErrorLogCode(error)}`);
     });
 
+  void Launcher.addListener("appsChanged", (payload) => {
+    handleAppsChangedEvent(payload, false);
+  })
+    .then((handle) => {
+      if (isUnmounted) {
+        void handle.remove();
+        return;
+      }
+      appsChangedListener = handle;
+      // リスナー登録前・WebView 復旧前に発生した未反映変更を安全に回収し、監視状態も復元する
+      const appliedSeq = autoSyncController.getAppliedListChangeSeq();
+      return Launcher.consumePendingAppsChanged(appliedSeq > 0 ? { appliedSeq } : undefined).then(
+        (res) => {
+          if (isUnmounted) {
+            return;
+          }
+          autoSyncMonitoring.value = res.monitoring;
+          if (res.event !== null) {
+            handleAppsChangedEvent(res.event, true);
+          }
+        },
+      );
+    })
+    .catch((error) => {
+      console.warn(`[Vaunch] appsChanged listener failed code=${getSafeErrorLogCode(error)}`);
+    });
+
   void Promise.all([
     refreshHomeStatus({ force: true }),
     fetchApps(false),
@@ -1347,6 +1680,7 @@ onUnmounted(() => {
   isUnmounted = true;
   iconLoader.dispose();
   settingsController.dispose();
+  autoSyncController.dispose();
   stopClockTimer();
   syncCoordinator.invalidatePending();
   cancelFirstPaint?.();
@@ -1368,6 +1702,10 @@ onUnmounted(() => {
   if (homeIntentListener) {
     void homeIntentListener.remove();
     homeIntentListener = null;
+  }
+  if (appsChangedListener) {
+    void appsChangedListener.remove();
+    appsChangedListener = null;
   }
   emitPerf("vue.unmounted", undefined, vueMountId);
 });
@@ -1454,6 +1792,9 @@ onUnmounted(() => {
       :last-fetch-ms="lastFetchMs"
       :cache-status="initialCache.status"
       :cache-age-ms="initialCache.ageMs"
+      :auto-sync-monitoring="autoSyncMonitoring"
+      :auto-sync-count="autoSyncCount"
+      :auto-sync-has-pending-error="autoSyncHasPendingError"
       :error-message="errorMessage"
       :app-version="APP_VERSION"
       @back="handleCloseSettings"

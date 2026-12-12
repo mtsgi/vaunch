@@ -505,6 +505,22 @@ class IconDiskCacheStore(
     }
 
     /**
+     * ディスク I/O を伴わずに、ロード済みインデックス内で対象パッケージハッシュ群に属するハッシュだけを抽出する。
+     */
+    fun hashesForPackageHashesIfLoaded(packageHashes: Set<String>): List<String> {
+        if (!loaded || entries.isEmpty() || packageHashes.isEmpty()) {
+            return emptyList()
+        }
+        val matched = mutableListOf<String>()
+        for ((hash, entry) in entries) {
+            if (entry.packageHash in packageHashes) {
+                matched.add(hash)
+            }
+        }
+        return matched
+    }
+
+    /**
      * ロック外で呼び出し可能な一時ファイル書き込み。
      * WebP ヘッダと書き込みバイト長を検証し、失敗時は一時ファイルを削除して null を返す。
      */
@@ -653,6 +669,17 @@ class IconDiskCacheStore(
     }
 
     fun deleteByPackageHashes(packageHashes: Set<String>): List<String> {
+        return deleteByPackageHashesMatching(packageHashes) { _, _ -> true }
+    }
+
+    /**
+     * 対象パッケージハッシュに属するエントリのうち、shouldDelete(hash, entry) が true のものだけを削除する。
+     * 遅延した L2 削除が最新世代キャッシュを誤削除しないための世代フィルタ付き削除に使用する。
+     */
+    fun deleteByPackageHashesMatching(
+        packageHashes: Set<String>,
+        shouldDelete: (hash: String, entry: DiskIndexEntry) -> Boolean,
+    ): List<String> {
         ensureLoaded()
         if (packageHashes.isEmpty()) {
             return emptyList()
@@ -661,7 +688,7 @@ class IconDiskCacheStore(
         val iter = entries.entries.iterator()
         while (iter.hasNext()) {
             val (hash, entry) = iter.next()
-            if (entry.packageHash in packageHashes) {
+            if (entry.packageHash in packageHashes && shouldDelete(hash, entry)) {
                 fileForHash(hash).delete()
                 iter.remove()
                 removed.add(hash)
@@ -1070,11 +1097,25 @@ data class IconBatchSnapshot(
 )
 
 /**
+ * 2 段階パッケージ無効化 (beginInvalidatePackages -> completeInvalidatePackagesDisk) の調停トークン。
+ * 遅延した L2 ディスク削除が、削除完了前に再生成された最新世代キャッシュを誤削除しないよう
+ * パッケージハッシュごとの目標世代と clearSeq を保持する。
+ */
+data class PackageInvalidationToken(
+    val targetGenByPackageHash: Map<String, Long>,
+    val clearSeq: Long,
+) {
+    fun isEmpty(): Boolean = targetGenByPackageHash.isEmpty()
+}
+
+/**
  * Kotlin 側アイコンキャッシュの世代管理・競合制御・L1/L2 調停コア。
  *
  * - 重い処理（PackageInfo 参照・Drawable 描画・WebP エンコード・一時ファイル書込）はロック外で並列実行。
  * - 最終コミット・削除・無効化・孤立掃除は単一ロック内でバッチ世代スナップショットを検証しつつ直列化し、
  *   キャッシュ削除や無効化・一覧更新より前に受け付けたバッチによるキャッシュ復活・書き戻しを完全に防止する。
+ * - パッケージ単位の 2 段階無効化では、L2 削除完了前であっても旧世代エントリの再利用・配信を遮断し、
+ *   かつ L2 削除より先に最新世代アイコンが生成された場合は最新ファイルを保護する。
  */
 class IconCacheCoordinator(
     private val diskStore: IconDiskCacheStore,
@@ -1089,8 +1130,12 @@ class IconCacheCoordinator(
     private var clearSeq: Long = 0L
     private var activeClears: Int = 0
     private val packageGenerations = HashMap<String, Long>()
+    private val minValidPackageGenByPkgHash = HashMap<String, Long>()
+    private val entryPackageGenByHash = HashMap<String, Long>()
     private val packageVersionCache = HashMap<String, PackageVersionStamp>()
     private var activeListEpoch: Long = 0L
+    private var lastAuthoritativeChangeSeq: Long = -1L
+    private var lastAuthoritativeQueryOrderSeq: Long = -1L
     private var lastAuthoritativeComponentHashes: Set<String>? = null
     private val componentAddedAtEpoch = HashMap<String, Long>()
 
@@ -1194,6 +1239,7 @@ class IconCacheCoordinator(
                         packageVersionCache.remove(packageName)
                         val removed = diskStore.deleteByPackageHashes(setOf(packageHash))
                         memoryCache.removeAll(removed)
+                        removeEntryPackageGensLocked(removed)
                     }
                     return IconResolveResult(IconResolveStatus.NOT_FOUND)
                 }
@@ -1232,34 +1278,40 @@ class IconCacheCoordinator(
                 }
                 val indexEntry = diskStore.getEntry(contentHash)
                 if (indexEntry != null) {
-                    val memBytes = memoryCache.get(contentHash)
-                    if (memBytes != null && WebpValidator.isValidWebp(memBytes)) {
-                        diskStore.recordAccess(contentHash, nowMs)
-                        return IconResolveResult(
-                            status = IconResolveStatus.OK,
-                            url = IconCacheKeyBuilder.buildVirtualUrl(
-                                contentHash = contentHash,
-                                cacheEpoch = diskStore.globalCacheEpoch,
-                                entryRevision = indexEntry.entryRevision,
-                            ),
-                            source = IconResolveSource.MEMORY_HIT,
-                        )
+                    // L2 ディスク削除完了前でも、無効化済み旧世代エントリは再利用せず再生成へフォールバックする
+                    if (!isEntryValidForPackageGenLocked(indexEntry.packageHash, contentHash)) {
+                        memoryCache.remove(contentHash)
+                    } else {
+                        val memBytes = memoryCache.get(contentHash)
+                        if (memBytes != null && WebpValidator.isValidWebp(memBytes)) {
+                            diskStore.recordAccess(contentHash, nowMs)
+                            return IconResolveResult(
+                                status = IconResolveStatus.OK,
+                                url = IconCacheKeyBuilder.buildVirtualUrl(
+                                    contentHash = contentHash,
+                                    cacheEpoch = diskStore.globalCacheEpoch,
+                                    entryRevision = indexEntry.entryRevision,
+                                ),
+                                source = IconResolveSource.MEMORY_HIT,
+                            )
+                        }
+                        val diskHit = diskStore.readVerifiedBytes(contentHash, nowMs)
+                        if (diskHit != null) {
+                            memoryCache.put(contentHash, diskHit.bytes)
+                            return IconResolveResult(
+                                status = IconResolveStatus.OK,
+                                url = IconCacheKeyBuilder.buildVirtualUrl(
+                                    contentHash = contentHash,
+                                    cacheEpoch = diskStore.globalCacheEpoch,
+                                    entryRevision = diskHit.entryRevision,
+                                ),
+                                source = IconResolveSource.DISK_HIT,
+                            )
+                        }
+                        // ディスクファイル欠損・破損時はメモリからも除外して再生成へフォールバック
+                        memoryCache.remove(contentHash)
+                        entryPackageGenByHash.remove(contentHash)
                     }
-                    val diskHit = diskStore.readVerifiedBytes(contentHash, nowMs)
-                    if (diskHit != null) {
-                        memoryCache.put(contentHash, diskHit.bytes)
-                        return IconResolveResult(
-                            status = IconResolveStatus.OK,
-                            url = IconCacheKeyBuilder.buildVirtualUrl(
-                                contentHash = contentHash,
-                                cacheEpoch = diskStore.globalCacheEpoch,
-                                entryRevision = diskHit.entryRevision,
-                            ),
-                            source = IconResolveSource.DISK_HIT,
-                        )
-                    }
-                    // ディスクファイル欠損・破損時はメモリからも除外して再生成へフォールバック
-                    memoryCache.remove(contentHash)
                 }
             }
         }
@@ -1272,6 +1324,7 @@ class IconCacheCoordinator(
                     }
                     val removed = diskStore.deleteByComponentHash(componentHash)
                     memoryCache.removeAll(removed)
+                    removeEntryPackageGensLocked(removed)
                 }
                 return IconResolveResult(IconResolveStatus.NOT_FOUND)
             }
@@ -1340,6 +1393,10 @@ class IconCacheCoordinator(
                         committed = true
                         memoryCache.removeAll(commitResult.replacedHashes)
                         memoryCache.removeAll(commitResult.evictedHashes)
+                        removeEntryPackageGensLocked(commitResult.replacedHashes)
+                        removeEntryPackageGensLocked(commitResult.evictedHashes)
+                        val committedPkgGen = snapshot.packageGenerations[packageName] ?: 0L
+                        entryPackageGenByHash[contentHash] = committedPkgGen
                         memoryCache.put(contentHash, webpBytes)
                         return IconResolveResult(
                             status = IconResolveStatus.OK,
@@ -1363,7 +1420,7 @@ class IconCacheCoordinator(
     /**
      * WebView IO スレッドからの配信要求を処理する。
      * URL 内の globalCacheEpoch (g) と entryRevision (r) が現在のキャッシュ状態と完全一致し、
-     * かつサイズおよび WebP ヘッダが検証された完全な画像のみを返す。不一致時は null (404 no-store)。
+     * 無効化済み世代でなく、かつサイズおよび WebP ヘッダが検証された完全な画像のみを返す。不一致時は null (404 no-store)。
      */
     fun openVerifiedIconBytes(
         hash: String,
@@ -1384,6 +1441,11 @@ class IconCacheCoordinator(
             }
             val entry = diskStore.getEntry(hash) ?: run {
                 memoryCache.remove(hash)
+                entryPackageGenByHash.remove(hash)
+                return null
+            }
+            if (!isEntryValidForPackageGenLocked(entry.packageHash, hash)) {
+                memoryCache.remove(hash)
                 return null
             }
             if (entry.entryRevision != expectedRevision) {
@@ -1400,6 +1462,7 @@ class IconCacheCoordinator(
             }
             val diskHit = diskStore.readVerifiedBytes(hash, nowMs) ?: run {
                 memoryCache.remove(hash)
+                entryPackageGenByHash.remove(hash)
                 return null
             }
             if (diskHit.entryRevision != expectedRevision) {
@@ -1422,36 +1485,86 @@ class IconCacheCoordinator(
     }
 
     /**
-     * 将来の #5 (LauncherApps.Callback) およびパッケージ削除・更新イベント向けのパッケージ単位無効化 API。
+     * 2 段階パッケージ無効化の Phase 1（同期・ディスク I/O なし）。
+     * - 対象パッケージの世代を進め、進行中/待機中バッチを即座に STALE 化する。
+     * - minValidPackageGenByPkgHash を更新し、L2 削除完了前であっても旧 L2 データの再利用・配信を完全に遮断する。
+     * - 対象パッケージの versionCache と L1 メモリエントリのみ即座に除去し、無関係なパッケージのキャッシュは維持する。
      */
-    fun invalidatePackages(packageNames: Collection<String>): Int {
+    fun beginInvalidatePackages(packageNames: Collection<String>): PackageInvalidationToken {
         if (packageNames.isEmpty()) {
+            return PackageInvalidationToken(emptyMap(), clearSeq = currentClearSeq())
+        }
+        synchronized(stateLock) {
+            val targetGenByPkgHash = LinkedHashMap<String, Long>(packageNames.size)
+            for (raw in packageNames) {
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) continue
+                val nextGen = (packageGenerations[trimmed] ?: 0L) + 1L
+                packageGenerations[trimmed] = nextGen
+                packageVersionCache.remove(trimmed)
+                val pkgHash = IconCacheKeyBuilder.computePackageHash(trimmed)
+                minValidPackageGenByPkgHash[pkgHash] = maxOf(minValidPackageGenByPkgHash[pkgHash] ?: 0L, nextGen)
+                targetGenByPkgHash[pkgHash] = nextGen
+            }
+            if (targetGenByPkgHash.isNotEmpty()) {
+                val l1Hashes = diskStore.hashesForPackageHashesIfLoaded(targetGenByPkgHash.keys)
+                if (l1Hashes.isNotEmpty()) {
+                    memoryCache.removeAll(l1Hashes)
+                }
+            }
+            return PackageInvalidationToken(
+                targetGenByPackageHash = targetGenByPkgHash,
+                clearSeq = clearSeq,
+            )
+        }
+    }
+
+    /**
+     * 2 段階パッケージ無効化の Phase 2（非同期ワーカー実行）。
+     * - clearAll() 済み（clearSeq 不一致）の場合は安全にスキップする。
+     * - targetGen 未満の旧世代ディスクエントリのみ削除し、L2 削除より先に生成された最新世代キャッシュは保護する。
+     */
+    fun completeInvalidatePackagesDisk(token: PackageInvalidationToken): Int {
+        if (token.isEmpty()) {
             return 0
         }
         synchronized(stateLock) {
-            diskStore.ensureLoaded()
-            val pkgHashes = HashSet<String>(packageNames.size)
-            for (pkg in packageNames) {
-                val trimmed = pkg.trim()
-                if (trimmed.isEmpty()) continue
-                packageGenerations[trimmed] = (packageGenerations[trimmed] ?: 0L) + 1L
-                packageVersionCache.remove(trimmed)
-                pkgHashes.add(IconCacheKeyBuilder.computePackageHash(trimmed))
+            if (clearSeq != token.clearSeq) {
+                return 0
             }
-            val removedHashes = diskStore.deleteByPackageHashes(pkgHashes)
+            diskStore.ensureLoaded()
+            val removedHashes = diskStore.deleteByPackageHashesMatching(token.targetGenByPackageHash.keys) { hash, entry ->
+                val targetGen = token.targetGenByPackageHash[entry.packageHash] ?: return@deleteByPackageHashesMatching false
+                val entryGen = entryPackageGenByHash[hash] ?: 0L
+                entryGen < targetGen
+            }
             memoryCache.removeAll(removedHashes)
+            removeEntryPackageGensLocked(removedHashes)
             return removedHashes.size
         }
     }
 
     /**
+     * #5 (LauncherApps.Callback) およびパッケージ削除・更新イベント向けの同期一括パッケージ単位無効化 API。
+     */
+    fun invalidatePackages(packageNames: Collection<String>): Int {
+        val token = beginInvalidatePackages(packageNames)
+        return completeInvalidatePackagesDisk(token)
+    }
+
+    /**
      * 正常なアプリ一覧取得直後（JS 返却前）にディスク I/O なしで最新の正規アクティブ一覧を記録する。
      * - 消失アプリの進行中／待機中バッチによる書き戻しを即座に遮断し、新規追加アプリの取得も直ちに許可する。
-     * - 一覧取得中に clearAll() が走った場合は null を返して安全にスキップする。
+     * - 一覧取得中に clearAll() が走った場合や、既知の新しい一覧結果より古い snapshotChangeSeq /
+     *   snapshotQueryOrderSeq の場合、または取得開始後に最新 currentChangeSeq が進んでいた場合は
+     *   null を返して巻き戻りおよび誤った孤立キャッシュ削除を防止する。
      */
     fun recordAuthoritativeAppList(
         activeComponents: Collection<String>,
         expectedClearSeq: Long? = null,
+        snapshotChangeSeq: Long? = null,
+        snapshotQueryOrderSeq: Long? = null,
+        currentChangeSeq: Long? = null,
     ): Long? {
         val activeHashes = HashSet<String>(activeComponents.size)
         val activePackages = HashSet<String>(activeComponents.size)
@@ -1465,6 +1578,36 @@ class IconCacheCoordinator(
             if (expectedClearSeq != null && clearSeq != expectedClearSeq) {
                 return null
             }
+            if (currentChangeSeq != null && snapshotChangeSeq != null && snapshotChangeSeq < currentChangeSeq) {
+                return null
+            }
+            if (snapshotChangeSeq != null && lastAuthoritativeChangeSeq >= 0L) {
+                if (snapshotChangeSeq < lastAuthoritativeChangeSeq) {
+                    return null
+                }
+                if (
+                    snapshotChangeSeq == lastAuthoritativeChangeSeq &&
+                    snapshotQueryOrderSeq != null &&
+                    lastAuthoritativeQueryOrderSeq >= 0L &&
+                    snapshotQueryOrderSeq < lastAuthoritativeQueryOrderSeq
+                ) {
+                    return null
+                }
+            } else if (
+                snapshotQueryOrderSeq != null &&
+                lastAuthoritativeQueryOrderSeq >= 0L &&
+                snapshotQueryOrderSeq < lastAuthoritativeQueryOrderSeq
+            ) {
+                return null
+            }
+
+            if (snapshotChangeSeq != null) {
+                lastAuthoritativeChangeSeq = snapshotChangeSeq
+            }
+            if (snapshotQueryOrderSeq != null) {
+                lastAuthoritativeQueryOrderSeq = snapshotQueryOrderSeq
+            }
+
             val recordedEpoch = updateAuthoritativeListLocked(activeHashes, activePackages)
             val removedL1Hashes = diskStore.hashesNotInActiveComponentsIfLoaded(activeHashes)
             if (removedL1Hashes.isNotEmpty()) {
@@ -1476,12 +1619,14 @@ class IconCacheCoordinator(
 
     /**
      * recordAuthoritativeAppList() に対応する非同期ディスク孤立ファイル掃除。
-     * 世代（expectedActiveListEpoch / expectedClearSeq）が変化していた場合は安全にスキップする。
+     * 世代（expectedActiveListEpoch / expectedClearSeq）や changeSeq が変化していた場合は安全にスキップする。
      */
     fun pruneDiskOrphans(
         activeComponents: Collection<String>,
         expectedActiveListEpoch: Long? = null,
         expectedClearSeq: Long? = null,
+        snapshotChangeSeq: Long? = null,
+        currentChangeSeq: Long? = null,
     ): IconCachePruneResult {
         val activeHashes = HashSet<String>(activeComponents.size)
         for (comp in activeComponents) {
@@ -1493,7 +1638,8 @@ class IconCacheCoordinator(
             diskStore.ensureLoaded()
             val clearChanged = expectedClearSeq != null && clearSeq != expectedClearSeq
             val listChanged = expectedActiveListEpoch != null && activeListEpoch != expectedActiveListEpoch
-            if (clearChanged || listChanged) {
+            val changeSeqAdvanced = currentChangeSeq != null && snapshotChangeSeq != null && snapshotChangeSeq < currentChangeSeq
+            if (clearChanged || listChanged || changeSeqAdvanced) {
                 val currentStats = diskStore.stats()
                 return IconCachePruneResult(
                     prunedFiles = 0,
@@ -1505,6 +1651,7 @@ class IconCacheCoordinator(
             }
             val (removedHashes, result) = diskStore.pruneByActiveComponentHashes(activeHashes)
             memoryCache.removeAll(removedHashes)
+            removeEntryPackageGensLocked(removedHashes)
             return result
         }
     }
@@ -1542,6 +1689,7 @@ class IconCacheCoordinator(
             updateAuthoritativeListLocked(activeHashes, activePackages)
             val (removedHashes, result) = diskStore.pruneByActiveComponentHashes(activeHashes)
             memoryCache.removeAll(removedHashes)
+            removeEntryPackageGensLocked(removedHashes)
             return result
         }
     }
@@ -1557,6 +1705,8 @@ class IconCacheCoordinator(
             versionEpoch += 1L
             packageVersionCache.clear()
             packageGenerations.clear()
+            minValidPackageGenByPkgHash.clear()
+            entryPackageGenByHash.clear()
             memoryCache.evictAll()
         }
     }
@@ -1575,6 +1725,8 @@ class IconCacheCoordinator(
                 versionEpoch += 1L
                 packageVersionCache.clear()
                 packageGenerations.clear()
+                minValidPackageGenByPkgHash.clear()
+                entryPackageGenByHash.clear()
                 memoryCache.evictAll()
                 return diskStore.clearAll()
             } finally {
@@ -1590,6 +1742,8 @@ class IconCacheCoordinator(
             versionEpoch += 1L
             packageVersionCache.clear()
             packageGenerations.clear()
+            minValidPackageGenByPkgHash.clear()
+            entryPackageGenByHash.clear()
             memoryCache.evictAll()
             return diskStore.clearAll()
         }
@@ -1617,6 +1771,21 @@ class IconCacheCoordinator(
                 diskBytes = disk.totalBytes,
                 diskEntries = disk.fileCount,
             )
+        }
+    }
+
+    private fun isEntryValidForPackageGenLocked(packageHash: String, contentHash: String): Boolean {
+        val minGen = minValidPackageGenByPkgHash[packageHash] ?: 0L
+        if (minGen <= 0L) {
+            return true
+        }
+        val entryGen = entryPackageGenByHash[contentHash] ?: 0L
+        return entryGen >= minGen
+    }
+
+    private fun removeEntryPackageGensLocked(hashes: Collection<String>) {
+        for (hash in hashes) {
+            entryPackageGenByHash.remove(hash)
         }
     }
 
