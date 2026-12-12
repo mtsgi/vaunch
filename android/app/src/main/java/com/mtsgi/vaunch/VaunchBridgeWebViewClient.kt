@@ -10,12 +10,12 @@ import java.io.ByteArrayInputStream
 
 /**
  * Capacitor 8.6.2 の BridgeWebViewClient を最小拡張し、
- * アプリ同一 Origin の仮想ルート (/_vaunch_icon_/<hash32>.webp) のみ
+ * アプリ同一 Origin の仮想ルート (/_vaunch_icon_/<hash32>.webp?g=<epoch>&r=<rev>) のみ
  * ネイティブアイコンキャッシュから直接配信する。
  *
- * - scheme / host / port / userInfo / method / isForMainFrame / encodedPath を厳密検証する。
- * - /_vaunch_icon_/ 配下の不正パスやキャッシュ不在は 404 (Cache-Control: no-store) を返し、
- *   意図しないローカルファイルアクセスや Capacitor 側への誤フォールスルーを防ぐ。
+ * - scheme / host / port / userInfo / method / isForMainFrame / encodedPath / encodedQuery (g, r) を厳密検証する。
+ * - /_vaunch_icon_/ 配下の不正パス・不正世代・リビジョン不一致・キャッシュ不在は 404 (Cache-Control: no-store) を返し、
+ *   意図しないローカルファイルアクセスや古い世代画像の誤配信、Capacitor 側への誤フォールスルーを防ぐ。
  * - それ以外の全リクエスト・ライフサイクル通知 (onRenderProcessGone 等) はすべて親クラスへ委譲する。
  */
 class VaunchBridgeWebViewClient(
@@ -38,6 +38,7 @@ class VaunchBridgeWebViewClient(
             requestPort = uri.port,
             requestUserInfo = uri.userInfo,
             encodedPath = uri.encodedPath,
+            encodedQuery = uri.encodedQuery,
         )
 
         return when (matchResult) {
@@ -48,7 +49,12 @@ class VaunchBridgeWebViewClient(
                 createNotFoundResponse()
             }
             is IconRouteMatchResult.Matched -> {
-                val bytes = IconCacheManager.openVerifiedIconBytes(appContext, matchResult.hash)
+                val bytes = IconCacheManager.openVerifiedIconBytes(
+                    context = appContext,
+                    hash = matchResult.hash,
+                    expectedEpoch = matchResult.requestedEpoch,
+                    expectedRevision = matchResult.requestedRevision,
+                )
                 if (bytes != null) {
                     WebResourceResponse(
                         "image/webp",

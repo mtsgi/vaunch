@@ -47,6 +47,15 @@ class LauncherPlugin : Plugin() {
                     ),
                 )
 
+                val activeComponents = outcome.snapshot.apps.map { it.componentName }
+                // JS 返却前にディスク I/O なしで正規アクティブ一覧を即時記録し、
+                // 消失アプリの進行中／遅延取得による復活と、新規アプリの誤拒否の両方を防ぐ
+                val recordedListEpoch = IconCacheManager.recordAuthoritativeAppList(
+                    context = context,
+                    activeComponents = activeComponents,
+                    expectedClearSeq = clearSeqAtStart,
+                )
+
                 val result = JSObject().apply {
                     put("apps", appsArray)
                     put("source", outcome.source)
@@ -56,12 +65,14 @@ class LauncherPlugin : Plugin() {
 
                 // 正常なアプリ一覧取得後にのみ消失アプリの孤立ディスクキャッシュをバックグラウンド掃除する
                 // （一覧取得失敗時やクリア競合時は削除しない）
-                val activeComponents = outcome.snapshot.apps.map { it.componentName }
-                IconCacheManager.pruneForActiveComponentsAsync(
-                    context = context,
-                    activeComponents = activeComponents,
-                    expectedClearSeq = clearSeqAtStart,
-                )
+                if (recordedListEpoch != null) {
+                    IconCacheManager.pruneDiskOrphansAsync(
+                        context = context,
+                        activeComponents = activeComponents,
+                        expectedActiveListEpoch = recordedListEpoch,
+                        expectedClearSeq = clearSeqAtStart,
+                    )
+                }
             },
             onError = { e ->
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)

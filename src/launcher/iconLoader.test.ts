@@ -395,4 +395,273 @@ describe("IconLoader", () => {
 
     loader.dispose();
   });
+
+  it("prevents out-of-order response reversal between normal fetch and forceRegenerate in the same generation and preserves newer in-flight tracking in finally", async () => {
+    const calls: GetAppIconsOptions[] = [];
+    const deferreds: Deferred<GetAppIconsResult>[] = [];
+    const batchErrors: number[] = [];
+    let latestMap: IconDisplayMap = {};
+
+    const loader = new IconLoader({
+      fetchBatch: (opts) => {
+        calls.push(opts);
+        const d = createDeferred<GetAppIconsResult>();
+        deferreds.push(d);
+        return d.promise;
+      },
+      onDisplayMapChange: (next) => {
+        latestMap = next;
+      },
+      onBatchError: (_err, info) => {
+        batchErrors.push(info.requested);
+      },
+      batchDelayMs: 0,
+      maxConcurrentBatches: 2,
+    });
+
+    // 初期表示 (r=1) を確立
+    loader.setScopeTargets("home", ["com.app/.Main"], "high");
+    expect(calls).toHaveLength(1);
+    deferreds[0].resolve({
+      entries: {
+        "com.app/.Main": { status: "ok", url: "/_vaunch_icon_/hash.webp?g=1&r=1" },
+      },
+    });
+    await flushMicrotasks();
+    const initialRef = latestMap["com.app/.Main"]!;
+    expect(initialRef.url).toBe("/_vaunch_icon_/hash.webp?g=1&r=1");
+
+    // 同一世代内で通常再検証リクエスト (calls[1], normal) と強制再生成リクエスト (calls[2], forceRegenerate) が並行
+    loader.invalidateForRefresh();
+    expect(calls).toHaveLength(2);
+    expect(calls[1].forceRegenerate).toBe(false);
+
+    // 通常取得が進行中に表示中画像の読み込み失敗が発生 -> 同一世代のまま forceRegenerate が発火
+    expect(loader.reportImageError("com.app/.Main", initialRef.url, initialRef.token)).toBe(true);
+    expect(calls).toHaveLength(3);
+    expect(calls[2].forceRegenerate).toBe(true);
+
+    // ケース A: 順序逆転 — 新しい forceRegenerate (calls[2]) が先に完了し、古い通常取得 (calls[1]) が後から到着
+    deferreds[2].resolve({
+      entries: {
+        "com.app/.Main": { status: "ok", url: "/_vaunch_icon_/hash.webp?g=1&r=2" },
+      },
+    });
+    await flushMicrotasks();
+    const regenRef = latestMap["com.app/.Main"]!;
+    expect(regenRef.url).toBe("/_vaunch_icon_/hash.webp?g=1&r=2");
+
+    // 遅れて到着した古い通常取得 (calls[1]) は新しい forceRegenerate 結果を上書きしない
+    deferreds[1].resolve({
+      entries: {
+        "com.app/.Main": { status: "ok", url: "/_vaunch_icon_/hash.webp?g=1&r=1" },
+      },
+    });
+    await flushMicrotasks();
+    expect(latestMap["com.app/.Main"]).toEqual(regenRef);
+
+    // ケース B: 古い通常取得が先に完了／失敗した際、finally が別リクエスト (forceRegenerate) の in-flight 状態を削除しない
+    expect(loader.reportImageLoad("com.app/.Main", regenRef.url, regenRef.token)).toBe(true);
+    loader.invalidateForRefresh();
+    expect(calls).toHaveLength(4);
+    expect(calls[3].forceRegenerate).toBe(false);
+
+    expect(loader.reportImageError("com.app/.Main", regenRef.url, regenRef.token)).toBe(true);
+    expect(calls).toHaveLength(5);
+    expect(calls[4].forceRegenerate).toBe(true);
+
+    // 先行通常取得 (calls[3]) がエラーで先に終了しても、calls[4] の in-flight やエラー状態へ干渉しない
+    deferreds[3].reject(new Error("stale normal failure"));
+    await flushMicrotasks();
+    expect(batchErrors).toHaveLength(0);
+
+    // calls[4] がまだ in-flight の間に他スコープから再要求しても、重複リクエストを出さない
+    loader.setScopeTargets("drawer", ["com.app/.Main"], "normal");
+    expect(calls).toHaveLength(5);
+
+    // 最新の forceRegenerate (calls[4]) が完了して r=3 を反映
+    deferreds[4].resolve({
+      entries: {
+        "com.app/.Main": { status: "ok", url: "/_vaunch_icon_/hash.webp?g=1&r=3" },
+      },
+    });
+    await flushMicrotasks();
+    expect(latestMap["com.app/.Main"]?.url).toBe("/_vaunch_icon_/hash.webp?g=1&r=3");
+
+    loader.dispose();
+
+    // ケース C: 並列上限 (maxConcurrentBatches: 1) で強制再生成がキュー待機中の場合も、先行通常応答で壊れた URL を復活させない
+    const serialCalls: GetAppIconsOptions[] = [];
+    const serialDeferreds: Deferred<GetAppIconsResult>[] = [];
+    let serialMap: IconDisplayMap = {};
+    const serialLoader = new IconLoader({
+      fetchBatch: (opts) => {
+        serialCalls.push(opts);
+        const d = createDeferred<GetAppIconsResult>();
+        serialDeferreds.push(d);
+        return d.promise;
+      },
+      onDisplayMapChange: (next) => {
+        serialMap = next;
+      },
+      batchDelayMs: 0,
+      maxConcurrentBatches: 1,
+    });
+
+    serialLoader.setScopeTargets("home", ["com.a/.Main", "com.b/.Main"], "high");
+    serialDeferreds[0].resolve({
+      entries: {
+        "com.a/.Main": { status: "ok", url: "/_vaunch_icon_/a.webp?g=1&r=1" },
+        "com.b/.Main": { status: "ok", url: "/_vaunch_icon_/b.webp?g=1&r=1" },
+      },
+    });
+    await flushMicrotasks();
+    const refA = serialMap["com.a/.Main"]!;
+
+    serialLoader.invalidateForRefresh();
+    expect(serialCalls).toHaveLength(2);
+    // スロットが埋まった状態で com.a が画像エラー -> 強制再生成は pendingQueue で待機しつつ com.a の先行応答を無効化
+    expect(serialLoader.reportImageError("com.a/.Main", refA.url, refA.token)).toBe(true);
+    expect(serialMap["com.a/.Main"]).toBeUndefined();
+    expect(serialCalls).toHaveLength(2);
+
+    // 先行通常バッチが完了: com.b は更新されるが、com.a は壊れた r=1 へ戻されない
+    serialDeferreds[1].resolve({
+      entries: {
+        "com.a/.Main": { status: "ok", url: "/_vaunch_icon_/a.webp?g=1&r=1" },
+        "com.b/.Main": { status: "ok", url: "/_vaunch_icon_/b.webp?g=1&r=2" },
+      },
+    });
+    await flushMicrotasks();
+    expect(serialMap["com.b/.Main"]?.url).toBe("/_vaunch_icon_/b.webp?g=1&r=2");
+    expect(serialMap["com.a/.Main"]).toBeUndefined();
+    // finally で空きスロットに入り、強制再生成バッチが自動送出される
+    expect(serialCalls).toHaveLength(3);
+    expect(serialCalls[2]).toEqual({
+      componentNames: ["com.a/.Main"],
+      maskShape: "system",
+      forceRegenerate: true,
+    });
+
+    serialDeferreds[2].resolve({
+      entries: {
+        "com.a/.Main": { status: "ok", url: "/_vaunch_icon_/a.webp?g=1&r=3" },
+      },
+    });
+    await flushMicrotasks();
+    expect(serialMap["com.a/.Main"]?.url).toBe("/_vaunch_icon_/a.webp?g=1&r=3");
+    serialLoader.dispose();
+  });
+
+  it("handles app list update during in-flight icon fetch and prevents delayed responses from resurrecting disappeared apps", async () => {
+    const calls: GetAppIconsOptions[] = [];
+    const deferreds: Deferred<GetAppIconsResult>[] = [];
+    const batchErrors: number[] = [];
+    let latestMap: IconDisplayMap = {};
+
+    const loader = new IconLoader({
+      fetchBatch: (opts) => {
+        calls.push(opts);
+        const d = createDeferred<GetAppIconsResult>();
+        deferreds.push(d);
+        return d.promise;
+      },
+      onDisplayMapChange: (next) => {
+        latestMap = next;
+      },
+      onBatchError: (_err, info) => {
+        batchErrors.push(info.requested);
+      },
+      batchDelayMs: 0,
+      maxBatchSize: 2,
+      maxConcurrentBatches: 2,
+    });
+
+    // 先に loadedRemoved を読み込み済みにしておく
+    loader.setScopeTargets("home", ["com.loadedRemoved/.Main"], "high");
+    expect(calls).toHaveLength(1);
+    deferreds[0].resolve({
+      entries: {
+        "com.loadedRemoved/.Main": { status: "ok", url: "/_vaunch_icon_/old.webp?g=1&r=1" },
+      },
+    });
+    await flushMicrotasks();
+    expect(latestMap["com.loadedRemoved/.Main"]?.url).toBe("/_vaunch_icon_/old.webp?g=1&r=1");
+
+    // 進行中バッチ 1: [keep, removedInFlight]、進行中バッチ 2: [removedReject, removedDelayedAfterReinstall]、待機キュー: [removedQueued]
+    loader.setScopeTargets(
+      "drawer",
+      [
+        "com.keep/.Main",
+        "com.removedInFlight/.Main",
+        "com.removedReject/.Main",
+        "com.removedReinstall/.Main",
+        "com.removedQueued/.Main",
+      ],
+      "normal",
+    );
+    expect(calls).toHaveLength(3);
+    expect(calls[1].componentNames).toEqual(["com.keep/.Main", "com.removedInFlight/.Main"]);
+    expect(calls[2].componentNames).toEqual([
+      "com.removedReject/.Main",
+      "com.removedReinstall/.Main",
+    ]);
+    expect(loader.getPendingCount()).toBe(1);
+
+    // 取得進行中にアプリ一覧が更新され、com.keep/.Main のみが残存
+    loader.pruneMissingComponents(new Set(["com.keep/.Main"]));
+    expect(latestMap["com.loadedRemoved/.Main"]).toBeUndefined();
+    expect(loader.getPendingCount()).toBe(0);
+
+    // バッチ 1 の遅延レスポンスが両アプリ ok を返しても、keep のみ反映され removedInFlight は復活しない
+    deferreds[1].resolve({
+      entries: {
+        "com.keep/.Main": { status: "ok", url: "/_vaunch_icon_/keep.webp?g=1&r=2" },
+        "com.removedInFlight/.Main": { status: "ok", url: "/_vaunch_icon_/ghost.webp?g=1&r=2" },
+      },
+    });
+    await flushMicrotasks();
+    expect(latestMap["com.keep/.Main"]?.url).toBe("/_vaunch_icon_/keep.webp?g=1&r=2");
+    expect(latestMap["com.removedInFlight/.Main"]).toBeUndefined();
+
+    // 消失済みコンポーネントに対する遅延スコープ通知でも再リクエストしない
+    loader.setScopeTargets("drawer", ["com.keep/.Main", "com.removedInFlight/.Main"], "normal");
+    expect(calls).toHaveLength(3);
+
+    // 後日 com.removedReinstall/.Main が再インストールされて一覧に復帰した場合でも、
+    // 消失前の古い進行中バッチ (calls[2]) の遅延応答はリクエストID不一致で破棄され、復活させない
+    loader.pruneMissingComponents(new Set(["com.keep/.Main", "com.removedReinstall/.Main"]));
+    deferreds[2].resolve({
+      entries: {
+        "com.removedReject/.Main": { status: "ok", url: "/_vaunch_icon_/ghost2.webp?g=1&r=2" },
+        "com.removedReinstall/.Main": {
+          status: "ok",
+          url: "/_vaunch_icon_/stale_before_uninstall.webp?g=1&r=2",
+        },
+      },
+    });
+    await flushMicrotasks();
+    expect(batchErrors).toHaveLength(0);
+    expect(latestMap["com.removedReject/.Main"]).toBeUndefined();
+    expect(latestMap["com.removedReinstall/.Main"]).toBeUndefined();
+
+    // 一覧復帰後の新規要求なら正常に取得・表示される
+    loader.setScopeTargets("drawer", ["com.keep/.Main", "com.removedReinstall/.Main"], "normal");
+    expect(calls).toHaveLength(4);
+    expect(calls[3].componentNames).toEqual(["com.removedReinstall/.Main"]);
+    deferreds[3].resolve({
+      entries: {
+        "com.removedReinstall/.Main": {
+          status: "ok",
+          url: "/_vaunch_icon_/reinstalled.webp?g=1&r=5",
+        },
+      },
+    });
+    await flushMicrotasks();
+    expect(latestMap["com.removedReinstall/.Main"]?.url).toBe(
+      "/_vaunch_icon_/reinstalled.webp?g=1&r=5",
+    );
+
+    loader.dispose();
+  });
 });

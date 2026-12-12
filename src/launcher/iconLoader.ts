@@ -85,8 +85,9 @@ export const DEFAULT_ICON_MAX_TRANSIENT_RETRIES = 2;
  *
  * - スコープ別需要管理（参照カウント相当）により、複数箇所からの重複要求を排除しつつ、
  *   1 スコープ（例: ドロワー画面外退場）の解除時に他スコープ（例: ホームお気に入り・操作シート）の要求を誤キャンセルしない。
- * - 世代番号 (generation) とクリアバリア (clearingDepth) により、キャッシュ削除や手動更新と競合した
- *   古い非同期レスポンスの書き戻しを防ぎ、削除完了後は現在必要なアイコンだけを再取得する。
+ * - 世代番号 (generation)・一意なリクエストID (requestId)・クリアバリア (clearingDepth) により、
+ *   キャッシュ削除・手動更新・同一世代内の通常取得と強制再生成の競合や、一覧更新後の消失アプリ遅延応答による
+ *   書き戻し・in-flight 状態破壊を防ぎ、削除完了後は現在必要なアイコンだけを再取得する。
  * - リクエスト単位トークン (token) により、古い <img> の load / error イベントによる誤上書きを防止する。
  */
 export class IconLoader {
@@ -108,6 +109,7 @@ export class IconLoader {
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
 
   private generation = 0;
+  private nextBatchRequestId = 0;
   private nextRequestToken = 0;
   private clearingDepth = 0;
   private disposed = false;
@@ -116,7 +118,9 @@ export class IconLoader {
   private displayMap: Record<string, IconDisplayRef> = {};
   private readonly scopeDemands = new Map<IconScope, ScopeDemand>();
   private readonly pendingQueue = new Map<string, PendingItem>();
-  private readonly inFlightComponents = new Map<string, number>();
+  private readonly inFlightRequestIdByComponent = new Map<string, number>();
+  private readonly latestRequestIdByComponent = new Map<string, number>();
+  private authoritativeActiveComponents: Set<string> | null = null;
 
   private activeBatches = 0;
   private flushTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -181,7 +185,7 @@ export class IconLoader {
     const nextSet = new Set<string>();
     for (const raw of componentNames) {
       const comp = raw.trim();
-      if (comp.length > 0) {
+      if (comp.length > 0 && this.isComponentAllowed(comp)) {
         nextSet.add(comp);
       }
     }
@@ -269,7 +273,7 @@ export class IconLoader {
    * - 再生成後も失敗した場合はモノグラムへ確定し、クールダウン付きエラー状態とする。
    */
   reportImageError(componentName: string, failedUrl: string, failedToken: number): boolean {
-    if (this.disposed || this.clearingDepth > 0) {
+    if (this.disposed || this.clearingDepth > 0 || !this.isComponentAllowed(componentName)) {
       return false;
     }
     const currentDisplay = this.displayMap[componentName];
@@ -314,7 +318,8 @@ export class IconLoader {
     this.generation += 1;
     this.cancelFlushTimer();
     this.pendingQueue.clear();
-    this.inFlightComponents.clear();
+    this.inFlightRequestIdByComponent.clear();
+    this.latestRequestIdByComponent.clear();
 
     for (const record of this.records.values()) {
       record.needsRevalidation = true;
@@ -347,7 +352,8 @@ export class IconLoader {
     this.generation += 1;
     this.cancelFlushTimer();
     this.pendingQueue.clear();
-    this.inFlightComponents.clear();
+    this.inFlightRequestIdByComponent.clear();
+    this.latestRequestIdByComponent.clear();
     this.records.clear();
 
     if (Object.keys(this.displayMap).length > 0) {
@@ -388,7 +394,8 @@ export class IconLoader {
     }
 
     this.generation += 1;
-    this.inFlightComponents.clear();
+    this.inFlightRequestIdByComponent.clear();
+    this.latestRequestIdByComponent.clear();
     let displayChanged = false;
     const nextDisplay = { ...this.displayMap };
 
@@ -422,20 +429,32 @@ export class IconLoader {
   }
 
   /**
-   * 正常なアプリ一覧反映後に、一覧から消失したコンポーネントの状態を掃除する。
+   * 正常なアプリ一覧反映後に、最新の正規アクティブ一覧を記録し、
+   * 一覧から消失したコンポーネントのレコード・キュー・進行中リクエスト・表示状態・スコープ需要を掃除する。
+   * これにより、消失アプリの遅延レスポンスがキャッシュや表示状態を復活させることを防止する。
    */
   pruneMissingComponents(activeComponents: ReadonlySet<string>): void {
     if (this.disposed) {
       return;
     }
+    const activeSet = new Set<string>();
+    for (const raw of activeComponents) {
+      const comp = raw.trim();
+      if (comp.length > 0) {
+        activeSet.add(comp);
+      }
+    }
+    this.authoritativeActiveComponents = activeSet;
+
     let displayChanged = false;
     const nextDisplay = { ...this.displayMap };
 
     for (const comp of Array.from(this.records.keys())) {
-      if (!activeComponents.has(comp)) {
+      if (!activeSet.has(comp)) {
         this.records.delete(comp);
         this.pendingQueue.delete(comp);
-        this.inFlightComponents.delete(comp);
+        this.inFlightRequestIdByComponent.delete(comp);
+        this.latestRequestIdByComponent.set(comp, ++this.nextBatchRequestId);
         if (comp in nextDisplay) {
           delete nextDisplay[comp];
           displayChanged = true;
@@ -444,8 +463,33 @@ export class IconLoader {
     }
 
     for (const comp of Array.from(this.pendingQueue.keys())) {
-      if (!activeComponents.has(comp)) {
+      if (!activeSet.has(comp)) {
         this.pendingQueue.delete(comp);
+      }
+    }
+
+    for (const comp of Array.from(this.inFlightRequestIdByComponent.keys())) {
+      if (!activeSet.has(comp)) {
+        this.inFlightRequestIdByComponent.delete(comp);
+        this.latestRequestIdByComponent.set(comp, ++this.nextBatchRequestId);
+      }
+    }
+
+    for (const comp of Object.keys(nextDisplay)) {
+      if (!activeSet.has(comp)) {
+        delete nextDisplay[comp];
+        displayChanged = true;
+      }
+    }
+
+    for (const [scope, demand] of Array.from(this.scopeDemands.entries())) {
+      for (const comp of Array.from(demand.components)) {
+        if (!activeSet.has(comp)) {
+          demand.components.delete(comp);
+        }
+      }
+      if (demand.components.size === 0) {
+        this.scopeDemands.delete(scope);
       }
     }
 
@@ -471,8 +515,17 @@ export class IconLoader {
     this.generation += 1;
     this.cancelFlushTimer();
     this.pendingQueue.clear();
-    this.inFlightComponents.clear();
+    this.inFlightRequestIdByComponent.clear();
+    this.latestRequestIdByComponent.clear();
     this.scopeDemands.clear();
+    this.authoritativeActiveComponents = null;
+  }
+
+  private isComponentAllowed(componentName: string): boolean {
+    return (
+      this.authoritativeActiveComponents === null ||
+      this.authoritativeActiveComponents.has(componentName)
+    );
   }
 
   private getOrCreateRecord(componentName: string): IconRecord {
@@ -528,10 +581,12 @@ export class IconLoader {
   }
 
   private enqueueForceRegenerate(componentName: string): void {
-    if (this.inFlightComponents.get(componentName) === this.generation) {
-      // 同一世代の進行中バッチがあっても強制再生成を優先して次バッチで再送する
-      this.inFlightComponents.delete(componentName);
+    if (!this.isComponentAllowed(componentName)) {
+      return;
     }
+    // 同一世代の先行リクエスト（通常取得）を即座に陳腐化し、
+    // 並列上限により強制再生成がキュー待機している間でも古い応答で上書きされないようにする
+    this.latestRequestIdByComponent.set(componentName, ++this.nextBatchRequestId);
     this.pendingQueue.set(componentName, {
       priority: "high",
       forceRegenerate: true,
@@ -543,7 +598,10 @@ export class IconLoader {
     priority: IconPriority,
     forceRegenerate: boolean,
   ): boolean {
-    if (this.inFlightComponents.get(componentName) === this.generation) {
+    if (!this.isComponentAllowed(componentName)) {
+      return false;
+    }
+    if (!forceRegenerate && this.inFlightRequestIdByComponent.has(componentName)) {
       return false;
     }
 
@@ -679,6 +737,7 @@ export class IconLoader {
     forceRegenerate: boolean,
   ): void {
     const requestGeneration = this.generation;
+    const requestId = ++this.nextBatchRequestId;
     const requestMaskShape = this.maskShape;
     const startedAt = this.now();
     const cancelledSnapshot = this.cancelledSinceLastReport;
@@ -686,7 +745,8 @@ export class IconLoader {
 
     this.activeBatches += 1;
     for (const comp of componentNames) {
-      this.inFlightComponents.set(comp, requestGeneration);
+      this.inFlightRequestIdByComponent.set(comp, requestId);
+      this.latestRequestIdByComponent.set(comp, requestId);
       const record = this.getOrCreateRecord(comp);
       if (record.status === "idle" || record.status === "error") {
         record.status = "loading";
@@ -726,6 +786,7 @@ export class IconLoader {
         this.applyBatchEntries(
           componentNames,
           result.entries ?? {},
+          requestId,
           priority,
           forceRegenerate,
           cancelledSnapshot,
@@ -742,24 +803,34 @@ export class IconLoader {
 
         if (isCurrent) {
           const retryAt = this.now() + this.retryCooldownMs;
+          let appliedErrorCount = 0;
           for (const comp of componentNames) {
+            if (
+              this.latestRequestIdByComponent.get(comp) !== requestId ||
+              !this.isComponentAllowed(comp)
+            ) {
+              continue;
+            }
+            appliedErrorCount += 1;
             const record = this.getOrCreateRecord(comp);
             record.needsRevalidation = false;
             record.retryCount += 1;
             record.nextRetryAt = retryAt;
             record.status = record.url ? "loaded" : "error";
           }
-          this.onBatchError?.(error, {
-            requested: componentNames.length,
-            elapsedMs,
-          });
+          if (appliedErrorCount > 0) {
+            this.onBatchError?.(error, {
+              requested: appliedErrorCount,
+              elapsedMs,
+            });
+          }
         }
       })
       .finally(() => {
         this.activeBatches = Math.max(0, this.activeBatches - 1);
         for (const comp of componentNames) {
-          if (this.inFlightComponents.get(comp) === requestGeneration) {
-            this.inFlightComponents.delete(comp);
+          if (this.inFlightRequestIdByComponent.get(comp) === requestId) {
+            this.inFlightRequestIdByComponent.delete(comp);
           }
         }
         if (!this.disposed && this.clearingDepth === 0 && this.pendingQueue.size > 0) {
@@ -771,6 +842,7 @@ export class IconLoader {
   private applyBatchEntries(
     componentNames: string[],
     entries: Record<string, AppIconEntry>,
+    requestId: number,
     priority: IconPriority,
     forceRegenerate: boolean,
     cancelledQueued: number,
@@ -787,6 +859,16 @@ export class IconLoader {
     const currentNow = this.now();
 
     for (const comp of componentNames) {
+      // 同一世代内で後続リクエスト（強制再生成等）に追い抜かれた応答や、
+      // 一覧更新で消失したアプリの遅延応答は一切書き戻さず破棄する
+      if (
+        this.latestRequestIdByComponent.get(comp) !== requestId ||
+        !this.isComponentAllowed(comp)
+      ) {
+        stale += 1;
+        continue;
+      }
+
       const entry = entries[comp];
       const record = this.getOrCreateRecord(comp);
       record.needsRevalidation = false;
@@ -829,7 +911,7 @@ export class IconLoader {
         if (!record.url) {
           record.status = "idle";
         }
-        if (this.getEffectivePriority(comp) !== null) {
+        if (this.getEffectivePriority(comp) !== null && this.isComponentAllowed(comp)) {
           staleRequeue.push(comp);
         }
         continue;
@@ -891,13 +973,24 @@ export class IconLoader {
     });
 
     if (staleRequeue.length > 0 && this.clearingDepth === 0) {
+      let requeuedAny = false;
       for (const comp of staleRequeue) {
+        if (!this.isComponentAllowed(comp)) {
+          continue;
+        }
+        const existingPending = this.pendingQueue.get(comp);
+        if (existingPending?.forceRegenerate) {
+          continue;
+        }
         const effPriority = this.getEffectivePriority(comp);
         if (effPriority !== null) {
           this.pendingQueue.set(comp, { priority: effPriority, forceRegenerate: false });
+          requeuedAny = true;
         }
       }
-      this.scheduleFlush();
+      if (requeuedAny) {
+        this.scheduleFlush();
+      }
     }
   }
 

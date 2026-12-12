@@ -97,11 +97,19 @@ object IconCacheManager {
             .take(MAX_BATCH_SIZE)
             .toList()
 
+        // ワーカーキューへ投入する「受付時点」の世代スナップショットをバッチ全体で共有する
+        val coordinator = getCoordinator(appContext)
+        val batchSnapshot = coordinator.captureBatchSnapshot(targets)
+
         workerPool.execute {
             val startedAt = SystemClock.elapsedRealtime()
             try {
-                val coordinator = getCoordinator(appContext)
-                val results = LinkedHashMap<String, IconResolveResult>(targets.size)
+                val results = coordinator.resolveBatch(
+                    componentNames = targets,
+                    maskShape = maskShape,
+                    forceRegenerate = forceRegenerate,
+                    batchSnapshot = batchSnapshot,
+                )
                 var memHits = 0
                 var diskHits = 0
                 var rendered = 0
@@ -110,13 +118,7 @@ object IconCacheManager {
                 var errors = 0
                 var stale = 0
 
-                for (componentName in targets) {
-                    val outcome = coordinator.resolveComponent(
-                        componentName = componentName,
-                        maskShape = maskShape,
-                        forceRegenerate = forceRegenerate,
-                    )
-                    results[componentName] = outcome
+                for (outcome in results.values) {
                     when (outcome.status) {
                         IconResolveStatus.OK -> when (outcome.source) {
                             IconResolveSource.MEMORY_HIT -> memHits += 1
@@ -153,11 +155,20 @@ object IconCacheManager {
     }
 
     /**
-     * WebView IO スレッドから直接呼び出し、検証済みの WebP バイト列を返す。
+     * WebView IO スレッドから直接呼び出し、URL 内の g (epoch) と r (revision) が一致する検証済み WebP を返す。
      */
-    fun openVerifiedIconBytes(context: Context, hash: String): ByteArray? {
+    fun openVerifiedIconBytes(
+        context: Context,
+        hash: String,
+        expectedEpoch: Long,
+        expectedRevision: Long,
+    ): ByteArray? {
         return try {
-            getCoordinator(context).openVerifiedIconBytes(hash)
+            getCoordinator(context).openVerifiedIconBytes(
+                hash = hash,
+                expectedEpoch = expectedEpoch,
+                expectedRevision = expectedRevision,
+            )
         } catch (_: Exception) {
             null
         }
@@ -196,19 +207,35 @@ object IconCacheManager {
     }
 
     /**
-     * 正常な getApps() 完了後にのみ呼び出し、一覧から消失したアプリの孤立ディスクキャッシュを安全に掃除する。
+     * 正常な getApps() 完了直後（JS 返却前）にディスク I/O なしで最新の正規アクティブ一覧を記録する。
      */
-    fun pruneForActiveComponentsAsync(
+    fun recordAuthoritativeAppList(
         context: Context,
         activeComponents: List<String>,
+        expectedClearSeq: Long,
+    ): Long? {
+        return getCoordinator(context).recordAuthoritativeAppList(
+            activeComponents = activeComponents,
+            expectedClearSeq = expectedClearSeq,
+        )
+    }
+
+    /**
+     * 正常な getApps() 完了後にのみ呼び出し、一覧から消失したアプリの孤立ディスクキャッシュを安全に掃除する。
+     */
+    fun pruneDiskOrphansAsync(
+        context: Context,
+        activeComponents: List<String>,
+        expectedActiveListEpoch: Long,
         expectedClearSeq: Long,
     ) {
         val appContext = context.applicationContext
         workerPool.execute {
             val startedAt = SystemClock.elapsedRealtime()
             try {
-                val result = getCoordinator(appContext).pruneForActiveComponents(
+                val result = getCoordinator(appContext).pruneDiskOrphans(
                     activeComponents = activeComponents,
+                    expectedActiveListEpoch = expectedActiveListEpoch,
                     expectedClearSeq = expectedClearSeq,
                 )
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
@@ -240,13 +267,21 @@ object IconCacheManager {
         onError: (Exception) -> Unit,
     ) {
         val appContext = context.applicationContext
-        workerPool.execute {
-            try {
-                val result = getCoordinator(appContext).clearAll()
-                onSuccess(result)
-            } catch (e: Exception) {
-                onError(e)
+        val coordinator = getCoordinator(appContext)
+        // キュー待機中および処理中バッチをディスク I/O なしで即座に STALE 化する
+        coordinator.beginClear()
+        try {
+            workerPool.execute {
+                try {
+                    val result = coordinator.completeClear()
+                    onSuccess(result)
+                } catch (e: Exception) {
+                    onError(e)
+                }
             }
+        } catch (e: Exception) {
+            coordinator.abortBeginClear()
+            onError(e)
         }
     }
 

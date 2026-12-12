@@ -52,18 +52,39 @@ class IconCacheCoreTest {
         return bytes
     }
 
-    private fun extractHashFromUrl(url: String?): String {
+    private data class ParsedIconUrl(
+        val hash: String,
+        val epoch: Long,
+        val revision: Long,
+        val path: String,
+        val query: String,
+    )
+
+    private fun parseIconUrl(url: String?): ParsedIconUrl {
         assertNotNull("Expected non-null icon URL", url)
-        val path = url!!.substringBefore('?')
+        val raw = url!!
+        val path = raw.substringBefore('?')
+        val query = raw.substringAfter('?', "")
         assertTrue(path.startsWith(IconCacheKeyBuilder.VIRTUAL_ROUTE_PREFIX))
         assertTrue(path.endsWith(IconCacheKeyBuilder.FILE_EXTENSION))
-        return path
+        val hash = path
             .removePrefix(IconCacheKeyBuilder.VIRTUAL_ROUTE_PREFIX)
             .removeSuffix(IconCacheKeyBuilder.FILE_EXTENSION)
+        val match = Regex("^g=([1-9][0-9]{0,18})&r=([1-9][0-9]{0,18})$").matchEntire(query)
+        assertNotNull("Expected valid g/r query in $raw", match)
+        return ParsedIconUrl(
+            hash = hash,
+            epoch = match!!.groupValues[1].toLong(),
+            revision = match.groupValues[2].toLong(),
+            path = path,
+            query = query,
+        )
     }
 
+    private fun extractHashFromUrl(url: String?): String = parseIconUrl(url).hash
+
     @Test
-    fun routeMatcher_strictlyValidatesSchemeHostPortUserInfoMethodMainFrameAndPath() {
+    fun routeMatcher_strictlyValidatesSchemeHostPortUserInfoMethodMainFramePathAndQuery() {
         val origin = IconRouteMatcher.parseOrigin("https://localhost")
         assertNotNull(origin)
         assertEquals("https", origin!!.scheme)
@@ -77,6 +98,7 @@ class IconCacheCoreTest {
             IconMaskShape.SYSTEM,
         )
         val validPath = "/_vaunch_icon_/$validHash.webp"
+        val validQuery = "g=2&r=5"
 
         // 正常ルート
         val matched = IconRouteMatcher.match(
@@ -88,44 +110,45 @@ class IconCacheCoreTest {
             requestPort = -1,
             requestUserInfo = null,
             encodedPath = validPath,
+            encodedQuery = validQuery,
         )
-        assertEquals(IconRouteMatchResult.Matched(validHash), matched)
+        assertEquals(IconRouteMatchResult.Matched(validHash, 2L, 5L), matched)
 
         // 明示 443 ポートも同一 Origin として許可
         assertEquals(
-            IconRouteMatchResult.Matched(validHash),
-            IconRouteMatcher.match(origin, "GET", false, "https", "localhost", 443, null, validPath),
+            IconRouteMatchResult.Matched(validHash, 2L, 5L),
+            IconRouteMatcher.match(origin, "GET", false, "https", "localhost", 443, null, validPath, validQuery),
         )
 
         // 異なる scheme / host / port / userInfo は独自ルートとして扱わない
         assertEquals(
             IconRouteMatchResult.NotIconRoute,
-            IconRouteMatcher.match(origin, "GET", false, "http", "localhost", -1, null, validPath),
+            IconRouteMatcher.match(origin, "GET", false, "http", "localhost", -1, null, validPath, validQuery),
         )
         assertEquals(
             IconRouteMatchResult.NotIconRoute,
-            IconRouteMatcher.match(origin, "GET", false, "https", "evil.example", -1, null, validPath),
+            IconRouteMatcher.match(origin, "GET", false, "https", "evil.example", -1, null, validPath, validQuery),
         )
         assertEquals(
             IconRouteMatchResult.NotIconRoute,
-            IconRouteMatcher.match(origin, "GET", false, "https", "localhost", 8443, null, validPath),
+            IconRouteMatcher.match(origin, "GET", false, "https", "localhost", 8443, null, validPath, validQuery),
         )
         assertEquals(
             IconRouteMatchResult.NotIconRoute,
-            IconRouteMatcher.match(origin, "GET", false, "https", "localhost", -1, "user", validPath),
+            IconRouteMatcher.match(origin, "GET", false, "https", "localhost", -1, "user", validPath, validQuery),
         )
 
         // 通常アセットは Capacitor 標準処理へ委譲
         assertEquals(
             IconRouteMatchResult.NotIconRoute,
-            IconRouteMatcher.match(origin, "GET", false, "https", "localhost", -1, null, "/assets/index.js"),
+            IconRouteMatcher.match(origin, "GET", false, "https", "localhost", -1, null, "/assets/index.js", null),
         )
         assertEquals(
             IconRouteMatchResult.NotIconRoute,
-            IconRouteMatcher.match(origin, "GET", true, "https", "localhost", -1, null, "/"),
+            IconRouteMatcher.match(origin, "GET", true, "https", "localhost", -1, null, "/", null),
         )
 
-        // /_vaunch_icon_/ 配下の不正リクエスト（パストラバーサル・大文字・拡張子偽装・POST・メインフレーム）は遮断
+        // /_vaunch_icon_/ 配下の不正リクエスト（パストラバーサル・大文字・拡張子偽装・POST・メインフレーム・不正クエリ）は遮断
         val invalidPaths = listOf(
             "/_vaunch_icon_/../index.html",
             "/_vaunch_icon_/%2e%2e/index.html",
@@ -140,16 +163,36 @@ class IconCacheCoreTest {
             assertEquals(
                 "Expected InvalidIconRoute for $badPath",
                 IconRouteMatchResult.InvalidIconRoute,
-                IconRouteMatcher.match(origin, "GET", false, "https", "localhost", -1, null, badPath),
+                IconRouteMatcher.match(origin, "GET", false, "https", "localhost", -1, null, badPath, validQuery),
+            )
+        }
+        val invalidQueries = listOf<String?>(
+            null,
+            "",
+            "g=1",
+            "r=1",
+            "g=0&r=1",
+            "g=1&r=0",
+            "g=-1&r=1",
+            "r=1&g=1",
+            "g=1&r=1&extra=1",
+            "g=abc&r=1",
+            "g=99999999999999999999&r=1",
+        )
+        for (badQuery in invalidQueries) {
+            assertEquals(
+                "Expected InvalidIconRoute for query=$badQuery",
+                IconRouteMatchResult.InvalidIconRoute,
+                IconRouteMatcher.match(origin, "GET", false, "https", "localhost", -1, null, validPath, badQuery),
             )
         }
         assertEquals(
             IconRouteMatchResult.InvalidIconRoute,
-            IconRouteMatcher.match(origin, "POST", false, "https", "localhost", -1, null, validPath),
+            IconRouteMatcher.match(origin, "POST", false, "https", "localhost", -1, null, validPath, validQuery),
         )
         assertEquals(
             IconRouteMatchResult.InvalidIconRoute,
-            IconRouteMatcher.match(origin, "GET", true, "https", "localhost", -1, null, validPath),
+            IconRouteMatcher.match(origin, "GET", true, "https", "localhost", -1, null, validPath, validQuery),
         )
     }
 
@@ -213,9 +256,9 @@ class IconCacheCoreTest {
             val fresh = coordinator.resolveComponent("com.example.a/.Main")
             assertEquals(IconResolveStatus.OK, fresh.status)
             assertEquals(IconResolveSource.RENDERED, fresh.source)
-            assertTrue(fresh.url!!.contains("?g=2&r="))
-            val hash = extractHashFromUrl(fresh.url)
-            assertNotNull(coordinator.openVerifiedIconBytes(hash))
+            val parsedFresh = parseIconUrl(fresh.url)
+            assertEquals(2L, parsedFresh.epoch)
+            assertNotNull(coordinator.openVerifiedIconBytes(parsedFresh.hash, parsedFresh.epoch, parsedFresh.revision))
         } finally {
             executor.shutdownNow()
         }
@@ -305,8 +348,8 @@ class IconCacheCoreTest {
         val first = coordinator.resolveComponent("com.example.same/.Main", forceRegenerate = false)
         assertEquals(IconResolveStatus.OK, first.status)
         assertEquals(IconResolveSource.RENDERED, first.source)
-        val hash1 = extractHashFromUrl(first.url)
-        val bytes1 = coordinator.openVerifiedIconBytes(hash1)
+        val parsed1 = parseIconUrl(first.url)
+        val bytes1 = coordinator.openVerifiedIconBytes(parsed1.hash, parsed1.epoch, parsed1.revision)
         assertNotNull(bytes1)
 
         // 通常解決は L1 ヒットで同一 URL
@@ -318,11 +361,14 @@ class IconCacheCoreTest {
         val forced = coordinator.resolveComponent("com.example.same/.Main", forceRegenerate = true)
         assertEquals(IconResolveStatus.OK, forced.status)
         assertEquals(IconResolveSource.RENDERED, forced.source)
-        assertEquals(hash1, extractHashFromUrl(forced.url))
+        val parsed2 = parseIconUrl(forced.url)
+        assertEquals(parsed1.hash, parsed2.hash)
         assertNotEquals("Forced regeneration must produce a distinct cache-busting URL", first.url, forced.url)
         assertEquals(2, renderSeq.get())
 
-        val bytes2 = coordinator.openVerifiedIconBytes(hash1)
+        // 旧リビジョン URL では配信拒否され、新リビジョン URL のみ新しいバイト列を配信する
+        assertNull(coordinator.openVerifiedIconBytes(parsed1.hash, parsed1.epoch, parsed1.revision))
+        val bytes2 = coordinator.openVerifiedIconBytes(parsed2.hash, parsed2.epoch, parsed2.revision)
         assertNotNull(bytes2)
         assertNotEquals(bytes1!!.size, bytes2!!.size)
     }
@@ -365,26 +411,33 @@ class IconCacheCoreTest {
         val hash = IconCacheKeyBuilder.computeContentHash("com.example.fail/.Main", 1L, 1000L, IconMaskShape.SYSTEM)
         assertFalse(File(dir, "$hash.webp").exists())
         assertTrue(dir.listFiles()?.none { it.name.startsWith(".tmp-") } == true)
-        assertNull(coordinator.openVerifiedIconBytes(hash))
+        assertNull(coordinator.openVerifiedIconBytes(hash, 1L, 1L))
 
         // 2. 正常書込後に強制再生成でリネーム失敗しても、既存完成ファイルを直接上書き・破壊しない
         shouldFailRename.set(false)
         val ok = coordinator.resolveComponent("com.example.fail/.Main")
         assertEquals(IconResolveStatus.OK, ok.status)
-        assertArrayEquals(initialBytes, coordinator.openVerifiedIconBytes(hash))
+        val parsedOk = parseIconUrl(ok.url)
+        assertArrayEquals(
+            initialBytes,
+            coordinator.openVerifiedIconBytes(parsedOk.hash, parsedOk.epoch, parsedOk.revision),
+        )
 
         renderPhase.set(2)
         shouldFailRename.set(true)
         val failedOverwrite = coordinator.resolveComponent("com.example.fail/.Main", forceRegenerate = true)
         assertEquals(IconResolveStatus.ERROR, failedOverwrite.status)
         // 元の完成ファイルは破壊されていない
-        assertArrayEquals(initialBytes, coordinator.openVerifiedIconBytes(hash))
+        assertArrayEquals(
+            initialBytes,
+            coordinator.openVerifiedIconBytes(parsedOk.hash, parsedOk.epoch, parsedOk.revision),
+        )
         assertTrue(dir.listFiles()?.none { it.name.startsWith(".tmp-") } == true)
 
         // 3. ディスク上のファイルが外部要因で途中切断・破損された場合、配信時に検知して null を返し掃除する
         coordinator.evictAllMemory()
         File(dir, "$hash.webp").writeBytes(byteArrayOf(0x52, 0x49, 0x46, 0x46, 0x50, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x01))
-        assertNull(coordinator.openVerifiedIconBytes(hash))
+        assertNull(coordinator.openVerifiedIconBytes(parsedOk.hash, parsedOk.epoch, parsedOk.revision))
         assertFalse(File(dir, "$hash.webp").exists())
         assertEquals(0, coordinator.stats().diskEntries)
     }
@@ -417,7 +470,12 @@ class IconCacheCoreTest {
         assertTrue(diskStore.globalCacheEpoch >= 2L)
         assertFalse(File(dir, ".tmp-leftover-1.part").exists())
         assertFalse(File(dir, "unexpected.dat").exists())
-        assertArrayEquals(validBytes, coordinator.openVerifiedIconBytes(validHash))
+        val recoveredEntry = diskStore.getEntry(validHash)
+        assertNotNull(recoveredEntry)
+        assertArrayEquals(
+            validBytes,
+            coordinator.openVerifiedIconBytes(validHash, diskStore.globalCacheEpoch, recoveredEntry!!.entryRevision),
+        )
 
         // その後、正常なアプリ一覧の孤立掃除で出所不明の復旧エントリが安全に整理される
         val pruned = coordinator.pruneForActiveComponents(listOf("com.example.other/.Main"))
@@ -476,10 +534,10 @@ class IconCacheCoreTest {
         val keepV2 = session2.resolveComponent("com.example.keep/.Main")
         assertEquals(IconResolveStatus.OK, keepV2.status)
         assertEquals(IconResolveSource.RENDERED, keepV2.source)
-        val keepV2Hash = extractHashFromUrl(keepV2.url)
-        assertNotEquals(keepV1Hash, keepV2Hash)
+        val parsedKeepV2 = parseIconUrl(keepV2.url)
+        assertNotEquals(keepV1Hash, parsedKeepV2.hash)
         assertFalse("Old version file should be replaced on update", File(dir, "$keepV1Hash.webp").exists())
-        assertTrue(File(dir, "$keepV2Hash.webp").exists())
+        assertTrue(File(dir, "${parsedKeepV2.hash}.webp").exists())
 
         // 正常な getApps() 後の孤立掃除でアンインストール済みアプリ remove のディスクキャッシュが削除される
         val pruneResult = session2.pruneForActiveComponents(listOf("com.example.keep/.Main"))
@@ -498,10 +556,18 @@ class IconCacheCoreTest {
             requestHost = "localhost",
             requestPort = -1,
             requestUserInfo = null,
-            encodedPath = keepV2.url!!.substringBefore('?'),
+            encodedPath = parsedKeepV2.path,
+            encodedQuery = parsedKeepV2.query,
         )
-        assertEquals(IconRouteMatchResult.Matched(keepV2Hash), matchedAfterRecovery)
-        val servedBytes = session2.openVerifiedIconBytes(keepV2Hash)
+        assertEquals(
+            IconRouteMatchResult.Matched(parsedKeepV2.hash, parsedKeepV2.epoch, parsedKeepV2.revision),
+            matchedAfterRecovery,
+        )
+        val servedBytes = session2.openVerifiedIconBytes(
+            parsedKeepV2.hash,
+            parsedKeepV2.epoch,
+            parsedKeepV2.revision,
+        )
         assertNotNull(servedBytes)
         assertTrue(WebpValidator.isValidWebp(servedBytes))
     }
@@ -540,8 +606,10 @@ class IconCacheCoreTest {
         assertTrue("Expected disk entries <= 4 after sweep, got ${stats.diskEntries}", stats.diskEntries <= 4)
         assertTrue("Expected memory cache bounded <= 300 bytes, got ${stats.memoryBytes}", stats.memoryBytes <= 300L)
         // 最も古い app1 は追い出され、最新の app6 は残る
-        assertNull(coordinator.openVerifiedIconBytes(extractHashFromUrl(urls.first())))
-        assertNotNull(coordinator.openVerifiedIconBytes(extractHashFromUrl(urls.last())))
+        val oldest = parseIconUrl(urls.first())
+        val newest = parseIconUrl(urls.last())
+        assertNull(coordinator.openVerifiedIconBytes(oldest.hash, oldest.epoch, oldest.revision))
+        assertNotNull(coordinator.openVerifiedIconBytes(newest.hash, newest.epoch, newest.revision))
     }
 
     @Test
@@ -593,11 +661,11 @@ class IconCacheCoreTest {
             // clearSeq 変化時は古い getApps 由来の prune が安全にスキップされる
             val seqBeforeClear = coordinator.currentClearSeq()
             coordinator.clearAll()
-            val kept = coordinator.resolveComponent("com.example.newapp/.Main")
+            val kept = coordinator.resolveComponent("com.example.remaining/.Main")
             assertEquals(IconResolveStatus.OK, kept.status)
 
             val skipped = coordinator.pruneForActiveComponents(
-                activeComponents = listOf("com.example.remaining/.Main"),
+                activeComponents = emptyList(),
                 expectedClearSeq = seqBeforeClear,
             )
             assertTrue(skipped.skippedDueToEpochChange)
@@ -605,5 +673,343 @@ class IconCacheCoreTest {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun resolveBatch_clearAllMidBatch_marksAllItemsStaleWithoutRenderingRemainingOrResurrectingCache() {
+        val dir = tempFolder.newFolder("mid_batch_clear")
+        val diskStore = IconDiskCacheStore(directory = dir)
+        val memCache = ByteArrayLruCache(maxSizeBytes = 1024 * 1024)
+        val firstEntered = CountDownLatch(1)
+        val allowFirstFinish = CountDownLatch(1)
+        val renderedComponents = mutableListOf<String>()
+
+        val coordinator = IconCacheCoordinator(
+            diskStore = diskStore,
+            memoryCache = memCache,
+            versionProvider = { PackageVersionLookup.Found(PackageVersionStamp(1L, 1000L)) },
+            iconRenderer = { comp, _ ->
+                synchronized(renderedComponents) {
+                    renderedComponents.add(comp)
+                }
+                if (comp == "com.example.one/.Main") {
+                    firstEntered.countDown()
+                    assertTrue(allowFirstFinish.await(5, TimeUnit.SECONDS))
+                }
+                IconRenderOutcome.Success(createValidWebpBytes(96))
+            },
+        )
+
+        val targets = listOf(
+            "com.example.one/.Main",
+            "com.example.two/.Main",
+            "com.example.three/.Main",
+        )
+        val batchSnapshot = coordinator.captureBatchSnapshot(targets)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val batchResultRef = AtomicReference<Map<String, IconResolveResult>>()
+            val done = CountDownLatch(1)
+            executor.execute {
+                try {
+                    batchResultRef.set(
+                        coordinator.resolveBatch(
+                            componentNames = targets,
+                            batchSnapshot = batchSnapshot,
+                        ),
+                    )
+                } finally {
+                    done.countDown()
+                }
+            }
+
+            assertTrue(firstEntered.await(5, TimeUnit.SECONDS))
+            // 1 件目の描画中に clearAll() を実行
+            val cleared = coordinator.clearAll()
+            assertEquals(2L, cleared.newEpoch)
+
+            allowFirstFinish.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+
+            val results = batchResultRef.get()
+            assertEquals(3, results.size)
+            for (comp in targets) {
+                assertEquals("Expected STALE for $comp", IconResolveStatus.STALE, results[comp]?.status)
+                assertNull(results[comp]?.url)
+            }
+            // 2 件目・3 件目はバッチ世代不一致で即時打ち切られ、レンダリング自体も呼ばれない
+            synchronized(renderedComponents) {
+                assertEquals(listOf("com.example.one/.Main"), renderedComponents)
+            }
+            val stats = coordinator.stats()
+            assertEquals(0, stats.memoryEntries)
+            assertEquals(0, stats.diskEntries)
+            assertTrue(dir.listFiles()?.none { it.name.endsWith(".webp") || it.name.startsWith(".tmp-") } == true)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun resolveBatch_clearWhileQueuedInWorkerPool_marksEntireQueuedBatchStaleWithZeroRenders() {
+        val dir = tempFolder.newFolder("queued_batch_clear")
+        val diskStore = IconDiskCacheStore(directory = dir)
+        val memCache = ByteArrayLruCache(maxSizeBytes = 1024 * 1024)
+        val blockerEntered = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val queuedRenderCount = AtomicInteger(0)
+
+        val coordinator = IconCacheCoordinator(
+            diskStore = diskStore,
+            memoryCache = memCache,
+            versionProvider = { PackageVersionLookup.Found(PackageVersionStamp(1L, 1000L)) },
+            iconRenderer = { comp, _ ->
+                if (comp == "com.example.blocker/.Main") {
+                    blockerEntered.countDown()
+                    assertTrue(releaseBlocker.await(5, TimeUnit.SECONDS))
+                } else {
+                    queuedRenderCount.incrementAndGet()
+                }
+                IconRenderOutcome.Success(createValidWebpBytes(96))
+            },
+        )
+
+        // 1 スレッドプールで先行バッチが占有中、後続バッチをキュー待機させた状態でクリアを実行する
+        val singleWorker = Executors.newSingleThreadExecutor()
+        try {
+            val blockerTargets = listOf("com.example.blocker/.Main")
+            val blockerSnapshot = coordinator.captureBatchSnapshot(blockerTargets)
+            val blockerDone = CountDownLatch(1)
+            val blockerResultRef = AtomicReference<Map<String, IconResolveResult>>()
+            singleWorker.execute {
+                try {
+                    blockerResultRef.set(coordinator.resolveBatch(blockerTargets, batchSnapshot = blockerSnapshot))
+                } finally {
+                    blockerDone.countDown()
+                }
+            }
+            assertTrue(blockerEntered.await(5, TimeUnit.SECONDS))
+
+            // 受付時点で世代スナップショットを取得してキュー待機に入るバッチ
+            val queuedTargets = listOf("com.example.queued1/.Main", "com.example.queued2/.Main")
+            val queuedSnapshot = coordinator.captureBatchSnapshot(queuedTargets)
+            val queuedDone = CountDownLatch(1)
+            val queuedResultRef = AtomicReference<Map<String, IconResolveResult>>()
+            singleWorker.execute {
+                try {
+                    queuedResultRef.set(coordinator.resolveBatch(queuedTargets, batchSnapshot = queuedSnapshot))
+                } finally {
+                    queuedDone.countDown()
+                }
+            }
+
+            // IconCacheManager.clearAllAsync と同様に、受付時点で beginClear() し、ワーカーへ completeClear() を投入する
+            coordinator.beginClear()
+            val clearDone = CountDownLatch(1)
+            val clearResultRef = AtomicReference<IconCacheClearResult>()
+            singleWorker.execute {
+                try {
+                    clearResultRef.set(coordinator.completeClear())
+                } finally {
+                    clearDone.countDown()
+                }
+            }
+
+            // 先行ブロッカーを解放すると、待機中バッチも完全 STALE 化され、その後に completeClear が完了する
+            releaseBlocker.countDown()
+            assertTrue(blockerDone.await(5, TimeUnit.SECONDS))
+            assertTrue(queuedDone.await(5, TimeUnit.SECONDS))
+            assertTrue(clearDone.await(5, TimeUnit.SECONDS))
+
+            assertEquals(IconResolveStatus.STALE, blockerResultRef.get()["com.example.blocker/.Main"]?.status)
+            for (comp in queuedTargets) {
+                assertEquals(IconResolveStatus.STALE, queuedResultRef.get()[comp]?.status)
+            }
+            assertEquals("Queued batch must not render any icons after clear", 0, queuedRenderCount.get())
+            assertEquals(2L, clearResultRef.get().newEpoch)
+            assertEquals(0, coordinator.stats().memoryEntries)
+            assertEquals(0, coordinator.stats().diskEntries)
+        } finally {
+            singleWorker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun appListUpdateDuringBatchAndDelayedDisappearedApp_preventsResurrectionAndBlocksDelivery() {
+        val dir = tempFolder.newFolder("list_update_race")
+        val diskStore = IconDiskCacheStore(directory = dir)
+        val memCache = ByteArrayLruCache(maxSizeBytes = 1024 * 1024)
+        val removedRenderEntered = CountDownLatch(1)
+        val allowRemovedRenderFinish = CountDownLatch(1)
+        val currentVersion = AtomicLong(1L)
+
+        val coordinator = IconCacheCoordinator(
+            diskStore = diskStore,
+            memoryCache = memCache,
+            versionProvider = {
+                PackageVersionLookup.Found(PackageVersionStamp(currentVersion.get(), currentVersion.get() * 1000L))
+            },
+            iconRenderer = { comp, _ ->
+                if (comp == "com.example.removed/.Main" && currentVersion.get() == 1L) {
+                    removedRenderEntered.countDown()
+                    assertTrue(allowRemovedRenderFinish.await(5, TimeUnit.SECONDS))
+                }
+                IconRenderOutcome.Success(createValidWebpBytes(80 + currentVersion.get().toInt() * 16, tag = currentVersion.get().toByte()))
+            },
+        )
+
+        // 初期状態: keep と existingRemoved の 2 アプリが存在し、existingRemoved はキャッシュ済み
+        coordinator.recordAuthoritativeAppList(
+            listOf("com.example.keep/.Main", "com.example.removed/.Main", "com.example.existingRemoved/.Main"),
+        )
+        val existingRemovedRes = coordinator.resolveComponent("com.example.existingRemoved/.Main")
+        assertEquals(IconResolveStatus.OK, existingRemovedRes.status)
+        val parsedExistingRemoved = parseIconUrl(existingRemovedRes.url)
+
+        // アプリ一覧更新と同時に [removed, keep] のバッチ取得が走る
+        val batchTargets = listOf("com.example.removed/.Main", "com.example.keep/.Main")
+        val batchSnapshot = coordinator.captureBatchSnapshot(batchTargets)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val batchResultRef = AtomicReference<Map<String, IconResolveResult>>()
+            val done = CountDownLatch(1)
+            executor.execute {
+                try {
+                    batchResultRef.set(coordinator.resolveBatch(batchTargets, batchSnapshot = batchSnapshot))
+                } finally {
+                    done.countDown()
+                }
+            }
+
+            assertTrue(removedRenderEntered.await(5, TimeUnit.SECONDS))
+
+            // 取得途中でアプリ一覧更新が完了し、removed と existingRemoved が消失（ディスク掃除はまだ非同期実行前）
+            val recordedEpoch = coordinator.recordAuthoritativeAppList(listOf("com.example.keep/.Main"))
+            assertNotNull(recordedEpoch)
+
+            // 非同期ディスク掃除の完了前であっても、消失済み existingRemoved の配信要求は即座に拒否される
+            assertNull(
+                coordinator.openVerifiedIconBytes(
+                    parsedExistingRemoved.hash,
+                    parsedExistingRemoved.epoch,
+                    parsedExistingRemoved.revision,
+                ),
+            )
+
+            // 非同期ディスク孤立掃除を実行
+            val pruned = coordinator.pruneDiskOrphans(
+                activeComponents = listOf("com.example.keep/.Main"),
+                expectedActiveListEpoch = recordedEpoch,
+            )
+            assertEquals(1, pruned.prunedFiles)
+            assertFalse(File(dir, "${parsedExistingRemoved.hash}.webp").exists())
+
+            // 進行中バッチを再開: removed は STALE として破棄され、一覧に残る keep のみ正常に解決される
+            allowRemovedRenderFinish.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+
+            val batchResults = batchResultRef.get()
+            assertEquals(IconResolveStatus.STALE, batchResults["com.example.removed/.Main"]?.status)
+            assertEquals(IconResolveStatus.OK, batchResults["com.example.keep/.Main"]?.status)
+            assertEquals(1, coordinator.stats().diskEntries)
+
+            // 孤立削除後のさらなる遅延取得（アンインストール前の古いスナップショット利用）でも復活しない
+            val delayedRemoved = coordinator.resolveComponent(
+                componentName = "com.example.removed/.Main",
+                batchSnapshot = batchSnapshot,
+            )
+            assertEquals(IconResolveStatus.STALE, delayedRemoved.status)
+            assertEquals(1, coordinator.stats().diskEntries)
+
+            // 仮に removed が再インストール (v2) されて一覧に復帰しても、
+            // 消失前スナップショット (batchSnapshot) からの古い取得は復活させない
+            currentVersion.set(2L)
+            coordinator.recordAuthoritativeAppList(listOf("com.example.keep/.Main", "com.example.removed/.Main"))
+            val abaStale = coordinator.resolveComponent(
+                componentName = "com.example.removed/.Main",
+                batchSnapshot = batchSnapshot,
+            )
+            assertEquals(IconResolveStatus.STALE, abaStale.status)
+            // 一覧復帰後の新スナップショットなら v2 が正常に解決される
+            val reinstalledV2 = coordinator.resolveComponent("com.example.removed/.Main")
+            assertEquals(IconResolveStatus.OK, reinstalledV2.status)
+            assertEquals(2, coordinator.stats().diskEntries)
+
+            // バージョン無効化 (invalidateVersionCache) をまたいだ古いバッチスナップショットも即時 STALE になる
+            val preRefreshSnapshot = coordinator.captureBatchSnapshot(listOf("com.example.keep/.Main"))
+            coordinator.invalidateVersionCache()
+            val staleAfterVersionInvalidate = coordinator.resolveBatch(
+                listOf("com.example.keep/.Main"),
+                batchSnapshot = preRefreshSnapshot,
+            )
+            assertEquals(IconResolveStatus.STALE, staleAfterVersionInvalidate["com.example.keep/.Main"]?.status)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun staleEpochAndRevisionUrls_areRejectedAtDeliveryTime() {
+        val dir = tempFolder.newFolder("stale_url_delivery")
+        val diskStore = IconDiskCacheStore(directory = dir)
+        val memCache = ByteArrayLruCache(maxSizeBytes = 1024 * 1024)
+        val renderSeq = AtomicInteger(0)
+
+        val coordinator = IconCacheCoordinator(
+            diskStore = diskStore,
+            memoryCache = memCache,
+            versionProvider = { PackageVersionLookup.Found(PackageVersionStamp(1L, 1000L)) },
+            iconRenderer = { _, _ ->
+                val seq = renderSeq.incrementAndGet()
+                IconRenderOutcome.Success(createValidWebpBytes(72 + seq * 12, tag = seq.toByte()))
+            },
+        )
+
+        // 1. 初期生成: g=1, r=1
+        val initial = coordinator.resolveComponent("com.example.icon/.Main")
+        assertEquals(IconResolveStatus.OK, initial.status)
+        val v1 = parseIconUrl(initial.url)
+        assertEquals(1L, v1.epoch)
+        val bytesV1 = coordinator.openVerifiedIconBytes(v1.hash, v1.epoch, v1.revision)
+        assertNotNull(bytesV1)
+
+        // 2. 強制再生成: 同一 hash・同一 epoch (g=1) だが revision が進み r=2 になる
+        val regenerated = coordinator.resolveComponent("com.example.icon/.Main", forceRegenerate = true)
+        assertEquals(IconResolveStatus.OK, regenerated.status)
+        val v2 = parseIconUrl(regenerated.url)
+        assertEquals(v1.hash, v2.hash)
+        assertEquals(v1.epoch, v2.epoch)
+        assertTrue(v2.revision > v1.revision)
+
+        // 古い revision (r=1) の URL アクセスは null (WebView 側で 404 no-store) を返す
+        assertNull(coordinator.openVerifiedIconBytes(v1.hash, v1.epoch, v1.revision))
+        // 未来の未発行 revision も拒否
+        assertNull(coordinator.openVerifiedIconBytes(v2.hash, v2.epoch, v2.revision + 1L))
+        // 現在の revision (r=2) は新しいバイト列を返す
+        val bytesV2 = coordinator.openVerifiedIconBytes(v2.hash, v2.epoch, v2.revision)
+        assertNotNull(bytesV2)
+        assertNotEquals(bytesV1!!.size, bytesV2!!.size)
+
+        // 3. clearAll() + 再生成: 同一 hash だが globalCacheEpoch が g=2 に進む
+        val cleared = coordinator.clearAll()
+        assertEquals(2L, cleared.newEpoch)
+        val afterClear = coordinator.resolveComponent("com.example.icon/.Main")
+        assertEquals(IconResolveStatus.OK, afterClear.status)
+        val v3 = parseIconUrl(afterClear.url)
+        assertEquals(v1.hash, v3.hash)
+        assertEquals(2L, v3.epoch)
+        assertTrue(v3.revision > v2.revision)
+
+        // 古い epoch (g=1) は新旧いずれの revision でも拒否される
+        assertNull(coordinator.openVerifiedIconBytes(v3.hash, v1.epoch, v2.revision))
+        assertNull(coordinator.openVerifiedIconBytes(v3.hash, v1.epoch, v3.revision))
+        // 新 epoch (g=2) でも古い revision (r=2) は拒否される
+        assertNull(coordinator.openVerifiedIconBytes(v3.hash, v3.epoch, v2.revision))
+        // 現在の (g=2, r=v3.revision) のみ配信成功する（L1 ヒット・L2 読み戻しの両経路で確認）
+        val bytesV3Mem = coordinator.openVerifiedIconBytes(v3.hash, v3.epoch, v3.revision)
+        assertNotNull(bytesV3Mem)
+        coordinator.evictAllMemory()
+        val bytesV3Disk = coordinator.openVerifiedIconBytes(v3.hash, v3.epoch, v3.revision)
+        assertArrayEquals(bytesV3Mem, bytesV3Disk)
     }
 }

@@ -185,17 +185,23 @@ data class IconRouteOrigin(
 )
 
 sealed class IconRouteMatchResult {
-    data class Matched(val hash: String) : IconRouteMatchResult()
+    data class Matched(
+        val hash: String,
+        val requestedEpoch: Long,
+        val requestedRevision: Long,
+    ) : IconRouteMatchResult()
+
     data object InvalidIconRoute : IconRouteMatchResult()
     data object NotIconRoute : IconRouteMatchResult()
 }
 
 /**
- * 独自アイコン配信ルート (/_vaunch_icon_/<hash32>.webp) の厳密な Origin・メソッド・パス検証。
- * 意図しないローカルファイルアクセスや別オリジン・パストラバーサルを完全に遮断する。
+ * 独自アイコン配信ルート (/_vaunch_icon_/<hash32>.webp?g=<epoch>&r=<rev>) の厳密な Origin・メソッド・パス・世代クエリ検証。
+ * 意図しないローカルファイルアクセスや別オリジン・パストラバーサル・世代トークン欠落を完全に遮断する。
  */
 object IconRouteMatcher {
     private val STRICT_ICON_PATH_REGEX = Regex("^/_vaunch_icon_/([0-9a-f]{32})\\.webp$")
+    private val STRICT_VERSION_QUERY_REGEX = Regex("^g=([1-9][0-9]{0,18})&r=([1-9][0-9]{0,18})$")
 
     fun parseOrigin(rawUrl: String?): IconRouteOrigin? {
         if (rawUrl.isNullOrBlank()) {
@@ -235,6 +241,7 @@ object IconRouteMatcher {
         requestPort: Int,
         requestUserInfo: String?,
         encodedPath: String?,
+        encodedQuery: String?,
     ): IconRouteMatchResult {
         if (expectedOrigin == null || encodedPath == null) {
             return IconRouteMatchResult.NotIconRoute
@@ -256,19 +263,30 @@ object IconRouteMatcher {
         }
 
         // アプリ同一 Origin の /_vaunch_icon_/ 配下は常に独自ルート側で処理し、
-        // 不正メソッド・メインフレーム遷移・パストラバーサル等は 404 で遮断して Capacitor 側へ流さない。
+        // 不正メソッド・メインフレーム遷移・パストラバーサル・不正世代クエリは 404 で遮断して Capacitor 側へ流さない。
         if (isForMainFrame || !method.equals("GET", ignoreCase = true)) {
             return IconRouteMatchResult.InvalidIconRoute
         }
 
-        val match = STRICT_ICON_PATH_REGEX.matchEntire(encodedPath)
+        val pathMatch = STRICT_ICON_PATH_REGEX.matchEntire(encodedPath)
             ?: return IconRouteMatchResult.InvalidIconRoute
-        val hash = match.groupValues[1]
-        return if (IconCacheKeyBuilder.isValidContentHash(hash)) {
-            IconRouteMatchResult.Matched(hash)
-        } else {
-            IconRouteMatchResult.InvalidIconRoute
+        val hash = pathMatch.groupValues[1]
+        if (!IconCacheKeyBuilder.isValidContentHash(hash)) {
+            return IconRouteMatchResult.InvalidIconRoute
         }
+
+        val queryMatch = encodedQuery?.let { STRICT_VERSION_QUERY_REGEX.matchEntire(it) }
+            ?: return IconRouteMatchResult.InvalidIconRoute
+        val requestedEpoch = queryMatch.groupValues[1].toLongOrNull()
+            ?: return IconRouteMatchResult.InvalidIconRoute
+        val requestedRevision = queryMatch.groupValues[2].toLongOrNull()
+            ?: return IconRouteMatchResult.InvalidIconRoute
+
+        return IconRouteMatchResult.Matched(
+            hash = hash,
+            requestedEpoch = requestedEpoch,
+            requestedRevision = requestedRevision,
+        )
     }
 }
 
@@ -468,6 +486,22 @@ class IconDiskCacheStore(
     fun getEntry(hash: String): DiskIndexEntry? {
         ensureLoaded()
         return entries[hash]
+    }
+
+    /**
+     * ディスク I/O を伴わずに、ロード済みインデックス内で消失コンポーネントに属するハッシュだけを抽出する。
+     */
+    fun hashesNotInActiveComponentsIfLoaded(activeComponentHashes: Set<String>): List<String> {
+        if (!loaded || entries.isEmpty()) {
+            return emptyList()
+        }
+        val removed = mutableListOf<String>()
+        for ((hash, entry) in entries) {
+            if (entry.componentHash !in activeComponentHashes) {
+                removed.add(hash)
+            }
+        }
+        return removed
     }
 
     /**
@@ -1022,11 +1056,25 @@ class IconDiskCacheStore(
 }
 
 /**
+ * バッチ受付時点の世代スナップショット。
+ * 複数件バッチの全コンポーネントおよびワーカーキュー待機中のバッチ全体で共有し、
+ * clearAll・バージョン無効化・パッケージ無効化・孤立キャッシュ削除より前のバッチが
+ * 処理途中や待機後に古いキャッシュを復活させないことを保証する。
+ */
+data class IconBatchSnapshot(
+    val globalCacheEpoch: Long,
+    val clearSeq: Long,
+    val versionEpoch: Long,
+    val activeListEpoch: Long,
+    val packageGenerations: Map<String, Long>,
+)
+
+/**
  * Kotlin 側アイコンキャッシュの世代管理・競合制御・L1/L2 調停コア。
  *
  * - 重い処理（PackageInfo 参照・Drawable 描画・WebP エンコード・一時ファイル書込）はロック外で並列実行。
- * - 最終コミット・削除・無効化・孤立掃除は単一ロック内で世代検証しつつ直列化し、
- *   キャッシュ削除や無効化より前に開始された非同期処理によるキャッシュ復活・書き戻しを完全に防止する。
+ * - 最終コミット・削除・無効化・孤立掃除は単一ロック内でバッチ世代スナップショットを検証しつつ直列化し、
+ *   キャッシュ削除や無効化・一覧更新より前に受け付けたバッチによるキャッシュ復活・書き戻しを完全に防止する。
  */
 class IconCacheCoordinator(
     private val diskStore: IconDiskCacheStore,
@@ -1039,10 +1087,12 @@ class IconCacheCoordinator(
 
     private var versionEpoch: Long = 1L
     private var clearSeq: Long = 0L
+    private var activeClears: Int = 0
     private val packageGenerations = HashMap<String, Long>()
     private val packageVersionCache = HashMap<String, PackageVersionStamp>()
     private var activeListEpoch: Long = 0L
     private var lastAuthoritativeComponentHashes: Set<String>? = null
+    private val componentAddedAtEpoch = HashMap<String, Long>()
 
     fun currentGlobalEpoch(): Long {
         synchronized(stateLock) {
@@ -1057,28 +1107,78 @@ class IconCacheCoordinator(
         }
     }
 
+    /**
+     * バッチ受付時点（ワーカースレッドキュー投入前）の世代情報をキャプチャする。
+     */
+    fun captureBatchSnapshot(componentNames: Collection<String>): IconBatchSnapshot {
+        synchronized(stateLock) {
+            diskStore.ensureLoaded()
+            val pkgGens = HashMap<String, Long>(componentNames.size)
+            for (comp in componentNames) {
+                val pkg = IconCacheKeyBuilder.extractPackageName(comp) ?: continue
+                if (pkg !in pkgGens) {
+                    pkgGens[pkg] = packageGenerations[pkg] ?: 0L
+                }
+            }
+            return IconBatchSnapshot(
+                globalCacheEpoch = diskStore.globalCacheEpoch,
+                clearSeq = clearSeq,
+                versionEpoch = versionEpoch,
+                activeListEpoch = activeListEpoch,
+                packageGenerations = pkgGens,
+            )
+        }
+    }
+
+    /**
+     * 単一のバッチ世代スナップショットを全要素で共有しながらバッチ解決を実行する。
+     * バッチ途中に clearAll / 無効化 / 孤立削除が走った場合、後続要素もすべて STALE として打ち切る。
+     */
+    fun resolveBatch(
+        componentNames: List<String>,
+        maskShape: IconMaskShape = IconMaskShape.SYSTEM,
+        forceRegenerate: Boolean = false,
+        batchSnapshot: IconBatchSnapshot = captureBatchSnapshot(componentNames),
+    ): LinkedHashMap<String, IconResolveResult> {
+        val results = LinkedHashMap<String, IconResolveResult>(componentNames.size)
+        for (componentName in componentNames) {
+            results[componentName] = resolveComponent(
+                componentName = componentName,
+                maskShape = maskShape,
+                forceRegenerate = forceRegenerate,
+                batchSnapshot = batchSnapshot,
+            )
+        }
+        return results
+    }
+
     fun resolveComponent(
         componentName: String,
         maskShape: IconMaskShape = IconMaskShape.SYSTEM,
         forceRegenerate: Boolean = false,
+        batchSnapshot: IconBatchSnapshot? = null,
     ): IconResolveResult {
         val packageName = IconCacheKeyBuilder.extractPackageName(componentName)
             ?: return IconResolveResult(IconResolveStatus.UNAVAILABLE)
         val componentHash = IconCacheKeyBuilder.computeComponentHash(componentName)
         val packageHash = IconCacheKeyBuilder.computePackageHash(packageName)
 
-        val startGlobalEpoch: Long
-        val startVersionEpoch: Long
-        val startPkgGen: Long
-        val startActiveListEpoch: Long
+        val snapshot: IconBatchSnapshot
         val cachedStamp: PackageVersionStamp?
 
         synchronized(stateLock) {
             diskStore.ensureLoaded()
-            startGlobalEpoch = diskStore.globalCacheEpoch
-            startVersionEpoch = versionEpoch
-            startPkgGen = packageGenerations[packageName] ?: 0L
-            startActiveListEpoch = activeListEpoch
+            snapshot = batchSnapshot ?: IconBatchSnapshot(
+                globalCacheEpoch = diskStore.globalCacheEpoch,
+                clearSeq = clearSeq,
+                versionEpoch = versionEpoch,
+                activeListEpoch = activeListEpoch,
+                packageGenerations = mapOf(packageName to (packageGenerations[packageName] ?: 0L)),
+            )
+            // バッチ受付後（キュー待機中や先行要素処理中）にクリア・無効化・一覧消失が起きていれば即 STALE
+            if (!isBatchStillCurrentForComponentLocked(snapshot, packageName, componentHash)) {
+                return IconResolveResult(IconResolveStatus.STALE)
+            }
             cachedStamp = if (forceRegenerate) null else packageVersionCache[packageName]
         }
 
@@ -1088,20 +1188,26 @@ class IconCacheCoordinator(
             when (val lookup = versionProvider(packageName)) {
                 is PackageVersionLookup.NotFound -> {
                     synchronized(stateLock) {
-                        if (isStillCurrentLocked(startGlobalEpoch, startVersionEpoch, packageName, startPkgGen, startActiveListEpoch, componentHash)) {
-                            packageVersionCache.remove(packageName)
-                            val removed = diskStore.deleteByPackageHashes(setOf(packageHash))
-                            memoryCache.removeAll(removed)
+                        if (!isBatchStillCurrentForComponentLocked(snapshot, packageName, componentHash)) {
+                            return IconResolveResult(IconResolveStatus.STALE)
                         }
+                        packageVersionCache.remove(packageName)
+                        val removed = diskStore.deleteByPackageHashes(setOf(packageHash))
+                        memoryCache.removeAll(removed)
                     }
                     return IconResolveResult(IconResolveStatus.NOT_FOUND)
                 }
                 is PackageVersionLookup.Error -> {
+                    synchronized(stateLock) {
+                        if (!isBatchStillCurrentForComponentLocked(snapshot, packageName, componentHash)) {
+                            return IconResolveResult(IconResolveStatus.STALE)
+                        }
+                    }
                     return IconResolveResult(IconResolveStatus.ERROR)
                 }
                 is PackageVersionLookup.Found -> {
                     synchronized(stateLock) {
-                        if (!isStillCurrentLocked(startGlobalEpoch, startVersionEpoch, packageName, startPkgGen, startActiveListEpoch, componentHash)) {
+                        if (!isBatchStillCurrentForComponentLocked(snapshot, packageName, componentHash)) {
                             return IconResolveResult(IconResolveStatus.STALE)
                         }
                         packageVersionCache[packageName] = lookup.stamp
@@ -1121,7 +1227,7 @@ class IconCacheCoordinator(
         if (!forceRegenerate) {
             val nowMs = clockMs()
             synchronized(stateLock) {
-                if (!isStillCurrentLocked(startGlobalEpoch, startVersionEpoch, packageName, startPkgGen, startActiveListEpoch, componentHash)) {
+                if (!isBatchStillCurrentForComponentLocked(snapshot, packageName, componentHash)) {
                     return IconResolveResult(IconResolveStatus.STALE)
                 }
                 val indexEntry = diskStore.getEntry(contentHash)
@@ -1161,21 +1267,37 @@ class IconCacheCoordinator(
         val webpBytes = when (val rendered = iconRenderer(componentName, maskShape)) {
             is IconRenderOutcome.NotFound -> {
                 synchronized(stateLock) {
-                    if (isStillCurrentLocked(startGlobalEpoch, startVersionEpoch, packageName, startPkgGen, startActiveListEpoch, componentHash)) {
-                        val removed = diskStore.deleteByComponentHash(componentHash)
-                        memoryCache.removeAll(removed)
+                    if (!isBatchStillCurrentForComponentLocked(snapshot, packageName, componentHash)) {
+                        return IconResolveResult(IconResolveStatus.STALE)
                     }
+                    val removed = diskStore.deleteByComponentHash(componentHash)
+                    memoryCache.removeAll(removed)
                 }
                 return IconResolveResult(IconResolveStatus.NOT_FOUND)
             }
             is IconRenderOutcome.Unavailable -> {
+                synchronized(stateLock) {
+                    if (!isBatchStillCurrentForComponentLocked(snapshot, packageName, componentHash)) {
+                        return IconResolveResult(IconResolveStatus.STALE)
+                    }
+                }
                 return IconResolveResult(IconResolveStatus.UNAVAILABLE)
             }
             is IconRenderOutcome.Error -> {
+                synchronized(stateLock) {
+                    if (!isBatchStillCurrentForComponentLocked(snapshot, packageName, componentHash)) {
+                        return IconResolveResult(IconResolveStatus.STALE)
+                    }
+                }
                 return IconResolveResult(IconResolveStatus.ERROR)
             }
             is IconRenderOutcome.Success -> {
                 if (!WebpValidator.isValidWebp(rendered.webpBytes)) {
+                    synchronized(stateLock) {
+                        if (!isBatchStillCurrentForComponentLocked(snapshot, packageName, componentHash)) {
+                            return IconResolveResult(IconResolveStatus.STALE)
+                        }
+                    }
                     return IconResolveResult(IconResolveStatus.ERROR)
                 }
                 rendered.webpBytes
@@ -1183,13 +1305,21 @@ class IconCacheCoordinator(
         }
 
         val tmpFile = diskStore.writeTempFile(contentHash, webpBytes)
-            ?: return IconResolveResult(IconResolveStatus.ERROR)
+            ?: return run {
+                synchronized(stateLock) {
+                    if (!isBatchStillCurrentForComponentLocked(snapshot, packageName, componentHash)) {
+                        IconResolveResult(IconResolveStatus.STALE)
+                    } else {
+                        IconResolveResult(IconResolveStatus.ERROR)
+                    }
+                }
+            }
 
         var committed = false
         try {
             val nowMs = clockMs()
             synchronized(stateLock) {
-                if (!isStillCurrentLocked(startGlobalEpoch, startVersionEpoch, packageName, startPkgGen, startActiveListEpoch, componentHash)) {
+                if (!isBatchStillCurrentForComponentLocked(snapshot, packageName, componentHash)) {
                     return IconResolveResult(IconResolveStatus.STALE)
                 }
                 when (
@@ -1232,26 +1362,47 @@ class IconCacheCoordinator(
 
     /**
      * WebView IO スレッドからの配信要求を処理する。
-     * 永続インデックスに存在し、サイズおよび WebP ヘッダが検証された完全な画像のみを返す。
+     * URL 内の globalCacheEpoch (g) と entryRevision (r) が現在のキャッシュ状態と完全一致し、
+     * かつサイズおよび WebP ヘッダが検証された完全な画像のみを返す。不一致時は null (404 no-store)。
      */
-    fun openVerifiedIconBytes(hash: String): ByteArray? {
-        if (!IconCacheKeyBuilder.isValidContentHash(hash)) {
+    fun openVerifiedIconBytes(
+        hash: String,
+        expectedEpoch: Long,
+        expectedRevision: Long,
+    ): ByteArray? {
+        if (!IconCacheKeyBuilder.isValidContentHash(hash) || expectedEpoch < 1L || expectedRevision < 1L) {
             return null
         }
         val nowMs = clockMs()
         synchronized(stateLock) {
+            if (activeClears > 0) {
+                return null
+            }
             diskStore.ensureLoaded()
-            if (diskStore.getEntry(hash) == null) {
+            if (diskStore.globalCacheEpoch != expectedEpoch) {
+                return null
+            }
+            val entry = diskStore.getEntry(hash) ?: run {
                 memoryCache.remove(hash)
                 return null
             }
+            if (entry.entryRevision != expectedRevision) {
+                return null
+            }
+            val active = lastAuthoritativeComponentHashes
+            if (active != null && entry.componentHash !in active) {
+                return null
+            }
             val memBytes = memoryCache.get(hash)
-            if (memBytes != null && WebpValidator.isValidWebp(memBytes)) {
+            if (memBytes != null && WebpValidator.isValidWebp(memBytes) && memBytes.size.toLong() == entry.sizeBytes) {
                 diskStore.recordAccess(hash, nowMs)
                 return memBytes
             }
             val diskHit = diskStore.readVerifiedBytes(hash, nowMs) ?: run {
                 memoryCache.remove(hash)
+                return null
+            }
+            if (diskHit.entryRevision != expectedRevision) {
                 return null
             }
             memoryCache.put(hash, diskHit.bytes)
@@ -1294,8 +1445,72 @@ class IconCacheCoordinator(
     }
 
     /**
-     * 正常なアプリ一覧取得後に呼び出し、一覧から消失したアプリの孤立キャッシュを削除する。
-     * 一覧取得中に clearAll() で globalCacheEpoch が進んだ場合は安全にスキップする。
+     * 正常なアプリ一覧取得直後（JS 返却前）にディスク I/O なしで最新の正規アクティブ一覧を記録する。
+     * - 消失アプリの進行中／待機中バッチによる書き戻しを即座に遮断し、新規追加アプリの取得も直ちに許可する。
+     * - 一覧取得中に clearAll() が走った場合は null を返して安全にスキップする。
+     */
+    fun recordAuthoritativeAppList(
+        activeComponents: Collection<String>,
+        expectedClearSeq: Long? = null,
+    ): Long? {
+        val activeHashes = HashSet<String>(activeComponents.size)
+        val activePackages = HashSet<String>(activeComponents.size)
+        for (comp in activeComponents) {
+            if (comp.isNotBlank()) {
+                activeHashes.add(IconCacheKeyBuilder.computeComponentHash(comp))
+                IconCacheKeyBuilder.extractPackageName(comp)?.let { activePackages.add(it) }
+            }
+        }
+        synchronized(stateLock) {
+            if (expectedClearSeq != null && clearSeq != expectedClearSeq) {
+                return null
+            }
+            val recordedEpoch = updateAuthoritativeListLocked(activeHashes, activePackages)
+            val removedL1Hashes = diskStore.hashesNotInActiveComponentsIfLoaded(activeHashes)
+            if (removedL1Hashes.isNotEmpty()) {
+                memoryCache.removeAll(removedL1Hashes)
+            }
+            return recordedEpoch
+        }
+    }
+
+    /**
+     * recordAuthoritativeAppList() に対応する非同期ディスク孤立ファイル掃除。
+     * 世代（expectedActiveListEpoch / expectedClearSeq）が変化していた場合は安全にスキップする。
+     */
+    fun pruneDiskOrphans(
+        activeComponents: Collection<String>,
+        expectedActiveListEpoch: Long? = null,
+        expectedClearSeq: Long? = null,
+    ): IconCachePruneResult {
+        val activeHashes = HashSet<String>(activeComponents.size)
+        for (comp in activeComponents) {
+            if (comp.isNotBlank()) {
+                activeHashes.add(IconCacheKeyBuilder.computeComponentHash(comp))
+            }
+        }
+        synchronized(stateLock) {
+            diskStore.ensureLoaded()
+            val clearChanged = expectedClearSeq != null && clearSeq != expectedClearSeq
+            val listChanged = expectedActiveListEpoch != null && activeListEpoch != expectedActiveListEpoch
+            if (clearChanged || listChanged) {
+                val currentStats = diskStore.stats()
+                return IconCachePruneResult(
+                    prunedFiles = 0,
+                    prunedBytes = 0L,
+                    remainingFiles = currentStats.fileCount,
+                    remainingBytes = currentStats.totalBytes,
+                    skippedDueToEpochChange = true,
+                )
+            }
+            val (removedHashes, result) = diskStore.pruneByActiveComponentHashes(activeHashes)
+            memoryCache.removeAll(removedHashes)
+            return result
+        }
+    }
+
+    /**
+     * 正常なアプリ一覧取得後に、正規アクティブ一覧の更新と孤立ディスクキャッシュ削除を一括実行する。
      */
     fun pruneForActiveComponents(
         activeComponents: Collection<String>,
@@ -1303,9 +1518,11 @@ class IconCacheCoordinator(
         expectedClearSeq: Long? = null,
     ): IconCachePruneResult {
         val activeHashes = HashSet<String>(activeComponents.size)
+        val activePackages = HashSet<String>(activeComponents.size)
         for (comp in activeComponents) {
             if (comp.isNotBlank()) {
                 activeHashes.add(IconCacheKeyBuilder.computeComponentHash(comp))
+                IconCacheKeyBuilder.extractPackageName(comp)?.let { activePackages.add(it) }
             }
         }
         synchronized(stateLock) {
@@ -1322,11 +1539,47 @@ class IconCacheCoordinator(
                     skippedDueToEpochChange = true,
                 )
             }
-            activeListEpoch += 1L
-            lastAuthoritativeComponentHashes = activeHashes
+            updateAuthoritativeListLocked(activeHashes, activePackages)
             val (removedHashes, result) = diskStore.pruneByActiveComponentHashes(activeHashes)
             memoryCache.removeAll(removedHashes)
             return result
+        }
+    }
+
+    /**
+     * 非同期クリア受付時点でディスク I/O なしで即座に世代を切り替え、
+     * 実行中・キュー待機中のバッチを即座に STALE 化する。
+     */
+    fun beginClear() {
+        synchronized(stateLock) {
+            activeClears += 1
+            clearSeq += 1L
+            versionEpoch += 1L
+            packageVersionCache.clear()
+            packageGenerations.clear()
+            memoryCache.evictAll()
+        }
+    }
+
+    fun abortBeginClear() {
+        synchronized(stateLock) {
+            activeClears = (activeClears - 1).coerceAtLeast(0)
+        }
+    }
+
+    fun completeClear(): IconCacheClearResult {
+        synchronized(stateLock) {
+            try {
+                diskStore.ensureLoaded()
+                clearSeq += 1L
+                versionEpoch += 1L
+                packageVersionCache.clear()
+                packageGenerations.clear()
+                memoryCache.evictAll()
+                return diskStore.clearAll()
+            } finally {
+                activeClears = (activeClears - 1).coerceAtLeast(0)
+            }
         }
     }
 
@@ -1367,26 +1620,63 @@ class IconCacheCoordinator(
         }
     }
 
-    private fun isStillCurrentLocked(
-        startGlobalEpoch: Long,
-        startVersionEpoch: Long,
+    private fun updateAuthoritativeListLocked(
+        activeHashes: Set<String>,
+        activePackages: Set<String>,
+    ): Long {
+        activeListEpoch += 1L
+        val previous = lastAuthoritativeComponentHashes
+        if (previous != null) {
+            for (hash in activeHashes) {
+                if (hash !in previous) {
+                    componentAddedAtEpoch[hash] = activeListEpoch
+                }
+            }
+            val addedIter = componentAddedAtEpoch.keys.iterator()
+            while (addedIter.hasNext()) {
+                if (addedIter.next() !in activeHashes) {
+                    addedIter.remove()
+                }
+            }
+        }
+        lastAuthoritativeComponentHashes = activeHashes
+        val pkgIter = packageVersionCache.keys.iterator()
+        while (pkgIter.hasNext()) {
+            if (pkgIter.next() !in activePackages) {
+                pkgIter.remove()
+            }
+        }
+        return activeListEpoch
+    }
+
+    private fun isBatchStillCurrentForComponentLocked(
+        snapshot: IconBatchSnapshot,
         packageName: String,
-        startPkgGen: Long,
-        startActiveListEpoch: Long,
         componentHash: String,
     ): Boolean {
-        if (diskStore.globalCacheEpoch != startGlobalEpoch) {
+        if (activeClears > 0) {
             return false
         }
-        if (versionEpoch != startVersionEpoch) {
+        if (diskStore.globalCacheEpoch != snapshot.globalCacheEpoch) {
             return false
         }
-        if ((packageGenerations[packageName] ?: 0L) != startPkgGen) {
+        if (clearSeq != snapshot.clearSeq) {
             return false
         }
-        if (activeListEpoch != startActiveListEpoch) {
-            val active = lastAuthoritativeComponentHashes
-            if (active != null && componentHash !in active) {
+        if (versionEpoch != snapshot.versionEpoch) {
+            return false
+        }
+        val expectedPkgGen = snapshot.packageGenerations[packageName] ?: 0L
+        if ((packageGenerations[packageName] ?: 0L) != expectedPkgGen) {
+            return false
+        }
+        val active = lastAuthoritativeComponentHashes
+        if (active != null) {
+            if (componentHash !in active) {
+                return false
+            }
+            val addedEpoch = componentAddedAtEpoch[componentHash]
+            if (addedEpoch != null && snapshot.activeListEpoch < addedEpoch) {
                 return false
             }
         }
