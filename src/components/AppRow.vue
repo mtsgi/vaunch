@@ -1,16 +1,19 @@
 <script setup lang="ts" vapor>
 import { computed, onUnmounted, ref, watch } from "vue";
 import { armGlobalPostGestureClickGuard, createLongPressController } from "../launcher/gestures";
+import type { IconDisplayRef } from "../launcher/iconLoader";
 import type { LauncherApp } from "../plugins/launcher";
-import AppIcon from "./AppIcon.vue";
+import AppIcon, { type AppIconEventPayload } from "./AppIcon.vue";
 
 const {
   app,
+  icon = null,
   variant,
   highlighted = false,
   active = true,
 } = defineProps<{
   app: LauncherApp;
+  icon?: IconDisplayRef | null;
   variant: "home" | "drawer";
   highlighted?: boolean;
   active?: boolean;
@@ -19,6 +22,8 @@ const {
 const emit = defineEmits<{
   launch: [app: LauncherApp];
   longPress: [app: LauncherApp];
+  iconLoad: [payload: AppIconEventPayload];
+  iconError: [payload: AppIconEventPayload];
 }>();
 
 const buttonRef = ref<HTMLButtonElement | null>(null);
@@ -224,7 +229,13 @@ function handleMenuClick(): void {
       @contextmenu="handleContextMenu"
       @keydown="handleKeyDown"
     >
-      <AppIcon :app="app" :size="variant" />
+      <AppIcon
+        :app="app"
+        :icon="icon"
+        :size="variant"
+        @icon-load="emit('iconLoad', $event)"
+        @icon-error="emit('iconError', $event)"
+      />
       <span class="app-row-label">{{ app.label }}</span>
       <span v-if="app.isWebApk" aria-hidden="true" class="app-row-web-tag">WEB</span>
     </button>

@@ -192,6 +192,9 @@ class MainActivity : BridgeActivity() {
             return
         }
         super.load()
+        bridge?.let { currentBridge ->
+            currentBridge.setWebViewClient(VaunchBridgeWebViewClient(currentBridge))
+        }
     }
 
     override fun onStart() {

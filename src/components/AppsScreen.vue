@@ -1,11 +1,16 @@
 <script setup lang="ts" vapor>
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
+import type { IconDisplayMap } from "../launcher/iconLoader";
 import type { AppGroup } from "../launcher/logic";
 import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
 import type { LauncherApp } from "../plugins/launcher";
+import type { AppIconEventPayload } from "./AppIcon.vue";
 import AppRow from "./AppRow.vue";
 import AppSearch from "./AppSearch.vue";
 import SettingsStatusBanner from "./SettingsStatusBanner.vue";
+
+const DRAWER_OBSERVER_ROOT_MARGIN = "240px 0px";
+const FALLBACK_VISIBLE_LIMIT = 24;
 
 const {
   open,
@@ -14,6 +19,7 @@ const {
   apps,
   filteredApps,
   groups,
+  iconMap = {},
   query,
   isLoading,
   errorMessage,
@@ -27,6 +33,7 @@ const {
   apps: readonly LauncherApp[];
   filteredApps: readonly LauncherApp[];
   groups: readonly AppGroup[];
+  iconMap?: IconDisplayMap;
   query: string;
   isLoading: boolean;
   errorMessage: string | null;
@@ -47,6 +54,9 @@ const emit = defineEmits<{
   retrySettingsSave: [];
   revertSettings: [];
   resetUnsupportedSettings: [];
+  visibleComponentsChange: [componentNames: string[]];
+  iconLoad: [payload: AppIconEventPayload];
+  iconError: [payload: AppIconEventPayload];
 }>();
 
 const drawerRef = ref<HTMLElement | null>(null);
@@ -62,6 +72,145 @@ const countText = computed(() => {
   }
   return `${total} 件`;
 });
+
+let iconObserver: IntersectionObserver | null = null;
+const observedElements = new Set<Element>();
+const visibleComponents = new Set<string>();
+let lastEmittedKey = "";
+let observerSyncSeq = 0;
+
+function emitVisibleSnapshot(): void {
+  const list = Array.from(visibleComponents);
+  const nextKey = list.join("\n");
+  if (nextKey === lastEmittedKey) {
+    return;
+  }
+  lastEmittedKey = nextKey;
+  emit("visibleComponentsChange", list);
+}
+
+function teardownIconObserver(): void {
+  observerSyncSeq += 1;
+  if (iconObserver) {
+    iconObserver.disconnect();
+    iconObserver = null;
+  }
+  observedElements.clear();
+  if (visibleComponents.size > 0) {
+    visibleComponents.clear();
+  }
+  emitVisibleSnapshot();
+}
+
+function ensureIconObserver(rootEl: HTMLElement): IntersectionObserver {
+  if (iconObserver) {
+    return iconObserver;
+  }
+  iconObserver = new IntersectionObserver(
+    (entries) => {
+      if (!open) {
+        return;
+      }
+      let changed = false;
+      for (const entry of entries) {
+        const comp = (entry.target as HTMLElement).dataset.component;
+        if (!comp) {
+          continue;
+        }
+        if (entry.isIntersecting) {
+          if (!visibleComponents.has(comp)) {
+            visibleComponents.add(comp);
+            changed = true;
+          }
+        } else if (visibleComponents.delete(comp)) {
+          changed = true;
+        }
+      }
+      if (changed) {
+        emitVisibleSnapshot();
+      }
+    },
+    {
+      root: rootEl,
+      rootMargin: DRAWER_OBSERVER_ROOT_MARGIN,
+      threshold: 0,
+    },
+  );
+  return iconObserver;
+}
+
+function syncIconObserver(): void {
+  // ドロワーが閉じている間（contentReady=true でも非表示中）は一切アイコン取得を走らせない
+  if (!open || !contentReady) {
+    teardownIconObserver();
+    return;
+  }
+
+  const syncToken = ++observerSyncSeq;
+  void nextTick(() => {
+    if (syncToken !== observerSyncSeq || !open || !contentReady) {
+      return;
+    }
+    const rootEl = scrollAreaRef.value;
+    if (!rootEl) {
+      return;
+    }
+
+    if (typeof IntersectionObserver === "undefined") {
+      visibleComponents.clear();
+      const source = isSearching.value ? filteredApps : apps;
+      for (let i = 0; i < Math.min(source.length, FALLBACK_VISIBLE_LIMIT); i += 1) {
+        visibleComponents.add(source[i].componentName);
+      }
+      emitVisibleSnapshot();
+      return;
+    }
+
+    const observer = ensureIconObserver(rootEl);
+    const currentNodeList = rootEl.querySelectorAll("li.drawer-list-item[data-component]");
+    const currentElements = new Set<Element>();
+    const currentComponents = new Set<string>();
+
+    for (const node of currentNodeList) {
+      const comp = (node as HTMLElement).dataset.component;
+      if (!comp) {
+        continue;
+      }
+      currentElements.add(node);
+      currentComponents.add(comp);
+      if (!observedElements.has(node)) {
+        observer.observe(node);
+        observedElements.add(node);
+      }
+    }
+
+    for (const prevEl of Array.from(observedElements)) {
+      if (!currentElements.has(prevEl)) {
+        observer.unobserve(prevEl);
+        observedElements.delete(prevEl);
+      }
+    }
+
+    let pruned = false;
+    for (const comp of Array.from(visibleComponents)) {
+      if (!currentComponents.has(comp)) {
+        visibleComponents.delete(comp);
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      emitVisibleSnapshot();
+    }
+  });
+}
+
+watch(
+  () => [open, contentReady, query, apps, filteredApps] as const,
+  () => {
+    syncIconObserver();
+  },
+  { immediate: true },
+);
 
 watch(
   () => scrollResetSeq,
@@ -96,6 +245,10 @@ watch(
     }
   },
 );
+
+onUnmounted(() => {
+  teardownIconObserver();
+});
 </script>
 
 <template>
@@ -182,14 +335,18 @@ watch(
               v-for="(app, index) in filteredApps"
               :key="app.componentName"
               class="drawer-list-item"
+              :data-component="app.componentName"
             >
               <AppRow
                 :app="app"
+                :icon="iconMap[app.componentName] ?? null"
                 variant="drawer"
                 :highlighted="index === 0"
                 :active="active"
                 @launch="emit('launchApp', $event)"
                 @long-press="emit('openActionSheet', $event)"
+                @icon-load="emit('iconLoad', $event)"
+                @icon-error="emit('iconError', $event)"
               />
             </li>
           </ul>
@@ -204,13 +361,21 @@ watch(
             >
               <h2 class="drawer-group-heading">{{ group.label }}</h2>
               <ul class="drawer-grid-list">
-                <li v-for="app in group.apps" :key="app.componentName" class="drawer-list-item">
+                <li
+                  v-for="app in group.apps"
+                  :key="app.componentName"
+                  class="drawer-list-item"
+                  :data-component="app.componentName"
+                >
                   <AppRow
                     :app="app"
+                    :icon="iconMap[app.componentName] ?? null"
                     variant="drawer"
                     :active="active"
                     @launch="emit('launchApp', $event)"
                     @long-press="emit('openActionSheet', $event)"
+                    @icon-load="emit('iconLoad', $event)"
+                    @icon-error="emit('iconError', $event)"
                   />
                 </li>
               </ul>

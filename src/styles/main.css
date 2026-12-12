@@ -20,6 +20,12 @@
   --safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
   --safe-left: var(--safe-area-inset-left, env(safe-area-inset-left, 0px));
 
+  --icon-size-home: 24px;
+  --icon-size-drawer: 22px;
+  --icon-size-sheet: 32px;
+  --icon-radius-sm: 6px;
+  --icon-radius-lg: 8px;
+
   --ease-drawer: cubic-bezier(0.2, 0.8, 0.2, 1);
   --duration-open: 220ms;
   --duration-close: 180ms;
@@ -370,40 +376,54 @@ body,
  * AppIcon & AppRow
  * ==================== */
 .app-icon {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  border-radius: 6px;
+  border-radius: var(--icon-radius-sm);
   overflow: hidden;
   background-color: var(--surface);
   color: var(--text-muted);
 }
 
 .app-icon--home {
-  width: 24px;
-  height: 24px;
+  width: var(--icon-size-home);
+  height: var(--icon-size-home);
   font-size: 0.8rem;
 }
 
 .app-icon--drawer {
-  width: 22px;
-  height: 22px;
+  width: var(--icon-size-drawer);
+  height: var(--icon-size-drawer);
   font-size: 0.75rem;
 }
 
 .app-icon--sheet {
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
+  width: var(--icon-size-sheet);
+  height: var(--icon-size-sheet);
+  border-radius: var(--icon-radius-lg);
   font-size: 0.95rem;
 }
 
+.app-icon--loaded {
+  background-color: transparent;
+  border-radius: 0;
+}
+
 .app-icon-img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
   display: block;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.app-icon-img.is-loaded {
+  opacity: 1;
 }
 
 .app-icon-fallback {
@@ -1363,6 +1383,10 @@ body,
   .drawer-screen.is-open {
     transition-duration: 0.01ms;
     transition-delay: 0ms;
+  }
+
+  .app-icon-img {
+    transition: none;
   }
 
   .sheet-backdrop,

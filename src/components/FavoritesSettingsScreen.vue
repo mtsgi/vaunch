@@ -1,13 +1,20 @@
 <script setup lang="ts" vapor>
 import { computed, nextTick, onMounted, ref } from "vue";
+import type { IconDisplayMap } from "../launcher/iconLoader";
 import type { ResolvedFavoriteItem } from "../launcher/settings";
 import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
-import AppIcon from "./AppIcon.vue";
+import AppIcon, { type AppIconEventPayload } from "./AppIcon.vue";
 import SettingsStatusBanner from "./SettingsStatusBanner.vue";
 
-const { active, items, settingsSnapshot } = defineProps<{
+const {
+  active,
+  items,
+  iconMap = {},
+  settingsSnapshot,
+} = defineProps<{
   active: boolean;
   items: readonly ResolvedFavoriteItem[];
+  iconMap?: IconDisplayMap;
   settingsSnapshot: SettingsPersistenceSnapshot;
 }>();
 
@@ -20,6 +27,8 @@ const emit = defineEmits<{
   retrySettingsSave: [];
   revertSettings: [];
   resetUnsupportedSettings: [];
+  iconLoad: [payload: AppIconEventPayload];
+  iconError: [payload: AppIconEventPayload];
 }>();
 
 const screenRef = ref<HTMLElement | null>(null);
@@ -97,7 +106,14 @@ function getUnavailableMonogram(label: string): string {
             :data-component="item.entry.componentName"
           >
             <div class="favorites-manage-main">
-              <AppIcon v-if="item.app" :app="item.app" size="drawer" />
+              <AppIcon
+                v-if="item.app"
+                :app="item.app"
+                :icon="iconMap[item.app.componentName] ?? null"
+                size="drawer"
+                @icon-load="emit('iconLoad', $event)"
+                @icon-error="emit('iconError', $event)"
+              />
               <span
                 v-else
                 aria-hidden="true"

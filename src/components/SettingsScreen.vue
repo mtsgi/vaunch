@@ -1,8 +1,10 @@
 <script setup lang="ts" vapor>
 import { computed, nextTick, onMounted, ref } from "vue";
 import type { CacheLoadStatus } from "../launcher/cache";
+import { formatIconCacheSize } from "../launcher/iconLoader";
 import type { FavoritesAlign } from "../launcher/settings";
 import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
+import type { IconCacheStats } from "../plugins/launcher";
 import SettingsStatusBanner from "./SettingsStatusBanner.vue";
 
 const {
@@ -13,6 +15,8 @@ const {
   isRequestingHome,
   roleUnavailable,
   isLoadingApps,
+  isClearingIconCache,
+  iconCacheStats,
   appCount,
   webApkCount,
   favoriteCount,
@@ -32,6 +36,8 @@ const {
   isRequestingHome: boolean;
   roleUnavailable: boolean;
   isLoadingApps: boolean;
+  isClearingIconCache: boolean;
+  iconCacheStats: IconCacheStats | null;
   appCount: number;
   webApkCount: number;
   favoriteCount: number;
@@ -56,6 +62,7 @@ const emit = defineEmits<{
   requestDefaultHome: [];
   openHomeSettings: [];
   refreshApps: [];
+  clearIconCache: [];
 }>();
 
 const ALIGN_OPTIONS: ReadonlyArray<{ value: FavoritesAlign; label: string }> = [
@@ -154,6 +161,16 @@ const settingsStorageText = computed(() => {
     return `${backendLabel}: ${statusLabel} / 起動ミラー更新失敗（正本は保存済み）`;
   }
   return `${backendLabel}: ${statusLabel}`;
+});
+
+const iconCacheStatsText = computed(() => {
+  if (!androidPlatform) {
+    return "利用対象外 (Web)";
+  }
+  if (!iconCacheStats) {
+    return "確認中...";
+  }
+  return `メモリ ${formatIconCacheSize(iconCacheStats.memoryBytes)} (${iconCacheStats.memoryEntries} 件) / ディスク ${formatIconCacheSize(iconCacheStats.diskBytes)} (${iconCacheStats.diskEntries} 件)`;
 });
 </script>
 
@@ -309,7 +326,22 @@ const settingsStorageText = computed(() => {
               {{ isLoadingApps ? "アプリ一覧を更新中..." : "アプリ一覧を手動更新" }}
             </span>
             <span class="settings-row-desc">
-              キャッシュと WebAPK 概要を再取得して一覧を最新化します
+              アプリ一覧・WebAPK 概要・アイコンのバージョン整合を再取得して最新化します
+            </span>
+          </button>
+
+          <button
+            v-if="androidPlatform"
+            type="button"
+            class="settings-action-row"
+            :disabled="isClearingIconCache"
+            @click="emit('clearIconCache')"
+          >
+            <span class="settings-row-title">
+              {{ isClearingIconCache ? "アイコンキャッシュを削除中..." : "アイコンキャッシュをクリア" }}
+            </span>
+            <span class="settings-row-desc">
+              端末内のアイコンキャッシュを削除し、表示に必要なアイコンを再取得します
             </span>
           </button>
 
@@ -325,6 +357,10 @@ const settingsStorageText = computed(() => {
             <div class="info-row">
               <dt>初期キャッシュ</dt>
               <dd>{{ cacheStatusText }}</dd>
+            </div>
+            <div class="info-row">
+              <dt>アイコンキャッシュ</dt>
+              <dd class="mono">{{ iconCacheStatsText }}</dd>
             </div>
             <div class="info-row">
               <dt>設定ストレージ</dt>

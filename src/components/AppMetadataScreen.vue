@@ -1,5 +1,6 @@
 <script setup lang="ts" vapor>
 import { computed, nextTick, onMounted, ref } from "vue";
+import type { IconDisplayRef } from "../launcher/iconLoader";
 import type { FormattedMetadataEntry } from "../launcher/logic";
 import type {
   AppMetadataResult,
@@ -7,10 +8,11 @@ import type {
   MetadataErrorInfo,
   WebApkInfo,
 } from "../plugins/launcher";
-import AppIcon from "./AppIcon.vue";
+import AppIcon, { type AppIconEventPayload } from "./AppIcon.vue";
 
 const {
   app,
+  icon = null,
   active,
   detail,
   webApk,
@@ -20,6 +22,7 @@ const {
   androidPlatform,
 } = defineProps<{
   app: LauncherApp;
+  icon?: IconDisplayRef | null;
   active: boolean;
   detail?: AppMetadataResult;
   webApk?: WebApkInfo;
@@ -32,6 +35,8 @@ const {
 const emit = defineEmits<{
   back: [];
   reload: [app: LauncherApp];
+  iconLoad: [payload: AppIconEventPayload];
+  iconError: [payload: AppIconEventPayload];
 }>();
 
 const screenRef = ref<HTMLElement | null>(null);
@@ -104,7 +109,13 @@ const hasResolvedDetail = computed(() => detail !== undefined);
 
       <div class="subpage-scroll">
         <div class="meta-app-summary">
-          <AppIcon :app="app" size="sheet" />
+          <AppIcon
+            :app="app"
+            :icon="icon"
+            size="sheet"
+            @icon-load="emit('iconLoad', $event)"
+            @icon-error="emit('iconError', $event)"
+          />
           <div class="meta-app-titles">
             <div class="sheet-title-line">
               <span class="meta-app-name">{{ app.label }}</span>

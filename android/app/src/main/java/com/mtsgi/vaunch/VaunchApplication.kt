@@ -17,6 +17,7 @@ class VaunchApplication : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        IconCacheManager.onTrimMemory(level)
         PerfTracker.log(
             "process.onTrimMemory",
             fields = arrayOf(
@@ -30,6 +31,7 @@ class VaunchApplication : Application() {
     override fun onLowMemory() {
         @Suppress("DEPRECATION")
         super.onLowMemory()
+        IconCacheManager.onLowMemory()
         PerfTracker.log("process.onLowMemory")
     }
 

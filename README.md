@@ -5,7 +5,7 @@ Vaunch は Vue 3.6 Pure Vapor + Pure CSS + Capacitor（Android）で構成した
 
 - Application ID: `com.mtsgi.vaunch`
 - アプリ名: `Vaunch`
-- 対象 Issue: [#1](https://github.com/mtsgi/vaunch/issues/1), [#2](https://github.com/mtsgi/vaunch/issues/2), [#3](https://github.com/mtsgi/vaunch/issues/3), [#4](https://github.com/mtsgi/vaunch/issues/4)
+- 対象 Issue: [#1](https://github.com/mtsgi/vaunch/issues/1), [#2](https://github.com/mtsgi/vaunch/issues/2), [#3](https://github.com/mtsgi/vaunch/issues/3), [#4](https://github.com/mtsgi/vaunch/issues/4), [#7](https://github.com/mtsgi/vaunch/issues/7)
 
 ## 採用バージョンと構成
 
@@ -22,19 +22,22 @@ Vaunch は Vue 3.6 Pure Vapor + Pure CSS + Capacitor（Android）で構成した
 | Android ビルド     | Gradle Wrapper / AGP / Kotlin                             | Gradle `8.14.3` / AGP `8.13.0` / Kotlin `2.2.21` | JDK 21 / `minSdk 24` / `compileSdk 36` / `targetSdk 36`                                  |
 | CI                 | GitHub Actions (`voidzero-dev/setup-vp`)                  | `v1.22.0`                                        | PR / push / 手動実行で Debug APK を artifact 保存                                        |
 
-### 画面構成と基本操作（Issue #3 / #4）
+### 画面構成と基本操作（Issue #3 / #4 / #7）
 
-- **ホーム画面 (`HomeScreen`)**: 左揃えの大きな横並び時計（秒なし・分単位更新・バックグラウンド抑制）と曜日付き日付、お気に入り一覧（見出しなし・0 件時は非表示・配置は上寄り／中央／下寄りから設定可能・初期値下寄り、多数登録時は先頭見切れのない安全スクロール＋上スワイプ共存）、右上の歯車ボタン（設定）、下部中央の全アプリボタン。空白領域の上スワイプでアプリドロワー、空白領域の長押しで設定を開きます。600 CSS px 以上では時計・日付とお気に入りを 2 カラム横並びで配置します。
-- **全画面アプリドロワー (`AppsScreen`)**: 下から CSS `transform` でスライド表示（`prefers-reduced-motion` 対応）。ヘッダーはアプリ件数と閉じるボタンのみ、下部に検索欄を固定配置。通常時は `A〜Z`・`日本語`・`その他` のグループ分け（600 CSS px 以上はグループ内 2 列・行優先）、検索中は見出しを省略し `完全一致 > 前方一致 > 部分一致 > パッケージ名一致` でランク付けして先頭候補を強調表示します。`Enter` で先頭候補を起動（空クエリ・0 件・日本語 IME 変換確定中は起動しない）。起動成功時はホーム画面へ戻して検索状態をリセットし、起動失敗時はエラー表示＋一覧再取得で復旧します。
-- **長押し操作シート (`AppActionSheet`)・生メタデータ閲覧画面 (`AppMetadataScreen`)**: アプリ行の長押し（またはキーボード `Shift+F10` / TalkBack 代替導線）で下部操作シートを開き、「お気に入りに追加／解除」（タップで即時反映＋シート自動閉じ・ドロワー状態維持）、Android 標準のアプリ情報画面（`LauncherApps.startAppDetailsActivity`）、Vaunch 独自の生メタデータ閲覧画面を実行できます。生メタデータ閲覧画面では通常アプリ・WebAPK 双方の基本情報、`PackageManager.GET_META_DATA` のキー・型・値、WebAPK 情報（`startUrl`/`scope`/`themeColor`）、および「取得成功（0 件）」「取得不可」「取得失敗」を区別して表示します。
-- **設定画面 (`SettingsScreen`)・お気に入り管理画面 (`FavoritesSettingsScreen`)**: 実装済みのカテゴリ（`ホーム画面`、`ランチャー`、`開発・診断`、`Vaunch について`）を Vaunch 独自のミニマルデザインで提供します。`ホーム画面` ではお気に入り配置の 3 択切替と専用子画面「お気に入りの管理」（上へ／下へボタンによる並べ替え・即時解除・利用不可アプリの表示）を提供し、共通のバージョン付き設定永続化基盤（Android `SharedPreferences` 正本＋`localStorage` 初回描画ミラー、初期読込前操作キュー再適用、未来スキーマ保護、保存失敗時の再試行／復元）で端末内保存します。
+- **ホーム画面 (`HomeScreen`)**: 左揃えの大きな横並び時計（秒なし・分単位更新・バックグラウンド抑制）と曜日付き日付、お気に入り一覧（見出しなし・0 件時は非表示・配置は上寄り／中央／下寄りから設定可能・初期値下寄り、多数登録時は先頭見切れのない安全スクロール＋上スワイプ共存）、右上の歯車ボタン（設定）、下部中央の全アプリボタン。空白領域の上スワイプでアプリドロワー、空白領域の長押しで設定を開きます。600 CSS px 以上では時計・日付とお気に入りを 2 カラム横並びで配置します。ホームのお気に入りアイコンは最優先で非同期取得します。
+- **全画面アプリドロワー (`AppsScreen`)**: 下から CSS `transform` でスライド表示（`prefers-reduced-motion` 対応）。ヘッダーはアプリ件数と閉じるボタンのみ、下部に検索欄を固定配置。通常時は `A〜Z`・`日本語`・`その他` のグループ分け（600 CSS px 以上はグループ内 2 列・行優先）、検索中は見出しを省略し `完全一致 > 前方一致 > 部分一致 > パッケージ名一致` でランク付けして先頭候補を強調表示します。`Enter` で先頭候補を起動（空クエリ・0 件・日本語 IME 変換確定中は起動しない）。起動成功時はホーム画面へ戻して検索状態をリセットし、起動失敗時はエラー表示＋一覧再取得で復旧します。ドロワーが実際に開いている間のみ `IntersectionObserver`（`rootMargin: 240px 0px`）で可視行・近傍行のアイコンをマイクロバッチ遅延取得します。
+- **長押し操作シート (`AppActionSheet`)・生メタデータ閲覧画面 (`AppMetadataScreen`)**: アプリ行の長押し（またはキーボード `Shift+F10` / TalkBack 代替導線）で下部操作シートを開き、「お気に入りに追加／解除」（タップで即時反映＋シート自動閉じ・ドロワー状態維持）、Android 標準のアプリ情報画面（`LauncherApps.startAppDetailsActivity`）、Vaunch 独自の生メタデータ閲覧画面を実行できます。操作シート・メタデータ画面でも共通のアイコン表示（`32px`）を利用します。生メタデータ閲覧画面では通常アプリ・WebAPK 双方の基本情報、`PackageManager.GET_META_DATA` のキー・型・値、WebAPK 情報（`startUrl`/`scope`/`themeColor`）、および「取得成功（0 件）」「取得不可」「取得失敗」を区別して表示します。
+- **設定画面 (`SettingsScreen`)・お気に入り管理画面 (`FavoritesSettingsScreen`)**: 実装済みのカテゴリ（`ホーム画面`、`ランチャー`、`開発・診断`、`Vaunch について`）を Vaunch 独自のミニマルデザインで提供します。`ホーム画面` ではお気に入り配置の 3 択切替と専用子画面「お気に入りの管理」（上へ／下へボタンによる並べ替え・即時解除・利用不可アプリの表示）を提供し、共通のバージョン付き設定永続化基盤（Android `SharedPreferences` 正本＋`localStorage` 初回描画ミラー、初期読込前操作キュー再適用、未来スキーマ保護、保存失敗時の再試行／復元）で端末内保存します。`開発・診断` ではアプリ一覧の手動更新に加え、「アイコンキャッシュをクリア」およびメモリ／ディスクキャッシュ使用量の確認を行えます。
 
 ### 設計上の意図的な調整点と互換性メモ
 
 1. **Pure Vapor + Pure CSS 構成（Router / Pinia / UI フレームワーク不使用）**
    - バンドルサイズと起動時間を最小化するため、Vue 標準のリアクティビティと Pure CSS で画面遷移・テーマ・レスポンシブを実装しています。
-2. **アプリアイコンのフォールバック表示（#7 まで）**
-   - 小型オリジナルカラーアイコン（ホーム 24px / ドロワー 22px）のレイアウト枠を用意し、#7 実装まではレイアウトシフトを防ぐモノグラムフォールバックを表示します。
+2. **アプリアイコンの非同期・遅延取得と専用仮想ルート配信（#7）**
+   - `getApps()` 時の全件アイコン一括取得や Base64 転送を避け、専用ネイティブスレッドプール（`vaunch-icon-worker` 2 スレッド）で `LauncherActivityInfo.getBadgedIcon()`（`DENSITY_XXXHIGH`）から `128×128 px` 透過付き WebP（品質 90）を生成します。
+   - `@capacitor/android@8.6.2` の `Bridge.setWebViewClient` を利用した最小拡張 `VaunchBridgeWebViewClient` が、厳密な Origin（`scheme` / `host` / `port` / `userInfo`）・`GET`・非メインフレーム・ハッシュパス検証（`^/_vaunch_icon_/([0-9a-f]{32})\.webp$`）のもとでネイティブキャッシュから直接配信します（応答ヘッダ: `Cache-Control: private, max-age=86400`、404 は `no-store`）。URL に `?g=<cacheEpoch>&r=<entryRevision>` を付与することでキャッシュ削除・強制再生成・アプリ更新時の WebView キャッシュ整合を保証しています。
+   - ネイティブ 2 層キャッシュ（L1: エンコード済み `ByteArray` `LruCache` 2 MB・`onTrimMemory` 連動解放 / L2: `cacheDir/vaunch_icons/` 8 MB・500 件・80% ウォーターマーク LRU ＋ ハッシュのみの軽量永続インデックス `index.v1`）と一時ファイル原子的リネーム（リネーム失敗時は完成ファイルへ直接上書きせず、配信時も WebP ヘッダとサイズ整合を検証）を備えています。
+   - `AdaptiveIconDrawable` は既定で OS 標準マスク（`system`）を尊重しつつ、描画基盤・キャッシュキーは将来の `#9` 向けに `system` / `rounded` / `circle` に対応済みです。サイズ調整用 CSS 変数（`--icon-size-home: 24px` / `--icon-size-drawer: 22px` / `--icon-size-sheet: 32px`）を定義し、サイズ・形状の設定 UI と永続化は `#9` の責務としています。
 3. **Vize Corsa 型チェッカーと `createVaporApp` の型互換性（暫定対応）**
    - `@vizejs/vite-plugin@0.797.0` のコンパイラは `<script setup lang="ts" vapor>` を `defineVaporComponent(__vapor: true)` として正しく Vapor 出力しますが、型チェッカー（Corsa 仮想プロジェクト）は `.vue` モジュールのエクスポート型を通常の VDOM コンポーネント型として生成します。
    - このため `src/main.ts` のみ `App as unknown as Parameters<typeof createVaporApp>[0]` の明示的な型適合を行っています。Vize 側の Vapor 型出力対応後に削除可能です。
@@ -146,6 +149,10 @@ Android ネイティブ（`VaunchApplication` / `MainActivity` / `LauncherPlugin
 
 ### 機能チェックリスト
 
+- [ ] アプリアイコン表示（#7）: ホーム（24px）・ドロワー（22px）・操作シート/メタデータ画面（32px）・お気に入り管理画面で通常アプリおよび WebAPK（例: Offtone 等）のオリジナルカラーアイコンが表示され、`AdaptiveIconDrawable` が端末標準マスク（Pixel なら円形等）で余計なグレー背景枠なく描画されること、WebAPK はアイコンと控えめな `WEB` ラベルが併用されること
+- [ ] アイコンの遅延取得・優先取得・折りたたみ追従（#7）: ホームお気に入りアイコンが最優先で表示され、ドロワーを閉じた状態ではドロワー用アイコン取得が走らないこと。ドロワーを開くと可視範囲から順に読み込まれ、Pixel 10 Pro Fold の開閉（1 列↔2 列・画面密度変化）でキャッシュ再生成やちらつきなく 2 列可視分が補完されること
+- [ ] アイコンキャッシュ整合性・失敗フォールバック（#7）: 取得失敗・不在時はレイアウトシフトなくモノグラムを維持したままアプリ起動・メタデータ閲覧が可能なこと。アプリ更新・アンインストール後のコールドスタート／「設定 > 開発・診断 > アプリ一覧を手動更新」／「アイコンキャッシュをクリア」で最新アイコンへ更新され、`アイコンキャッシュ` 診断値も整合すること
+- [ ] アイコン配信のプライバシー・復旧互換（#7）: `adb logcat -s VaunchPerf VaunchWebApk Capacitor/Plugin Capacitor/Console Capacitor` にパッケージ名・コンポーネント名・アプリ名・生パスが出力されないこと、および `chrome://crash` による WebView レンダラー復旧後もアイコンが継続表示されること
 - [ ] お気に入りの登録・解除・起動: 全アプリ一覧およびホーム画面の長押し操作シートから通常アプリ・WebAPK 双方を追加／解除でき、シート自動閉じ・ドロワー状態維持・重複防止・タップ起動が動作すること
 - [ ] お気に入り管理画面と配置設定: 「設定 > ホーム画面」から配置（上寄り／中央／下寄り）を切替・即時反映でき、「お気に入りの管理」で上へ／下へ並べ替え・即時解除できること。Back 1 回目で設定トップ、2 回目でホームへ戻り、明示的 HOME ジェスチャーでは一括でホームへ戻ること
 - [ ] お気に入りの永続化と異常系: `adb shell am force-stop com.mtsgi.vaunch` や端末再起動後もお気に入り順序と配置が復元されること、多数お気に入り登録時に上寄り／中央／下寄りいずれでも先頭切れなくスクロールできて空白上スワイプと競合しないこと、対象アプリのアンインストール後にホームでは非表示・管理画面では「現在利用できません」と表示され再インストールで元位置へ復帰すること
@@ -160,7 +167,6 @@ Android ネイティブ（`VaunchApplication` / `MainActivity` / `LauncherPlugin
 - [ ] 長押し操作シートと生メタデータ閲覧: 長押し後に誤ってアプリ起動しないこと、次の正常タップが抑止されないこと、操作シートから「アプリ情報（Android 標準）」と「メタデータを表示（Vaunch 独自）」を区別して開けること
 - [ ] 通常アプリ（メタデータあり・0 件）および WebAPK（例: Offtone 等）の双方で `GET_META_DATA` のキー・型・値および WebAPK 情報（`startUrl` / `scope` / `themeColor`）が表示され、取得不可・取得失敗時に再取得できること
 - [ ] システムのライト／ダーク切替時に起動画面・背景・テキスト・システムバーアイコン色が一致し、不要な Activity/WebView 再生成が起きないこと
-- [ ] `adb logcat -s VaunchPerf VaunchWebApk Capacitor/Plugin Capacitor/Console` にパッケージ名・アプリ名・URL・メタデータ値・生例外メッセージが出力されないことを確認
 - [ ] 他アプリのインストール / アンインストール / WebAPK 更新後に、コールドスタート後の再検証または設定画面の手動更新で古い情報が消えて最新状態になること、および削除済みアプリをタップした際にクラッシュせずエラー表示＋一覧再取得で復旧すること
 - [ ] プロセス終了・端末再起動・折りたたみ開閉（Pixel 10 Pro Fold）・機内モード（オフライン）後の起動・復帰
 - [ ] WebView レンダラー終了時の自動復旧（1〜2 回目）および連続クラッシュ抑止時のネイティブフォールバック画面（「再試行」「ホームアプリ設定を開く」「Android 設定を開く」）が動作すること
@@ -180,7 +186,7 @@ adb logcat -v time -s VaunchPerf
 adb logcat -v time -s VaunchPerf VaunchWebApk
 
 # プライバシー確認（機微なパッケージ名や URL が Logcat に出ていないか確認）
-adb logcat -v time -s VaunchPerf VaunchWebApk Capacitor/Plugin Capacitor/Console
+adb logcat -v time -s VaunchPerf VaunchWebApk Capacitor/Plugin Capacitor/Console Capacitor
 
 # OS 側のプロセス終了・LMK・WebView レンダラー終了と突き合わせる場合
 adb logcat -v time -s VaunchPerf ActivityManager ActivityTaskManager lmkd cr_ChildProcessLauncher
@@ -199,7 +205,8 @@ adb shell am kill com.mtsgi.vaunch
 # (C) 直近のプロセス終了理由 (ApplicationExitInfo) を OS から直接確認（Android 11+）
 adb shell dumpsys activity exit-info com.mtsgi.vaunch
 
-# (D) メモリ逼迫コールバック (onTrimMemory) の再現・確認
+# (D) メモリ逼迫コールバック (onTrimMemory) の再現・確認（L1 アイコンキャッシュ解放ログ native.iconCacheTrim も確認）
+adb shell am send-trim-memory com.mtsgi.vaunch UI_HIDDEN
 adb shell am send-trim-memory com.mtsgi.vaunch RUNNING_CRITICAL
 adb shell am send-trim-memory com.mtsgi.vaunch COMPLETE
 
@@ -207,21 +214,28 @@ adb shell am send-trim-memory com.mtsgi.vaunch COMPLETE
 adb shell dumpsys meminfo com.mtsgi.vaunch
 adb shell ps -A -o PID,PPID,RSS,NAME | grep -E 'vaunch|webview'
 
-# (F) タスク・Activity スタック構成の確認（複数 MainActivity が生成されていないか確認）
+# (F) ドロワースクロール性能計測（Janky frames %・90th/95th/99th フレーム時間）
+adb shell dumpsys gfxinfo com.mtsgi.vaunch reset
+# ↑実行後、ドロワーを開いて先頭〜末尾まで上下に素早くスクロール（1列・2列、コールド／ウォームキャッシュ双方）
+adb shell dumpsys gfxinfo com.mtsgi.vaunch framestats
+
+# (G) タスク・Activity スタック構成の確認（複数 MainActivity が生成されていないか確認）
 adb shell dumpsys activity activities | grep -E 'Task\{|com\.mtsgi\.vaunch'
 ```
 
 #### 3. 推奨検証シナリオと記録項目
 
-以下の条件で `VaunchPerf` ログおよび `dumpsys meminfo` を採取し、通常復帰と再初期化を分けて記録してください。
+以下の条件で `VaunchPerf` ログ、`dumpsys gfxinfo`、および `dumpsys meminfo` を採取し、通常復帰・再初期化・アイコン有無（ベースライン `main` APK vs `#7` 実装版 APK）を比較記録してください。
 
-1. **短時間の切替（通常復帰）**: 他アプリを起動 → 数秒後にホーム復帰を 10 回繰り返し、`isNormalReturn=true` で `onCreate` / `pageStarted` / `getApps` / `webApkSummaries` が発生しないことを確認。
-2. **長時間の別アプリ利用・メモリ負荷**: カメラ・Chrome・地図・ゲーム等を連続使用した後にホーム復帰し、再読み込みが発生した瞬間の `VaunchPerf`（`pid`/`proc`/`act`/`wv`/`jsBoot`、`process.exitHistory`、`process.onTrimMemory`、`webview.renderProcessGone`、`activity.onConfigurationChanged`）を保存。
-3. **端末開閉・画面回転・構成変更**: Pixel 10 Pro Fold の開閉、回転、ダーク/ライト切替、機内モード ON/OFF を行い、`activity.onConfigurationChanged` のみで `activity.onDestroy` が発生しないことを確認。
-4. **ロック解除・プロセス終了後**: 画面ロック解除、`am kill` 後、`am force-stop` 後の復帰で、キャッシュ即時描画（`js.ui.firstPaint` / `js.ui.listRendered` `source=cache`）、ネイティブ先読み（`native.getApps` `source=prefetch_hit|prefetch_inflight`）、および初回描画後の WebAPK 概要再検証（`js.webApkSummaries` `okCount` / `notFoundCount` / `errorCount`）を記録。
-5. **WebView レンダラー終了・連続クラッシュフォールバック確認（Debug ビルド限定）**:
+1. **アイコン有無の 2 ビルド比較（ベースライン `main` APK vs `#7` APK）**:
+   - 同一端末・同一お気に入り構成で、コールドスタート（`am start -W`、`js.ui.firstPaint`、`js.ui.listRendered`、`js.icons.favoritesReady`）、通常 HOME 復帰 10 回（`isNormalReturn=true` で `native.iconBatch` / `getApps` が走らないこと）、ドロワー全件スクロール（`dumpsys gfxinfo` の Janky frames %・フレーム時間パーセンタイル、キャッシュクリア直後のコールドキャッシュおよび 2 回目のウォームキャッシュ）、およびメモリ消費（`dumpsys meminfo` の TOTAL PSS / Native Heap / WebView レンダラー RSS）を比較記録。
+2. **短時間の切替（通常復帰）**: 他アプリを起動 → 数秒後にホーム復帰を 10 回繰り返し、`isNormalReturn=true` で `onCreate` / `pageStarted` / `getApps` / `webApkSummaries` / `native.iconBatch` が発生しないことを確認。
+3. **長時間の別アプリ利用・メモリ負荷**: カメラ・Chrome・地図・ゲーム等を連続使用した後にホーム復帰し、再読み込みが発生した瞬間の `VaunchPerf`（`pid`/`proc`/`act`/`wv`/`jsBoot`、`process.exitHistory`、`process.onTrimMemory`、`native.iconCacheTrim`、`webview.renderProcessGone`、`activity.onConfigurationChanged`）を保存。
+4. **端末開閉・画面回転・構成変更**: Pixel 10 Pro Fold の開閉、回転、ダーク/ライト切替、機内モード ON/OFF を行い、`activity.onConfigurationChanged` のみで `activity.onDestroy` や既存アイコンの再生成が発生しないことを確認。
+5. **ロック解除・プロセス終了後**: 画面ロック解除、`am kill` 後、`am force-stop` 後の復帰で、キャッシュ即時描画（`js.ui.firstPaint` / `js.ui.listRendered` `source=cache`）、ネイティブ先読み（`native.getApps` `source=prefetch_hit|prefetch_inflight`）、お気に入りアイコンのディスクキャッシュヒット（`native.iconBatch` `diskHits`）、および初回描画後の WebAPK 概要再検証（`js.webApkSummaries`）を記録。
+6. **WebView レンダラー終了・連続クラッシュフォールバック確認（Debug ビルド限定）**:
    - PC の Chrome で `chrome://inspect/#devices` を開き、Vaunch の WebView に対して `inspect` → コンソールで `window.location.href = "chrome://crash"` を実行して `onRenderProcessGone(didCrash=true)` を再現。
-   - 1〜2 回目は `action=recreate_now` で自動復旧し、60 秒以内の 3 回目でプロセスが終了せず `action=show_fallback_now` → `webview.fallbackUiShown` でネイティブフォールバック画面が表示されることを確認。
+   - 1〜2 回目は `action=recreate_now` で自動復旧し、復旧後もアイコンが正常配信・表示されること。60 秒以内の 3 回目でプロセスが終了せず `action=show_fallback_now` → `webview.fallbackUiShown` でネイティブフォールバック画面が表示されることを確認。
    - フォールバック画面表示中に `adb shell am force-stop com.mtsgi.vaunch` → 再起動しても 60 秒以内なら `crashLoopLocked=true` で即フォールバック画面に留まり無限ループしないことを確認。
    - 「ホームアプリ設定を開く」「Android 設定を開く」で設定画面へ脱出できること、および「再試行」タップで履歴クリア後に通常復旧することを確認。
    - バックグラウンド状態の再現: 他アプリを前面にした状態で `chrome://inspect` から同様にクラッシュさせ、`action=defer_until_start`（または 3 回目で `defer_fallback_until_start`）となり、ホーム復帰時の `onStart` で復旧／フォールバック遷移することを確認。
@@ -235,9 +249,9 @@ adb shell dumpsys activity activities | grep -E 'Task\{|com\.mtsgi\.vaunch'
 - 通常のホーム復帰速度は体感上問題なし。
 - ホーム復帰時に時々画面の再読み込みが発生し、復帰が遅くなる事象を確認（発生頻度は不定、原因未特定）。
 
-#### Issue #2 / #3 改善後の実測結果
+#### Issue #2 / #3 / #4 / #7 実装後の実測結果
 
-- **未確認（実機検証待ち）**: 改善前後の初回描画時間・操作可能までの時間・一覧取得時間・`dumpsys meminfo`・再読み込み頻度および実機での真因（プロセス LMK / WebView レンダラー終了 / 構成変更 / その他）、ならびに Issue #3 の実機ジェスチャー・IME・予測型 Back・システムバー・折りたたみ端末表示は、本 PR の APK を実機（Pixel 10 Pro Fold / Pixel 6a）へ導入して計測した後に記録します。
+- **未確認（実機計測待ち）**: ベースライン（`main` APK）と `#7` 実装版 APK の起動時間・通常 HOME 復帰時間・`js.icons.favoritesReady`・`native.iconBatch`・ドロワースクロール（`dumpsys gfxinfo`）・メモリ消費（`dumpsys meminfo` / `ps`）の比較実測値、ならびに実機での `AdaptiveIconDrawable` / WebAPK アイコン視認性・折りたたみ開閉・WebView 復旧後配信は、実機（Pixel 10 Pro Fold / Pixel 6a）へ APK を導入して計測した後に記録します。
 
 #### 未解決事項・次回実機検証で確認すること
 
@@ -246,8 +260,8 @@ adb shell dumpsys activity activities | grep -E 'Task\{|com\.mtsgi\.vaunch'
   2. WebView レンダラープロセス終了（従来の未処理 `onRenderProcessGone` によるプロセス道連れ終了を含む）
   3. Android OS（LMK / メモリ制限等）によるアプリプロセス自体の終了（`process.exitHistory` で理由確定）
   4. 同一 WebView 内でのリロードや別タスク重複（`pageStartSeq` / `startKind=concurrent_activity` / `taskId` で判別）
-- `onRenderProcessGone` のフォアグラウンド／バックグラウンド復旧および連続クラッシュ抑止時のネイティブフォールバック UI（「再試行」「ホームアプリ設定」「Android 設定」）の実機動作確認。
-- キャッシュ併用＋`onCreate` 先読み＋WebAPK 概要再検証＋メタデータ遅延取得によるコールドスタート／再初期化時の体感および数値改善効果、ならびにログ出力に機微情報が含まれないことの実機確認。
+- `onRenderProcessGone` のフォアグラウンド／バックグラウンド復旧および連続クラッシュ抑止時のネイティブフォールバック UI（「再試行」「ホームアプリ設定」「Android 設定」）と、復旧後の `VaunchBridgeWebViewClient` アイコン配信の実機動作確認。
+- ベースライン（`main` APK）vs `#7` 実装版 APK における起動・HOME 復帰・ドロワースクロール・メモリ消費の実測比較、およびログ出力に機微情報が含まれないことの実機確認。
 - 実機 Android IME（Gboard 等）・予測型 Back ジェスチャー・OS 端スワイプ・システムライト／ダーク切替時のステータスバー／ナビゲーションバー視認性と二重余白の有無。
 
 ## 確認状況
@@ -255,12 +269,12 @@ adb shell dumpsys activity activities | grep -E 'Task\{|com\.mtsgi\.vaunch'
 ### 確認済み（開発環境 / 自動チェック / ブラウザモック統合検証）
 
 - `vp run check`（Vize Corsa 型チェック・Vize lint・Oxlint・Vize fmt・Oxfmt）
-- `vp test --run`（検索順位・グループ分け・IME/Enter ガード・ナビゲーション/設定子画面/Back/HOME・ジェスチャー・時計・キャッシュ・同期・Perf サニタイズ・共通設定スキーマ/移行/部分復旧/お気に入り操作・設定競合制御/初期読込前操作再適用/正本読込失敗非上書き/未来スキーマ保護/保存中復元/ミラー更新失敗分離）
+- `vp test --run`（検索順位・グループ分け・IME/Enter ガード・ナビゲーション/設定子画面/Back/HOME・ジェスチャー・時計・キャッシュ・同期・Perf サニタイズ・共通設定スキーマ/移行/部分復旧/お気に入り操作・設定競合制御・`IconLoader` 優先取得/マイクロバッチ/並列上限/複数スコープ重複防止とキャンセル/クリアバリア競合/世代破棄/強制再生成 URL・トークン更新/古い load・error 無視/クールダウン付き有界リトライ/`#5` 向けパッケージ無効化/消失アプリ掃除）
 - `vp build`（Vue 3.6 Pure Vapor ローカルバンドル出力）
-- ブラウザモック環境（Playwright + Chromium）での実ビルド Vue コンポーネント統合回帰検証（初回 0 件空状態、通常アプリ・WebAPK の操作シート登録/解除・シート自動閉じ・ドロワー/検索維持、管理画面の↑↓並べ替え/即時削除/利用不可表示/再インストール自動復帰、配置 3 択・多数お気に入り安全スクロール先頭到達・大画面 2 カラム、リロード復元、保存失敗時の楽観維持/再試行/元に戻す、未来スキーマ保護と明示 2 段階初期化、正本読込失敗保護、設定子画面の Back/HOME 遷移、生メタデータ閲覧の非退行）
+- ブラウザモック環境（Playwright + Chromium）での実ビルド Vue コンポーネント統合回帰検証（ホームお気に入り最優先取得、ドロワー閉鎖中の非取得、ドロワー開放時の `IntersectionObserver` 遅延取得、2 列展開時の自動補完、WebAPK `WEB` ラベル＋操作シート＋生メタデータ閲覧の非退行、画像エラー 1 回自動再生成復旧および 2 連続エラー時のモノグラム確定、設定画面のアイコンキャッシュ表示・キャッシュクリア後の新エポック再取得、`VaunchPerf` プライバシー非漏洩）
 - `npx cap sync android`
-- `./gradlew testDebugUnitTest assembleDebug`（Android JUnit テスト：ログ無害化・クラッシュループ判定・HOME Intent 保留制御・夜間モード判定・`SettingsStore` 直列 I/O と `commit()` 失敗検知、および Debug APK 生成）
+- `./gradlew testDebugUnitTest assembleDebug`（Android JUnit テスト：ログ無害化・クラッシュループ判定・HOME Intent 保留制御・夜間モード判定・`SettingsStore` 直列 I/O・`IconCacheCoreTest` の厳密 Origin/Path ルート検証/クリア競合の非復活/無効化・孤立掃除競合の書き戻し防止/強制再生成 URL 更新/リネーム失敗時の直接上書き禁止と不完全ファイル配信防止/破損インデックス復旧/アプリ更新・アンインストール整合と WebView 復旧後配信/LRU 80% スイープ、および Debug APK 生成）
 
 ### 未確認（Android 実機での検証待ち）
 
-- Pixel 10 Pro Fold / Pixel 6a 実機での全実機検証項目（通常アプリ・WebAPK のお気に入り登録/並べ替え/配置切替/起動、`am force-stop`・端末再起動後の `SharedPreferences` 復元、アンインストール→管理画面利用不可表示→再インストール復帰、多数お気に入りスクロールと上スワイプ共存、通常復帰・長時間利用・メモリ負荷・折りたたみ開閉・ロック解除・プロセス終了後の `VaunchPerf` 実測、実機 IME 表示時の検索欄追従と 2 段階 Back・予測型 Back・OS 端ジェスチャー競合、システムライト／ダーク切替時の起動画面／システムバー視認性、`LauncherApps.startAppDetailsActivity` / `ACTION_HOME_SETTINGS` の実機遷移、実機通常アプリ／WebAPK での生 `GET_META_DATA` 閲覧と Logcat プライバシー確認、`chrome://crash` による WebView レンダラー終了復旧・ネイティブフォールバック脱出確認）
+- Pixel 10 Pro Fold / Pixel 6a 実機での全実機検証項目（実機 `LauncherActivityInfo` からの通常アプリ・WebAPK アイコン描画および `AdaptiveIconDrawable` マスク視認性、ベースライン `main` APK vs `#7` APK の起動・HOME 復帰・`dumpsys gfxinfo` スクロール・`dumpsys meminfo` メモリ比較実測、折りたたみ開閉・密度変化時の表示安定性、アプリ更新・アンインストール後の手動更新／キャッシュクリア整合、`am send-trim-memory` 時の `native.iconCacheTrim` 解放挙動、`VaunchPerf` / `Capacitor` Logcat プライバシー確認、`chrome://crash` による WebView レンダラー終了復旧後のアイコン継続配信およびネイティブフォールバック脱出、お気に入り永続化・IME・予測型 Back・OS 端ジェスチャー・システムライト／ダーク切替・生 `GET_META_DATA` 実機確認）

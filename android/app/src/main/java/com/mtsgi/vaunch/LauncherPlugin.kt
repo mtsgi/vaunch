@@ -26,6 +26,10 @@ class LauncherPlugin : Plugin() {
     fun getApps(call: PluginCall) {
         val forceRefresh = call.getBoolean("forceRefresh", false) ?: false
         val startedAt = SystemClock.elapsedRealtime()
+        val clearSeqAtStart = IconCacheManager.currentClearSeq()
+        if (forceRefresh) {
+            IconCacheManager.invalidateVersionCacheIfInitialized()
+        }
         LauncherAppRepository.getApps(
             context = context,
             forceRefresh = forceRefresh,
@@ -49,6 +53,15 @@ class LauncherPlugin : Plugin() {
                     put("nativeElapsedMs", outcome.snapshot.queryElapsedMs)
                 }
                 call.resolve(result)
+
+                // 正常なアプリ一覧取得後にのみ消失アプリの孤立ディスクキャッシュをバックグラウンド掃除する
+                // （一覧取得失敗時やクリア競合時は削除しない）
+                val activeComponents = outcome.snapshot.apps.map { it.componentName }
+                IconCacheManager.pruneForActiveComponentsAsync(
+                    context = context,
+                    activeComponents = activeComponents,
+                    expectedClearSeq = clearSeqAtStart,
+                )
             },
             onError = { e ->
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
@@ -64,6 +77,142 @@ class LauncherPlugin : Plugin() {
                 call.reject(
                     "Failed to enumerate launchable apps (${e.javaClass.simpleName}).",
                     "QUERY_FAILED",
+                )
+            },
+        )
+    }
+
+    @PluginMethod
+    fun getAppIcons(call: PluginCall) {
+        val rawArray = call.getArray("componentNames")
+        val componentNames = mutableListOf<String>()
+        if (rawArray != null) {
+            for (i in 0 until rawArray.length()) {
+                val comp = rawArray.optString(i, "").trim()
+                if (comp.isNotEmpty()) {
+                    componentNames.add(comp)
+                }
+            }
+        }
+        val maskShape = IconMaskShape.fromId(call.getString("maskShape"))
+        val forceRegenerate = call.getBoolean("forceRegenerate", false) ?: false
+
+        val startedAt = SystemClock.elapsedRealtime()
+        IconCacheManager.resolveBatchAsync(
+            context = context,
+            componentNames = componentNames,
+            maskShape = maskShape,
+            forceRegenerate = forceRegenerate,
+            onSuccess = { outcome ->
+                val entriesObj = JSObject()
+                for ((componentName, res) in outcome.entries) {
+                    val entryObj = JSObject().apply {
+                        put("status", res.status.wireValue)
+                        if (res.url != null) {
+                            put("url", res.url)
+                        }
+                    }
+                    entriesObj.put(componentName, entryObj)
+                }
+
+                PerfTracker.log(
+                    "native.iconBatch",
+                    fields = arrayOf(
+                        "requested" to outcome.requestedCount,
+                        "memHits" to outcome.memHits,
+                        "diskHits" to outcome.diskHits,
+                        "rendered" to outcome.renderedCount,
+                        "notFound" to outcome.notFoundCount,
+                        "unavailable" to outcome.unavailableCount,
+                        "errors" to outcome.errorCount,
+                        "stale" to outcome.staleCount,
+                        "force" to forceRegenerate,
+                        "elapsedMs" to outcome.elapsedMs,
+                    ),
+                )
+
+                val result = JSObject().apply {
+                    put("entries", entriesObj)
+                }
+                call.resolve(result)
+            },
+            onError = { e ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                PerfTracker.log(
+                    "native.iconBatchFailed",
+                    fields = arrayOf(
+                        "error" to e.javaClass.simpleName,
+                        "elapsedMs" to elapsedMs,
+                    ),
+                )
+                call.reject(
+                    "Failed to resolve app icons (${e.javaClass.simpleName}).",
+                    "ICON_BATCH_FAILED",
+                )
+            },
+        )
+    }
+
+    @PluginMethod
+    fun clearIconCache(call: PluginCall) {
+        val startedAt = SystemClock.elapsedRealtime()
+        IconCacheManager.clearAllAsync(
+            context = context,
+            onSuccess = { cleared ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                PerfTracker.log(
+                    "native.iconCacheClear",
+                    fields = arrayOf(
+                        "clearedFiles" to cleared.clearedFiles,
+                        "clearedBytes" to cleared.clearedBytes,
+                        "epoch" to cleared.newEpoch,
+                        "elapsedMs" to elapsedMs,
+                    ),
+                )
+                val result = JSObject().apply {
+                    put("clearedFiles", cleared.clearedFiles)
+                    put("clearedBytes", cleared.clearedBytes)
+                }
+                call.resolve(result)
+            },
+            onError = { e ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                PerfTracker.log(
+                    "native.iconCacheClearFailed",
+                    fields = arrayOf(
+                        "error" to e.javaClass.simpleName,
+                        "elapsedMs" to elapsedMs,
+                    ),
+                )
+                call.reject(
+                    "Failed to clear icon cache (${e.javaClass.simpleName}).",
+                    "ICON_CACHE_CLEAR_FAILED",
+                )
+            },
+        )
+    }
+
+    @PluginMethod
+    fun getIconCacheStats(call: PluginCall) {
+        IconCacheManager.getStatsAsync(
+            context = context,
+            onSuccess = { stats ->
+                val result = JSObject().apply {
+                    put("memoryBytes", stats.memoryBytes)
+                    put("memoryEntries", stats.memoryEntries)
+                    put("diskBytes", stats.diskBytes)
+                    put("diskEntries", stats.diskEntries)
+                }
+                call.resolve(result)
+            },
+            onError = { e ->
+                PerfTracker.log(
+                    "native.iconCacheStatsFailed",
+                    fields = arrayOf("error" to e.javaClass.simpleName),
+                )
+                call.reject(
+                    "Failed to inspect icon cache stats (${e.javaClass.simpleName}).",
+                    "ICON_CACHE_STATS_FAILED",
                 )
             },
         )

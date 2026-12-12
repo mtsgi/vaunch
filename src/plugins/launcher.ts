@@ -81,8 +81,42 @@ export interface SaveSettingsResult {
   bytes?: number;
 }
 
+export type IconMaskShape = "system" | "rounded" | "circle";
+
+export type AppIconEntryStatus = "ok" | "not_found" | "unavailable" | "error" | "stale";
+
+export interface AppIconEntry {
+  status: AppIconEntryStatus;
+  url?: string;
+}
+
+export interface GetAppIconsOptions {
+  componentNames: string[];
+  maskShape?: IconMaskShape;
+  forceRegenerate?: boolean;
+}
+
+export interface GetAppIconsResult {
+  entries: Record<string, AppIconEntry>;
+}
+
+export interface ClearIconCacheResult {
+  clearedFiles: number;
+  clearedBytes: number;
+}
+
+export interface IconCacheStats {
+  memoryBytes: number;
+  memoryEntries: number;
+  diskBytes: number;
+  diskEntries: number;
+}
+
 export interface LauncherPlugin {
   getApps(options?: GetAppsOptions): Promise<GetAppsResult>;
+  getAppIcons(options: GetAppIconsOptions): Promise<GetAppIconsResult>;
+  clearIconCache(): Promise<ClearIconCacheResult>;
+  getIconCacheStats(): Promise<IconCacheStats>;
   getAppMetadata(options: { packageName: string }): Promise<AppMetadataResult>;
   getWebApkSummaries(options: {
     packageNames: string[];
