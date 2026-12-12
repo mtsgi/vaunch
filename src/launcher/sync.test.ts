@@ -576,4 +576,219 @@ describe("createAppsFetchRunner control flow", () => {
     expect(errorCount).toBe(0);
     expect(isLoading).toBe(false);
   });
+
+  it("discards older-generation fetch when a new auto-sync event arrives mid-flight and runs follow-up with merged packages", async () => {
+    const coordinator = new AppsSyncCoordinator();
+    interface FetchRes {
+      apps: LauncherApp[];
+      changeSeq: number;
+    }
+    const pendingRequests: Array<{ deferred: Deferred<FetchRes> }> = [];
+    const discardedTriggers: string[] = [];
+    const appliedHistory: Array<{
+      apps: LauncherApp[];
+      packages: readonly string[];
+      changeSeq: number;
+    }> = [];
+
+    const runFetch = createAppsFetchRunner<FetchRes>({
+      coordinator,
+      extractChangeSeq: (res) => res.changeSeq,
+      executeFetch: () => {
+        const deferred = createDeferred<FetchRes>();
+        pendingRequests.push({ deferred });
+        return deferred.promise;
+      },
+      onLoadingChange: () => {},
+      onSuccess: (result, _token, _elapsed, ctx) => {
+        appliedHistory.push({
+          apps: result.apps,
+          packages: ctx.effectiveChangedPackages,
+          changeSeq: result.changeSeq,
+        });
+      },
+      onDiscarded: (token) => {
+        discardedTriggers.push(token.trigger);
+      },
+    });
+
+    // 1. Auto sync #1 starts for pkgA (seq=1)
+    const p1 = runFetch({ trigger: "auto", packages: ["com.example.pkgA"], changeSeq: 1 });
+    expect(pendingRequests).toHaveLength(1);
+
+    // 2. While #1 is still in flight, new event arrives for pkgB (seq=2)
+    const p2 = runFetch({ trigger: "auto", packages: ["com.example.pkgB"], changeSeq: 2 });
+    expect(pendingRequests).toHaveLength(1);
+
+    // 3. Old generation #1 resolves with changeSeq=1 (< 2) -> must be discarded!
+    pendingRequests[0].deferred.resolve({
+      apps: [makeWebApk("org.chromium.webapk.old")],
+      changeSeq: 1,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(discardedTriggers).toEqual(["auto"]);
+    expect(appliedHistory).toHaveLength(0);
+    expect(pendingRequests).toHaveLength(2);
+
+    // 4. Follow-up auto sync #2 resolves with changeSeq=2 -> applied with BOTH pkgA and pkgB
+    const freshApps = [makeWebApk("org.chromium.webapk.new")];
+    pendingRequests[1].deferred.resolve({ apps: freshApps, changeSeq: 2 });
+    await Promise.all([p1, p2]);
+
+    expect(appliedHistory).toHaveLength(1);
+    expect(appliedHistory[0].apps).toEqual(freshApps);
+    expect(appliedHistory[0].changeSeq).toBe(2);
+    expect(new Set(appliedHistory[0].packages)).toEqual(
+      new Set(["com.example.pkgA", "com.example.pkgB"]),
+    );
+  });
+
+  it("skips redundant follow-up auto-sync when in-flight fetch already captured >= queued changeSeq while preserving package invalidation", async () => {
+    const coordinator = new AppsSyncCoordinator();
+    interface FetchRes {
+      apps: LauncherApp[];
+      changeSeq: number;
+    }
+    const pendingRequests: Array<{ deferred: Deferred<FetchRes> }> = [];
+    const appliedPackages: string[][] = [];
+
+    const runFetch = createAppsFetchRunner<FetchRes>({
+      coordinator,
+      extractChangeSeq: (res) => res.changeSeq,
+      executeFetch: () => {
+        const deferred = createDeferred<FetchRes>();
+        pendingRequests.push({ deferred });
+        return deferred.promise;
+      },
+      onLoadingChange: () => {},
+      onSuccess: (_result, _token, _elapsed, ctx) => {
+        appliedPackages.push([...ctx.effectiveChangedPackages]);
+      },
+    });
+
+    const pInitial = runFetch(false);
+    const pQueuedAuto = runFetch({
+      trigger: "auto",
+      packages: ["com.example.alreadyIncluded"],
+      changeSeq: 2,
+    });
+
+    // Initial fetch started at baseChangeSeq=2 (already includes changeSeq=2)
+    pendingRequests[0].deferred.resolve({ apps: [], changeSeq: 2 });
+    await Promise.all([pInitial, pQueuedAuto]);
+
+    expect(pendingRequests).toHaveLength(1);
+    expect(appliedPackages).toEqual([["com.example.alreadyIncluded"]]);
+  });
+
+  it("resumes interrupted WebAPK summary revalidation when an unrelated normal app updates mid-flight, and skips WebAPK IPC once settled", () => {
+    const coordinator = new AppsSyncCoordinator();
+
+    // 1. Initial list fetch completes on generation 1 and marks full WebAPK revalidation needed
+    const bootToken = coordinator.beginListFetch(false)!;
+    coordinator.finishListFetchWithNext(bootToken);
+    coordinator.markWebApkRevalidationNeeded({ full: true });
+
+    const initialTargets = coordinator.getPendingWebApkRevalidationTargets([
+      "org.chromium.webapk.a",
+      "org.chromium.webapk.b",
+    ]);
+    expect(initialTargets.isFullRevalidation).toBe(true);
+    expect(new Set(initialTargets.packages)).toEqual(
+      new Set(["org.chromium.webapk.a", "org.chromium.webapk.b"]),
+    );
+
+    const inFlightSummaryToken = coordinator.beginSummaryRevalidation(bootToken.listGeneration, {
+      targetPackages: initialTargets.packages,
+      isFullRevalidation: initialTargets.isFullRevalidation,
+    })!;
+
+    // 2. While WebAPK summary revalidation is in flight, an UNRELATED normal app updates -> generation 2
+    const normalAutoToken = coordinator.beginAutoListFetch({
+      packages: ["com.example.calculator"],
+      changeSeq: 1,
+    })!;
+    expect(coordinator.isCurrentSummaryRequest(inFlightSummaryToken)).toBe(false);
+    coordinator.finishListFetchWithNext(normalAutoToken);
+
+    // Stale summary returns and is discarded (markWebApkRevalidationCompleted is NOT called)
+    coordinator.markWebApkRevalidationCompleted(inFlightSummaryToken);
+
+    // Because initial WebAPK revalidation was discarded, targets MUST remain pending and resume on gen 2!
+    const resumedTargets = coordinator.getPendingWebApkRevalidationTargets([
+      "org.chromium.webapk.a",
+      "org.chromium.webapk.b",
+    ]);
+    expect(resumedTargets.isFullRevalidation).toBe(true);
+    expect(new Set(resumedTargets.packages)).toEqual(
+      new Set(["org.chromium.webapk.a", "org.chromium.webapk.b"]),
+    );
+
+    // 3. Resumed WebAPK summary revalidation completes cleanly on generation 2
+    const gen2SummaryToken = coordinator.beginSummaryRevalidation(normalAutoToken.listGeneration, {
+      targetPackages: resumedTargets.packages,
+      isFullRevalidation: resumedTargets.isFullRevalidation,
+    })!;
+    coordinator.markWebApkRevalidationCompleted(gen2SummaryToken);
+
+    // 4. Subsequent unrelated normal app update on generation 3 must NOT re-fetch WebAPK summaries!
+    const normalAutoToken2 = coordinator.beginAutoListFetch({
+      packages: ["com.example.notes"],
+      changeSeq: 2,
+    })!;
+    coordinator.finishListFetchWithNext(normalAutoToken2);
+    const nextTargets = coordinator.getPendingWebApkRevalidationTargets([
+      "org.chromium.webapk.a",
+      "org.chromium.webapk.b",
+    ]);
+    expect(nextTargets.packages).toEqual([]);
+    expect(nextTargets.isFullRevalidation).toBe(false);
+  });
+
+  it("preserves packages from a failed auto-sync into a queued follow-up auto-sync", async () => {
+    const coordinator = new AppsSyncCoordinator();
+    interface FetchRes {
+      apps: LauncherApp[];
+      changeSeq: number;
+    }
+    const pendingRequests: Array<{ deferred: Deferred<FetchRes> }> = [];
+    const currentErrors: boolean[] = [];
+    const appliedPackages: string[][] = [];
+
+    const runFetch = createAppsFetchRunner<FetchRes>({
+      coordinator,
+      extractChangeSeq: (res) => res.changeSeq,
+      executeFetch: () => {
+        const deferred = createDeferred<FetchRes>();
+        pendingRequests.push({ deferred });
+        return deferred.promise;
+      },
+      onLoadingChange: () => {},
+      onSuccess: (_res, _token, _elapsed, ctx) => {
+        appliedPackages.push([...ctx.effectiveChangedPackages]);
+      },
+      onError: (_err, _token, isCurrent) => {
+        currentErrors.push(isCurrent);
+      },
+    });
+
+    const p1 = runFetch({ trigger: "auto", packages: ["com.example.pkg1"], changeSeq: 1 });
+    const p2 = runFetch({ trigger: "auto", packages: ["com.example.pkg2"], changeSeq: 2 });
+
+    // First auto-sync rejects while second is already queued -> error is non-current and pkg1 merges into #2
+    pendingRequests[0].deferred.reject(new Error("TEMP_FAIL"));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(currentErrors).toEqual([false]);
+    expect(pendingRequests).toHaveLength(2);
+
+    pendingRequests[1].deferred.resolve({ apps: [], changeSeq: 2 });
+    await Promise.all([p1, p2]);
+
+    expect(appliedPackages).toHaveLength(1);
+    expect(new Set(appliedPackages[0])).toEqual(new Set(["com.example.pkg1", "com.example.pkg2"]));
+  });
 });

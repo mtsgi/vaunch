@@ -285,16 +285,21 @@ export function extractWebApkSummaryMap(
 
 /**
  * getApps() 直後（WebAPK 再検証完了前）に、依然インストールされている WebAPK の既知サマリを一時引き継ぎする。
- * 削除されたアプリは freshApps に含まれないため自動的に除外される。
+ * 削除されたアプリは freshApps に含まれないため自動的に除外され、excludePackages に含まれる更新対象も
+ * 旧サマリ引き継ぎを抑止して最新再検証で置き換える。
  */
 export function carryOverCachedWebApkSummaries(
   freshApps: readonly LauncherApp[],
   previousApps: readonly LauncherApp[],
+  excludePackages?: ReadonlySet<string>,
 ): LauncherApp[] {
   const known = extractWebApkSummaryMap(previousApps);
   return freshApps.map((app) => {
     if (!app.isWebApk) {
       return app;
+    }
+    if (excludePackages?.has(app.packageName)) {
+      return withReplacedWebApk(app, undefined);
     }
     const existing = known[app.packageName];
     if (!existing) {

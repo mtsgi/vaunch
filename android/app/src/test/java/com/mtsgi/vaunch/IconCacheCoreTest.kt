@@ -1012,4 +1012,279 @@ class IconCacheCoreTest {
         val bytesV3Disk = coordinator.openVerifiedIconBytes(v3.hash, v3.epoch, v3.revision)
         assertArrayEquals(bytesV3Mem, bytesV3Disk)
     }
+
+    @Test
+    fun twoPhaseInvalidate_blocksOldL2ReuseAndDeliveryBeforeDiskDeleteCompletesWhilePreservingUnrelated() {
+        val dir = tempFolder.newFolder("two_phase_pending_disk")
+        val diskStore = IconDiskCacheStore(directory = dir)
+        val memCache = ByteArrayLruCache(maxSizeBytes = 1024 * 1024)
+        val targetRenderSeq = AtomicInteger(0)
+        val otherRenderSeq = AtomicInteger(0)
+
+        val coordinator = IconCacheCoordinator(
+            diskStore = diskStore,
+            memoryCache = memCache,
+            // 同一 versionStamp (同じ contentHash) でも無効化後に旧 L2 を再利用させないことを検証
+            versionProvider = { PackageVersionLookup.Found(PackageVersionStamp(1L, 1_000L)) },
+            iconRenderer = { comp, _ ->
+                if (comp == "com.example.target/.Main") {
+                    val seq = targetRenderSeq.incrementAndGet()
+                    IconRenderOutcome.Success(createValidWebpBytes(80 + seq * 16, tag = seq.toByte()))
+                } else {
+                    val seq = otherRenderSeq.incrementAndGet()
+                    IconRenderOutcome.Success(createValidWebpBytes(92, tag = (100 + seq).toByte()))
+                }
+            },
+        )
+
+        val oldTarget = coordinator.resolveComponent("com.example.target/.Main")
+        val other = coordinator.resolveComponent("com.example.other/.Main")
+        assertEquals(IconResolveStatus.OK, oldTarget.status)
+        assertEquals(IconResolveStatus.OK, other.status)
+        val oldTargetUrl = parseIconUrl(oldTarget.url)
+        val otherUrl = parseIconUrl(other.url)
+        assertTrue(File(dir, "${oldTargetUrl.hash}.webp").exists())
+
+        // Phase 1 のみ実行（Phase 2 の L2 ディスク削除はまだ待機中）
+        val token = coordinator.beginInvalidatePackages(listOf("com.example.target"))
+        assertFalse(token.isEmpty())
+        assertTrue("Old L2 file still exists on disk until phase 2 runs", File(dir, "${oldTargetUrl.hash}.webp").exists())
+
+        // L2 削除完了前であっても、旧 URL の配信は 404 (null) で遮断される
+        assertNull(coordinator.openVerifiedIconBytes(oldTargetUrl.hash, oldTargetUrl.epoch, oldTargetUrl.revision))
+
+        // 無関係なアプリ (com.example.other) は L1 キャッシュのまま即ヒットし配信も継続する
+        val otherHit = coordinator.resolveComponent("com.example.other/.Main")
+        assertEquals(IconResolveSource.MEMORY_HIT, otherHit.source)
+        assertNotNull(coordinator.openVerifiedIconBytes(otherUrl.hash, otherUrl.epoch, otherUrl.revision))
+
+        // L2 削除完了前に対象アプリを再解決しても、旧 L2 ファイルを再利用せず必ず再生成する
+        val freshTarget = coordinator.resolveComponent("com.example.target/.Main")
+        assertEquals(IconResolveStatus.OK, freshTarget.status)
+        assertEquals(IconResolveSource.RENDERED, freshTarget.source)
+        assertEquals(2, targetRenderSeq.get())
+        val freshTargetUrl = parseIconUrl(freshTarget.url)
+        assertTrue(freshTargetUrl.revision > oldTargetUrl.revision)
+
+        // 新規生成されたアイコンが正常配信される
+        val freshBytes = coordinator.openVerifiedIconBytes(freshTargetUrl.hash, freshTargetUrl.epoch, freshTargetUrl.revision)
+        assertArrayEquals(createValidWebpBytes(80 + 2 * 16, tag = 2), freshBytes)
+    }
+
+    @Test
+    fun delayedL2DeleteAfterFreshRender_preservesLatestGenerationIcon() {
+        val dir = tempFolder.newFolder("delayed_l2_delete")
+        val diskStore = IconDiskCacheStore(directory = dir)
+        val memCache = ByteArrayLruCache(maxSizeBytes = 1024 * 1024)
+        val version = AtomicLong(1L)
+        val renderSeq = AtomicInteger(0)
+
+        val coordinator = IconCacheCoordinator(
+            diskStore = diskStore,
+            memoryCache = memCache,
+            versionProvider = { PackageVersionLookup.Found(PackageVersionStamp(version.get(), version.get() * 1_000L)) },
+            iconRenderer = { _, _ ->
+                val seq = renderSeq.incrementAndGet()
+                IconRenderOutcome.Success(createValidWebpBytes(76 + seq * 20, tag = seq.toByte()))
+            },
+        )
+
+        // v1 をキャッシュ（2 形状で 2 ファイル作成し、片方だけ先に最新化されるケースも検証）
+        val v1System = coordinator.resolveComponent("com.example.app/.Main", maskShape = IconMaskShape.SYSTEM)
+        val v1Circle = coordinator.resolveComponent("com.example.app/.Main", maskShape = IconMaskShape.CIRCLE)
+        val v1CircleUrl = parseIconUrl(v1Circle.url)
+        assertEquals(2, coordinator.stats().diskEntries)
+
+        // Phase 1: パッケージ無効化開始
+        val token = coordinator.beginInvalidatePackages(listOf("com.example.app"))
+
+        // Phase 2 が遅延している間に v2 の SYSTEM アイコン生成が完了する
+        version.set(2L)
+        val v2System = coordinator.resolveComponent("com.example.app/.Main", maskShape = IconMaskShape.SYSTEM)
+        assertEquals(IconResolveStatus.OK, v2System.status)
+        assertEquals(IconResolveSource.RENDERED, v2System.source)
+        val v2SystemUrl = parseIconUrl(v2System.url)
+
+        // 遅延していた Phase 2 (completeInvalidatePackagesDisk) が後から実行される
+        val removed = coordinator.completeInvalidatePackagesDisk(token)
+        // 旧世代 (v1 CIRCLE) は削除され、最新世代 (v2 SYSTEM) は保護される
+        assertEquals(1, removed)
+        assertFalse(File(dir, "${v1CircleUrl.hash}.webp").exists())
+        assertTrue(File(dir, "${v2SystemUrl.hash}.webp").exists())
+        assertEquals(1, coordinator.stats().diskEntries)
+
+        // 最新アイコンが L1・L2 双方から正常配信でき、v1 は拒否される
+        assertNotNull(coordinator.openVerifiedIconBytes(v2SystemUrl.hash, v2SystemUrl.epoch, v2SystemUrl.revision))
+        coordinator.evictAllMemory()
+        assertNotNull(coordinator.openVerifiedIconBytes(v2SystemUrl.hash, v2SystemUrl.epoch, v2SystemUrl.revision))
+        val v1SystemUrl = parseIconUrl(v1System.url)
+        assertNull(coordinator.openVerifiedIconBytes(v1SystemUrl.hash, v1SystemUrl.epoch, v1SystemUrl.revision))
+    }
+
+    @Test
+    fun continuousSamePackageUpdatesAndClearAllConflict_keepLatestAndAvoidStaleDeletes() {
+        val dir = tempFolder.newFolder("continuous_updates_clear")
+        val diskStore = IconDiskCacheStore(directory = dir)
+        val memCache = ByteArrayLruCache(maxSizeBytes = 1024 * 1024)
+        val version = AtomicLong(1L)
+        val renderSeq = AtomicInteger(0)
+
+        val coordinator = IconCacheCoordinator(
+            diskStore = diskStore,
+            memoryCache = memCache,
+            versionProvider = { PackageVersionLookup.Found(PackageVersionStamp(version.get(), version.get() * 1_000L)) },
+            iconRenderer = { _, _ ->
+                val seq = renderSeq.incrementAndGet()
+                IconRenderOutcome.Success(createValidWebpBytes(80 + seq * 12, tag = seq.toByte()))
+            },
+        )
+
+        coordinator.resolveComponent("com.example.rapid/.Main")
+        val staleGen0Snapshot = coordinator.captureBatchSnapshot(listOf("com.example.rapid/.Main"))
+
+        // 同一パッケージの連続更新 (gen=1 -> gen=2)
+        val token1 = coordinator.beginInvalidatePackages(listOf("com.example.rapid"))
+        val staleGen1Snapshot = coordinator.captureBatchSnapshot(listOf("com.example.rapid/.Main"))
+        val token2 = coordinator.beginInvalidatePackages(listOf("com.example.rapid"))
+
+        // 旧世代スナップショットはいずれも STALE
+        assertEquals(
+            IconResolveStatus.STALE,
+            coordinator.resolveComponent("com.example.rapid/.Main", batchSnapshot = staleGen0Snapshot).status,
+        )
+        assertEquals(
+            IconResolveStatus.STALE,
+            coordinator.resolveComponent("com.example.rapid/.Main", batchSnapshot = staleGen1Snapshot).status,
+        )
+
+        // gen=2 の最新アイコンを生成
+        version.set(3L)
+        val latest = coordinator.resolveComponent("com.example.rapid/.Main")
+        assertEquals(IconResolveStatus.OK, latest.status)
+        val latestUrl = parseIconUrl(latest.url)
+
+        // 遅延していた token1 / token2 の L2 削除が順序逆転で走っても最新 gen=2 キャッシュを消さない
+        coordinator.completeInvalidatePackagesDisk(token2)
+        coordinator.completeInvalidatePackagesDisk(token1)
+        assertTrue(File(dir, "${latestUrl.hash}.webp").exists())
+        assertNotNull(coordinator.openVerifiedIconBytes(latestUrl.hash, latestUrl.epoch, latestUrl.revision))
+
+        // さらに clearAll() との競合: 無効化トークン取得後に clearAll() して再生成した場合、
+        // 古い clearSeq のトークンが新キャッシュを誤削除しない
+        val tokenBeforeClear = coordinator.beginInvalidatePackages(listOf("com.example.rapid"))
+        coordinator.clearAll()
+        val afterClear = coordinator.resolveComponent("com.example.rapid/.Main")
+        assertEquals(IconResolveStatus.OK, afterClear.status)
+        val afterClearUrl = parseIconUrl(afterClear.url)
+        assertEquals(0, coordinator.completeInvalidatePackagesDisk(tokenBeforeClear))
+        assertTrue(File(dir, "${afterClearUrl.hash}.webp").exists())
+        assertNotNull(coordinator.openVerifiedIconBytes(afterClearUrl.hash, afterClearUrl.epoch, afterClearUrl.revision))
+    }
+
+    @Test
+    fun staleAppListResult_cannotRollbackAuthoritativeListOrPruneNewApps() {
+        val dir = tempFolder.newFolder("stale_list_no_rollback")
+        val diskStore = IconDiskCacheStore(directory = dir)
+        val memCache = ByteArrayLruCache(maxSizeBytes = 1024 * 1024)
+
+        val coordinator = IconCacheCoordinator(
+            diskStore = diskStore,
+            memoryCache = memCache,
+            versionProvider = { PackageVersionLookup.Found(PackageVersionStamp(1L, 1_000L)) },
+            iconRenderer = { _, _ -> IconRenderOutcome.Success(createValidWebpBytes(96)) },
+        )
+
+        // 新しい一覧結果 (changeSeq=2, queryOrderSeq=2): appA と appB が存在
+        val newerEpoch = coordinator.recordAuthoritativeAppList(
+            activeComponents = listOf("com.example.a/.Main", "com.example.b/.Main"),
+            snapshotChangeSeq = 2L,
+            snapshotQueryOrderSeq = 2L,
+            currentChangeSeq = 2L,
+        )
+        assertNotNull(newerEpoch)
+
+        val iconA = coordinator.resolveComponent("com.example.a/.Main")
+        val iconB = coordinator.resolveComponent("com.example.b/.Main")
+        assertEquals(IconResolveStatus.OK, iconA.status)
+        assertEquals(IconResolveStatus.OK, iconB.status)
+        val urlB = parseIconUrl(iconB.url)
+
+        // 古い一覧結果 (changeSeq=1, queryOrderSeq=1, appB 未反映) が遅れて到着 -> 拒否され巻き戻らない
+        val staleEpoch = coordinator.recordAuthoritativeAppList(
+            activeComponents = listOf("com.example.a/.Main"),
+            snapshotChangeSeq = 1L,
+            snapshotQueryOrderSeq = 1L,
+            currentChangeSeq = 2L,
+        )
+        assertNull(staleEpoch)
+
+        // 同一 changeSeq=2 でも古い queryOrderSeq=1 は拒否される
+        val staleOrderEpoch = coordinator.recordAuthoritativeAppList(
+            activeComponents = listOf("com.example.a/.Main"),
+            snapshotChangeSeq = 2L,
+            snapshotQueryOrderSeq = 1L,
+            currentChangeSeq = 2L,
+        )
+        assertNull(staleOrderEpoch)
+
+        // 取得後に currentChangeSeq=3 へ進んだスナップショット (snapshotChangeSeq=2 < 3) も拒否される
+        val overtakenEpoch = coordinator.recordAuthoritativeAppList(
+            activeComponents = listOf("com.example.a/.Main"),
+            snapshotChangeSeq = 2L,
+            snapshotQueryOrderSeq = 3L,
+            currentChangeSeq = 3L,
+        )
+        assertNull(overtakenEpoch)
+
+        // 非同期 pruneDiskOrphans も currentChangeSeq が進んでいればスキップし、appB を削除しない
+        val skippedPrune = coordinator.pruneDiskOrphans(
+            activeComponents = listOf("com.example.a/.Main"),
+            expectedActiveListEpoch = newerEpoch,
+            snapshotChangeSeq = 2L,
+            currentChangeSeq = 3L,
+        )
+        assertTrue(skippedPrune.skippedDueToEpochChange)
+        assertEquals(0, skippedPrune.prunedFiles)
+        assertTrue(File(dir, "${urlB.hash}.webp").exists())
+        assertNotNull(coordinator.openVerifiedIconBytes(urlB.hash, urlB.epoch, urlB.revision))
+    }
+
+    @Test
+    fun twoPhaseInvalidate_coexistsSafelyWithLruEviction() {
+        val dir = tempFolder.newFolder("two_phase_lru")
+        // maxEntries=2 で LRU 追い出しが発生しやすい設定
+        val diskStore = IconDiskCacheStore(directory = dir, maxBytes = 1024 * 1024, maxEntries = 2, lowWatermarkRatio = 1.0)
+        val memCache = ByteArrayLruCache(maxSizeBytes = 1024 * 1024)
+        var nowMs = 1_000L
+        val renderSeq = AtomicInteger(0)
+
+        val coordinator = IconCacheCoordinator(
+            diskStore = diskStore,
+            memoryCache = memCache,
+            versionProvider = { PackageVersionLookup.Found(PackageVersionStamp(1L, 1_000L)) },
+            iconRenderer = { _, _ ->
+                val seq = renderSeq.incrementAndGet()
+                IconRenderOutcome.Success(createValidWebpBytes(80 + seq * 8, tag = seq.toByte()))
+            },
+            clockMs = { nowMs },
+        )
+
+        val res1 = coordinator.resolveComponent("com.example.one/.Main")
+        nowMs += 1_000L
+        val res2 = coordinator.resolveComponent("com.example.two/.Main")
+        val url2 = parseIconUrl(res2.url)
+
+        // one の 2 段階無効化を開始し、L2 削除前に three を追加して one が LRU 追い出しされる
+        val token = coordinator.beginInvalidatePackages(listOf("com.example.one"))
+        nowMs += 1_000L
+        val res3 = coordinator.resolveComponent("com.example.three/.Main")
+        val url3 = parseIconUrl(res3.url)
+
+        // 既に LRU で追い出された one に対する遅延 L2 削除が安全に 0 件で完了し、two / three を壊さない
+        assertEquals(0, coordinator.completeInvalidatePackagesDisk(token))
+        assertNotNull(coordinator.openVerifiedIconBytes(url2.hash, url2.epoch, url2.revision))
+        assertNotNull(coordinator.openVerifiedIconBytes(url3.hash, url3.epoch, url3.revision))
+        val url1 = parseIconUrl(res1.url)
+        assertNull(coordinator.openVerifiedIconBytes(url1.hash, url1.epoch, url1.revision))
+    }
 }

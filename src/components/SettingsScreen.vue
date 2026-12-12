@@ -26,6 +26,9 @@ const {
   lastFetchMs,
   cacheStatus,
   cacheAgeMs,
+  autoSyncMonitoring = null,
+  autoSyncCount = 0,
+  autoSyncHasPendingError = false,
   errorMessage,
   appVersion,
 } = defineProps<{
@@ -47,6 +50,9 @@ const {
   lastFetchMs: number | null;
   cacheStatus: CacheLoadStatus;
   cacheAgeMs: number | null;
+  autoSyncMonitoring?: boolean | null;
+  autoSyncCount?: number;
+  autoSyncHasPendingError?: boolean;
   errorMessage: string | null;
   appVersion: string;
 }>();
@@ -171,6 +177,18 @@ const iconCacheStatsText = computed(() => {
     return "確認中...";
   }
   return `メモリ ${formatIconCacheSize(iconCacheStats.memoryBytes)} (${iconCacheStats.memoryEntries} 件) / ディスク ${formatIconCacheSize(iconCacheStats.diskBytes)} (${iconCacheStats.diskEntries} 件)`;
+});
+
+const autoSyncStatusText = computed(() => {
+  if (!androidPlatform) {
+    return "利用対象外 (Web)";
+  }
+  if (autoSyncMonitoring === null) {
+    return "確認中...";
+  }
+  const base = autoSyncMonitoring ? "監視中" : "利用不可";
+  const pendingSuffix = autoSyncHasPendingError ? "・再同期待ち" : "";
+  return `${base}（自動同期 ${autoSyncCount} 回${pendingSuffix}）`;
 });
 </script>
 
@@ -365,6 +383,10 @@ const iconCacheStatsText = computed(() => {
             <div class="info-row">
               <dt>設定ストレージ</dt>
               <dd>{{ settingsStorageText }}</dd>
+            </div>
+            <div class="info-row">
+              <dt>自動更新</dt>
+              <dd>{{ autoSyncStatusText }}</dd>
             </div>
             <div class="info-row">
               <dt>診断ログ</dt>

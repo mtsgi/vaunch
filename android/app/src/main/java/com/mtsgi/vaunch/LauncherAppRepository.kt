@@ -16,6 +16,7 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * アプリ一覧取得のワーカー共有・onCreate 先読み (prefetch)・オンデマンドメタデータ取得を担当する。
@@ -24,6 +25,8 @@ import java.util.concurrent.Future
  *   IPC を排除して起動時間とメモリ/ブリッジ転送量を削減する。
  * - MainActivity.onCreate() から WebView 初期化と並列で prefetch() を開始し、初回 getApps() の待ち時間を短縮する。
  * - 通常復帰 (onResume/onNewIntent) では prefetch を実行しない。
+ * - パッケージ変更検知時は invalidatePrefetch() で古い先読みを即時破棄し、各スナップショットに開始時点の
+ *   baseChangeSeq と queryOrderSeq を付与して競合・巻き戻りを防ぐ。
  * - 診断ログ (VaunchPerf / VaunchWebApk) には機微なパッケージ名・URL・メタデータ値・例外メッセージを出力しない。
  */
 object LauncherAppRepository {
@@ -37,9 +40,13 @@ object LauncherAppRepository {
         Thread(runnable, "vaunch-launcher-worker").apply { isDaemon = true }
     }
 
+    private val queryOrderCounter = AtomicLong(0L)
     private val lock = Any()
+    private var prefetchGeneration: Long = 0L
     private var inFlightPrefetch: Future<AppListSnapshot>? = null
+    private var inFlightPrefetchGeneration: Long = 0L
     private var latestPrefetchSnapshot: AppListSnapshot? = null
+    private var latestPrefetchGeneration: Long = 0L
     private var latestPrefetchConsumed: Boolean = false
 
     data class AppSummary(
@@ -56,6 +63,8 @@ object LauncherAppRepository {
         val webApkCount: Int,
         val queryElapsedMs: Long,
         val completedAtElapsedMs: Long,
+        val baseChangeSeq: Long,
+        val queryOrderSeq: Long,
     )
 
     data class AppListOutcome(
@@ -88,24 +97,42 @@ object LauncherAppRepository {
     }
 
     /**
+     * パッケージ変更イベント検知時に先読みキャッシュを即時無効化し、
+     * 完了済み／進行中の古い prefetch スナップショットが次回 getApps() で再利用されないようにする。
+     */
+    fun invalidatePrefetch() {
+        synchronized(lock) {
+            prefetchGeneration += 1L
+            latestPrefetchSnapshot = null
+            latestPrefetchConsumed = true
+            inFlightPrefetch = null
+        }
+    }
+
+    /**
      * MainActivity.onCreate() から呼び出し、WebView 初期化と並列でアプリ一覧を先読みする。
      */
     fun prefetchOnCreate(context: Context) {
         val appContext = context.applicationContext
         synchronized(lock) {
             val current = inFlightPrefetch
-            if (current != null && !current.isDone) {
+            if (current != null && !current.isDone && inFlightPrefetchGeneration == prefetchGeneration) {
                 return
             }
+            val startGen = prefetchGeneration
             latestPrefetchConsumed = false
+            inFlightPrefetchGeneration = startGen
             PerfTracker.log("native.prefetchStart")
             inFlightPrefetch = worker.submit(
                 Callable {
                     try {
                         val snapshot = queryLaunchableApps(appContext)
                         synchronized(lock) {
-                            latestPrefetchSnapshot = snapshot
-                            latestPrefetchConsumed = false
+                            if (prefetchGeneration == startGen) {
+                                latestPrefetchSnapshot = snapshot
+                                latestPrefetchGeneration = startGen
+                                latestPrefetchConsumed = false
+                            }
                         }
                         PerfTracker.log(
                             "native.prefetchDone",
@@ -124,7 +151,9 @@ object LauncherAppRepository {
                         throw e
                     } finally {
                         synchronized(lock) {
-                            inFlightPrefetch = null
+                            if (inFlightPrefetchGeneration == startGen) {
+                                inFlightPrefetch = null
+                            }
                         }
                     }
                 },
@@ -143,12 +172,17 @@ object LauncherAppRepository {
 
         if (!forceRefresh) {
             val pendingFuture: Future<AppListSnapshot>?
+            val pendingGen: Long
             val cachedSnapshot: AppListSnapshot?
             synchronized(lock) {
-                pendingFuture = inFlightPrefetch
+                val activeGen = prefetchGeneration
+                pendingFuture = if (inFlightPrefetchGeneration == activeGen) inFlightPrefetch else null
+                pendingGen = activeGen
                 val candidate = latestPrefetchSnapshot
                 val isFresh = candidate != null &&
                     !latestPrefetchConsumed &&
+                    latestPrefetchGeneration == activeGen &&
+                    candidate.baseChangeSeq >= PackageChangeMonitor.currentChangeSeq() &&
                     (callStartedAt - candidate.completedAtElapsedMs) <= PREFETCH_FRESH_WINDOW_MS
                 if (isFresh) {
                     cachedSnapshot = candidate
@@ -168,13 +202,23 @@ object LauncherAppRepository {
                 worker.execute {
                     try {
                         val snapshot = pendingFuture.get()
-                        synchronized(lock) {
-                            if (latestPrefetchSnapshot === snapshot) {
+                        val stillValid = synchronized(lock) {
+                            val valid = prefetchGeneration == pendingGen &&
+                                snapshot.baseChangeSeq >= PackageChangeMonitor.currentChangeSeq()
+                            if (valid && latestPrefetchSnapshot === snapshot) {
                                 latestPrefetchConsumed = true
                             }
+                            valid
                         }
-                        val waitMs = (SystemClock.elapsedRealtime() - callStartedAt).coerceAtLeast(0L)
-                        onSuccess(AppListOutcome(snapshot, source = "prefetch_inflight", waitElapsedMs = waitMs))
+                        if (stillValid) {
+                            val waitMs = (SystemClock.elapsedRealtime() - callStartedAt).coerceAtLeast(0L)
+                            onSuccess(AppListOutcome(snapshot, source = "prefetch_inflight", waitElapsedMs = waitMs))
+                        } else {
+                            // 待機中にパッケージ変更が発生したため、古い先読みは捨てて最新一覧を取得する
+                            val freshSnapshot = queryLaunchableApps(appContext)
+                            val waitMs = (SystemClock.elapsedRealtime() - callStartedAt).coerceAtLeast(0L)
+                            onSuccess(AppListOutcome(freshSnapshot, source = "fresh", waitElapsedMs = waitMs))
+                        }
                     } catch (e: Exception) {
                         val cause = (e.cause as? Exception) ?: e
                         onError(cause)
@@ -189,6 +233,7 @@ object LauncherAppRepository {
                 val snapshot = queryLaunchableApps(appContext)
                 synchronized(lock) {
                     latestPrefetchSnapshot = snapshot
+                    latestPrefetchGeneration = prefetchGeneration
                     latestPrefetchConsumed = true
                 }
                 val waitMs = (SystemClock.elapsedRealtime() - callStartedAt).coerceAtLeast(0L)
@@ -422,6 +467,8 @@ object LauncherAppRepository {
         val launcherApps = context.getSystemService(LauncherApps::class.java)
             ?: throw IllegalStateException("LauncherApps service is unavailable.")
 
+        val queryOrderSeq = queryOrderCounter.incrementAndGet()
+        val baseChangeSeq = PackageChangeMonitor.currentChangeSeq()
         val selfPackage = context.packageName
         val userHandle = Process.myUserHandle()
         val activityList = launcherApps.getActivityList(null, userHandle)
@@ -463,6 +510,8 @@ object LauncherAppRepository {
             webApkCount = webApkCount,
             queryElapsedMs = (completedAt - startedAt).coerceAtLeast(0L),
             completedAtElapsedMs = completedAt,
+            baseChangeSeq = baseChangeSeq,
+            queryOrderSeq = queryOrderSeq,
         )
     }
 

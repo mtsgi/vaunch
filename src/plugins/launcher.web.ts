@@ -1,5 +1,6 @@
 import { WebPlugin } from "@capacitor/core";
 import type {
+  AckAppsChangedResult,
   AppMetadataResult,
   ClearIconCacheResult,
   GetAppIconsResult,
@@ -7,6 +8,7 @@ import type {
   IconCacheStats,
   LauncherPlugin,
   LoadSettingsResult,
+  PendingAppsChangedResult,
   PendingHomeIntentResult,
   SaveSettingsResult,
   WebApkSummaryEntry,
@@ -53,6 +55,14 @@ export class LauncherWeb extends WebPlugin implements LauncherPlugin {
 
   async consumePendingHomeIntent(): Promise<PendingHomeIntentResult> {
     return { seq: null };
+  }
+
+  async consumePendingAppsChanged(): Promise<PendingAppsChangedResult> {
+    return { event: null, monitoring: false, currentChangeSeq: 0 };
+  }
+
+  async ackAppsChanged(): Promise<AckAppsChangedResult> {
+    return { acked: false, currentChangeSeq: 0 };
   }
 
   async loadSettings(): Promise<LoadSettingsResult> {
