@@ -1,8 +1,10 @@
 <script setup lang="ts" vapor>
 import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { armGlobalPostGestureClickGuard, createHomeGestureController } from "../launcher/gestures";
+import type { IconDisplayMap } from "../launcher/iconLoader";
 import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
 import type { LauncherApp } from "../plugins/launcher";
+import type { AppIconEventPayload } from "./AppIcon.vue";
 import AppRow from "./AppRow.vue";
 import ClockDisplay from "./ClockDisplay.vue";
 import SettingsStatusBanner from "./SettingsStatusBanner.vue";
@@ -10,6 +12,7 @@ import SettingsStatusBanner from "./SettingsStatusBanner.vue";
 const {
   now,
   favoriteApps,
+  iconMap = {},
   favoritesAlign = "bottom",
   active,
   errorMessage,
@@ -19,6 +22,7 @@ const {
 } = defineProps<{
   now: Date;
   favoriteApps: readonly LauncherApp[];
+  iconMap?: IconDisplayMap;
   favoritesAlign?: "top" | "center" | "bottom";
   active: boolean;
   errorMessage: string | null;
@@ -38,6 +42,8 @@ const emit = defineEmits<{
   retrySettingsSave: [];
   revertSettings: [];
   resetUnsupportedSettings: [];
+  iconLoad: [payload: AppIconEventPayload];
+  iconError: [payload: AppIconEventPayload];
 }>();
 
 const homeRef = ref<HTMLElement | null>(null);
@@ -386,10 +392,13 @@ function handleContextMenu(event: MouseEvent): void {
             >
               <AppRow
                 :app="app"
+                :icon="iconMap[app.componentName] ?? null"
                 variant="home"
                 :active="active"
                 @launch="emit('launchApp', $event)"
                 @long-press="emit('openActionSheet', $event)"
+                @icon-load="emit('iconLoad', $event)"
+                @icon-error="emit('iconError', $event)"
               />
             </li>
           </ul>

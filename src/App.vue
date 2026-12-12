@@ -1,8 +1,9 @@
 <script setup lang="ts" vapor>
 import { App as CapacitorApp } from "@capacitor/app";
 import type { PluginListenerHandle } from "@capacitor/core";
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import AppActionSheet from "./components/AppActionSheet.vue";
+import type { AppIconEventPayload } from "./components/AppIcon.vue";
 import AppMetadataScreen from "./components/AppMetadataScreen.vue";
 import AppsScreen from "./components/AppsScreen.vue";
 import FavoritesSettingsScreen from "./components/FavoritesSettingsScreen.vue";
@@ -19,6 +20,7 @@ import {
   shouldPersistAppsCache,
 } from "./launcher/cache";
 import { getMsUntilNextMinute } from "./launcher/clock";
+import { IconLoader, type IconDisplayMap } from "./launcher/iconLoader";
 import {
   filterApps,
   formatMetadataEntries,
@@ -73,6 +75,7 @@ import {
   Launcher,
   type AppMetadataResult,
   type GetAppsResult,
+  type IconCacheStats,
   type LauncherApp,
   type MetadataErrorInfo,
   type WebApkInfo,
@@ -100,8 +103,13 @@ const lastFetchMs = ref<number | null>(null);
 const detailsByPackage = ref<Record<string, AppMetadataResult>>({});
 const loadingMetadataPackage = ref<string | null>(null);
 const metadataErrorByPackage = ref<Record<string, MetadataErrorInfo>>({});
+const iconMap = ref<IconDisplayMap>({});
+const iconCacheStats = ref<IconCacheStats | null>(null);
+const isClearingIconCache = ref(false);
 
 let vueMountId = 0;
+let favoritesIconsReadyReported = false;
+let favoritesIconsStartedAt: number | null = null;
 
 // 共通設定ストア（Android は SharedPreferences 正本＋localStorage 同期ミラー、Web は localStorage）
 const settingsController = createSettingsPersistenceController({
@@ -148,6 +156,49 @@ const settingsController = createSettingsPersistenceController({
 });
 
 const settingsSnapshot = ref<SettingsPersistenceSnapshot>(settingsController.getSnapshot());
+
+const iconLoader = new IconLoader({
+  fetchBatch: (options) => Launcher.getAppIcons(options),
+  onDisplayMapChange: (nextMap) => {
+    iconMap.value = nextMap;
+    reportFavoritesIconsReadyIfDone(nextMap);
+  },
+  onBatchComplete: (info) => {
+    emitPerf(
+      info.priority === "high" ? "icons.highBatch" : "icons.drawerBatch",
+      {
+        requested: info.requested,
+        ok: info.ok,
+        notFound: info.notFound,
+        unavailable: info.unavailable,
+        error: info.error,
+        stale: info.stale,
+        discarded: info.discarded,
+        force: info.forceRegenerate,
+        cancelled: info.cancelledQueued,
+        elapsedMs: info.elapsedMs,
+      },
+      vueMountId,
+    );
+    if (!info.discarded && info.priority === "high") {
+      reportFavoritesIconsReadyIfDone(iconMap.value);
+    }
+    if (!info.discarded && nav.value.settingsOpen && !isClearingIconCache.value) {
+      void refreshIconCacheStats();
+    }
+  },
+  onBatchError: (error, info) => {
+    emitPerf(
+      "icons.batchFailed",
+      {
+        requested: info.requested,
+        code: getSafeErrorLogCode(error),
+        elapsedMs: info.elapsedMs,
+      },
+      vueMountId,
+    );
+  },
+});
 
 // ナビゲーション状態
 const nav = ref<LauncherNavigationState>(createInitialNavigationState());
@@ -623,9 +674,13 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
       nav.value = reconciled.next;
     }
 
+    // 正常取得時のみ消失アプリのアイコン状態を掃除する（取得失敗時は削除しない）
+    iconLoader.pruneMissingComponents(availableComponents);
+
     if (token.forceRefresh) {
       detailsByPackage.value = {};
       metadataErrorByPackage.value = {};
+      iconLoader.invalidateForRefresh();
       if (nav.value.metadataComponent !== null) {
         const activeMetaApp = apps.value.find(
           (app) => app.componentName === nav.value.metadataComponent,
@@ -785,17 +840,164 @@ async function handleOpenAppInfo(app: LauncherApp): Promise<void> {
   }
 }
 
+function reportFavoritesIconsReadyIfDone(currentMap: IconDisplayMap): void {
+  if (isUnmounted || favoritesIconsReadyReported || favoritesIconsStartedAt === null) {
+    return;
+  }
+  const favs = favoriteApps.value;
+  if (favs.length === 0) {
+    return;
+  }
+  let loaded = 0;
+  for (const app of favs) {
+    if (currentMap[app.componentName]) {
+      loaded += 1;
+    }
+  }
+  if (
+    loaded < favs.length &&
+    (iconLoader.getPendingCount() > 0 || iconLoader.getActiveBatchCount() > 0)
+  ) {
+    return;
+  }
+  favoritesIconsReadyReported = true;
+  const elapsedMs = Math.max(0, Math.round(performance.now() - favoritesIconsStartedAt));
+  emitPerf(
+    "icons.favoritesReady",
+    {
+      count: favs.length,
+      loaded,
+      failed: Math.max(0, favs.length - loaded),
+      elapsedMs,
+      atMs: Math.round(performance.now()),
+    },
+    vueMountId,
+  );
+}
+
+function syncHomeFavoriteIconTargets(): void {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  const components = favoriteApps.value.map((app) => app.componentName);
+  if (components.length > 0 && favoritesIconsStartedAt === null) {
+    favoritesIconsStartedAt = performance.now();
+  }
+  iconLoader.setScopeTargets("home", components, "high");
+}
+
+function syncSecondaryIconScopes(): void {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  iconLoader.setScopeTargets(
+    "sheet",
+    actionSheetApp.value ? [actionSheetApp.value.componentName] : [],
+    "high",
+  );
+  iconLoader.setScopeTargets(
+    "metadata",
+    metadataApp.value ? [metadataApp.value.componentName] : [],
+    "high",
+  );
+  if (nav.value.settingsOpen && nav.value.settingsSubpage === "favorites") {
+    const components: string[] = [];
+    for (const item of resolvedFavoriteItems.value) {
+      if (item.app) {
+        components.push(item.app.componentName);
+      }
+    }
+    iconLoader.setScopeTargets("favorites_settings", components, "high");
+  } else {
+    iconLoader.clearScope("favorites_settings");
+  }
+}
+
+async function refreshIconCacheStats(): Promise<void> {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  try {
+    const stats = await Launcher.getIconCacheStats();
+    if (!isUnmounted) {
+      iconCacheStats.value = stats;
+    }
+  } catch (error) {
+    console.warn(`[Vaunch] getIconCacheStats failed code=${getSafeErrorLogCode(error)}`);
+  }
+}
+
+async function handleClearIconCache(): Promise<void> {
+  if (!androidPlatform || isClearingIconCache.value || isUnmounted) {
+    return;
+  }
+  isClearingIconCache.value = true;
+  errorMessage.value = null;
+  const startedAt = performance.now();
+  try {
+    const cleared = await iconLoader.clearWithBarrier(() => Launcher.clearIconCache());
+    if (!isUnmounted) {
+      emitPerf(
+        "icons.cacheCleared",
+        {
+          clearedFiles: cleared.clearedFiles,
+          clearedBytes: cleared.clearedBytes,
+          elapsedMs: Math.round(performance.now() - startedAt),
+        },
+        vueMountId,
+      );
+    }
+  } catch (error) {
+    if (!isUnmounted) {
+      errorMessage.value = `アイコンキャッシュの削除に失敗しました: ${getPluginErrorMessage(error)}`;
+      emitPerf(
+        "icons.cacheClearFailed",
+        {
+          code: getSafeErrorLogCode(error),
+          elapsedMs: Math.round(performance.now() - startedAt),
+        },
+        vueMountId,
+      );
+    }
+  } finally {
+    if (!isUnmounted) {
+      isClearingIconCache.value = false;
+      void refreshIconCacheStats();
+    }
+  }
+}
+
+function handleDrawerVisibleComponentsChange(componentNames: string[]): void {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  iconLoader.setScopeTargets("drawer", nav.value.drawerOpen ? componentNames : [], "normal");
+}
+
+function handleIconLoad(payload: AppIconEventPayload): void {
+  iconLoader.reportImageLoad(payload.componentName, payload.url, payload.token);
+}
+
+function handleIconError(payload: AppIconEventPayload): void {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  iconLoader.reportImageError(payload.componentName, payload.url, payload.token);
+}
+
 function handleOpenDrawer(): void {
   drawerContentReady.value = true;
   nav.value = openDrawerState(nav.value);
 }
 
 function handleCloseDrawer(): void {
+  iconLoader.clearScope("drawer");
   nav.value = closeDrawerState(nav.value, { resetSearch: true });
 }
 
 function handleOpenSettings(): void {
   nav.value = openSettingsState(nav.value);
+  void refreshIconCacheStats();
 }
 
 function handleCloseSettings(): void {
@@ -809,6 +1011,44 @@ function handleOpenFavoritesManage(): void {
 function handleCloseSettingsSubpage(): void {
   nav.value = closeSettingsSubpageState(nav.value);
 }
+
+watch(
+  () => favoriteApps.value.map((app) => app.componentName).join("\n"),
+  () => {
+    syncHomeFavoriteIconTargets();
+  },
+);
+
+watch(
+  () => [
+    actionSheetApp.value?.componentName ?? "",
+    metadataApp.value?.componentName ?? "",
+    nav.value.settingsOpen,
+    nav.value.settingsSubpage,
+    resolvedFavoriteItems.value.map((item) => item.app?.componentName ?? "").join("\n"),
+  ],
+  () => {
+    syncSecondaryIconScopes();
+  },
+);
+
+watch(
+  () => nav.value.drawerOpen,
+  (isOpen) => {
+    if (!isOpen) {
+      iconLoader.clearScope("drawer");
+    }
+  },
+);
+
+watch(
+  () => nav.value.settingsOpen,
+  (isOpen) => {
+    if (isOpen) {
+      void refreshIconCacheStats();
+    }
+  },
+);
 
 function handleToggleFavorite(app: LauncherApp): void {
   nav.value = closeActionSheetState(nav.value);
@@ -1098,10 +1338,14 @@ onMounted(() => {
     fetchApps(false),
     settingsController.hydrate(),
   ]);
+
+  // 初期キャッシュ・設定ミラーから解決済みのお気に入りアイコンを専用ネイティブワーカーで優先取得する
+  syncHomeFavoriteIconTargets();
 });
 
 onUnmounted(() => {
   isUnmounted = true;
+  iconLoader.dispose();
   settingsController.dispose();
   stopClockTimer();
   syncCoordinator.invalidatePending();
@@ -1139,6 +1383,7 @@ onUnmounted(() => {
     <HomeScreen
       :now="clockNow"
       :favorite-apps="favoriteApps"
+      :icon-map="iconMap"
       :favorites-align="favoritesAlign"
       :active="activeLayer === 'home'"
       :error-message="activeLayer === 'home' ? errorMessage : null"
@@ -1155,6 +1400,8 @@ onUnmounted(() => {
       @retry-settings-save="handleRetrySettingsSave"
       @revert-settings="handleRevertSettings"
       @reset-unsupported-settings="handleResetUnsupportedSettings"
+      @icon-load="handleIconLoad"
+      @icon-error="handleIconError"
     />
 
     <AppsScreen
@@ -1164,6 +1411,7 @@ onUnmounted(() => {
       :apps="apps"
       :filtered-apps="filteredApps"
       :groups="groupedApps"
+      :icon-map="iconMap"
       :query="nav.query"
       :is-loading="isLoading"
       :error-message="errorMessage"
@@ -1181,6 +1429,9 @@ onUnmounted(() => {
       @retry-settings-save="handleRetrySettingsSave"
       @revert-settings="handleRevertSettings"
       @reset-unsupported-settings="handleResetUnsupportedSettings"
+      @visible-components-change="handleDrawerVisibleComponentsChange"
+      @icon-load="handleIconLoad"
+      @icon-error="handleIconError"
     />
 
     <SettingsScreen
@@ -1192,6 +1443,8 @@ onUnmounted(() => {
       :is-requesting-home="isRequestingHome"
       :role-unavailable="roleUnavailable"
       :is-loading-apps="isLoading"
+      :is-clearing-icon-cache="isClearingIconCache"
+      :icon-cache-stats="iconCacheStats"
       :app-count="apps.length"
       :web-apk-count="webApkCount"
       :favorite-count="resolvedFavoriteItems.length"
@@ -1213,12 +1466,14 @@ onUnmounted(() => {
       @request-default-home="handleRequestDefaultHome"
       @open-home-settings="handleOpenHomeSettings"
       @refresh-apps="handleRefresh"
+      @clear-icon-cache="handleClearIconCache"
     />
 
     <FavoritesSettingsScreen
       v-if="nav.settingsOpen && nav.settingsSubpage === 'favorites'"
       :active="activeLayer === 'settings_subpage'"
       :items="resolvedFavoriteItems"
+      :icon-map="iconMap"
       :settings-snapshot="settingsSnapshot"
       @back="handleCloseSettingsSubpage"
       @move-up="handleMoveFavoriteUp"
@@ -1228,11 +1483,14 @@ onUnmounted(() => {
       @retry-settings-save="handleRetrySettingsSave"
       @revert-settings="handleRevertSettings"
       @reset-unsupported-settings="handleResetUnsupportedSettings"
+      @icon-load="handleIconLoad"
+      @icon-error="handleIconError"
     />
 
     <AppMetadataScreen
       v-if="metadataApp"
       :app="metadataApp"
+      :icon="iconMap[metadataApp.componentName] ?? null"
       :active="activeLayer === 'metadata'"
       :detail="metadataDetail"
       :web-apk="metadataWebApk"
@@ -1242,11 +1500,14 @@ onUnmounted(() => {
       :android-platform="androidPlatform"
       @back="handleCloseMetadata"
       @reload="handleReloadMetadata"
+      @icon-load="handleIconLoad"
+      @icon-error="handleIconError"
     />
 
     <AppActionSheet
       v-if="actionSheetApp"
       :app="actionSheetApp"
+      :icon="iconMap[actionSheetApp.componentName] ?? null"
       :active="activeLayer === 'sheet'"
       :android-platform="androidPlatform"
       :is-favorite="isActionSheetAppFavorite"
@@ -1255,6 +1516,8 @@ onUnmounted(() => {
       @toggle-favorite="handleToggleFavorite"
       @open-app-info="handleOpenAppInfo"
       @open-metadata="handleOpenMetadata"
+      @icon-load="handleIconLoad"
+      @icon-error="handleIconError"
     />
   </div>
 </template>

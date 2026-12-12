@@ -1,16 +1,19 @@
 <script setup lang="ts" vapor>
 import { nextTick, onMounted, ref } from "vue";
+import type { IconDisplayRef } from "../launcher/iconLoader";
 import type { LauncherApp } from "../plugins/launcher";
-import AppIcon from "./AppIcon.vue";
+import AppIcon, { type AppIconEventPayload } from "./AppIcon.vue";
 
 const {
   app,
+  icon = null,
   active,
   androidPlatform,
   isFavorite,
   favoriteDisabled = false,
 } = defineProps<{
   app: LauncherApp;
+  icon?: IconDisplayRef | null;
   active: boolean;
   androidPlatform: boolean;
   isFavorite: boolean;
@@ -22,6 +25,8 @@ const emit = defineEmits<{
   toggleFavorite: [app: LauncherApp];
   openAppInfo: [app: LauncherApp];
   openMetadata: [app: LauncherApp];
+  iconLoad: [payload: AppIconEventPayload];
+  iconError: [payload: AppIconEventPayload];
 }>();
 
 const sheetPanelRef = ref<HTMLElement | null>(null);
@@ -69,7 +74,13 @@ function handleOpenMetadata(): void {
       <div aria-hidden="true" class="sheet-handle" />
 
       <div class="sheet-header">
-        <AppIcon :app="app" size="sheet" />
+        <AppIcon
+          :app="app"
+          :icon="icon"
+          size="sheet"
+          @icon-load="emit('iconLoad', $event)"
+          @icon-error="emit('iconError', $event)"
+        />
         <div class="sheet-title-group">
           <div class="sheet-title-line">
             <span class="sheet-title">{{ app.label }}</span>

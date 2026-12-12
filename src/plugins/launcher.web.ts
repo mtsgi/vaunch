@@ -1,7 +1,10 @@
 import { WebPlugin } from "@capacitor/core";
 import type {
   AppMetadataResult,
+  ClearIconCacheResult,
+  GetAppIconsResult,
   GetAppsResult,
+  IconCacheStats,
   LauncherPlugin,
   LoadSettingsResult,
   PendingHomeIntentResult,
@@ -14,6 +17,18 @@ const WEB_SETTINGS_STORAGE_KEY = "vaunch.settings.v1";
 export class LauncherWeb extends WebPlugin implements LauncherPlugin {
   async getApps(): Promise<GetAppsResult> {
     throw this.unavailable("Launcher プラグインは Android 環境専用です。");
+  }
+
+  async getAppIcons(): Promise<GetAppIconsResult> {
+    return { entries: {} };
+  }
+
+  async clearIconCache(): Promise<ClearIconCacheResult> {
+    return { clearedFiles: 0, clearedBytes: 0 };
+  }
+
+  async getIconCacheStats(): Promise<IconCacheStats> {
+    return { memoryBytes: 0, memoryEntries: 0, diskBytes: 0, diskEntries: 0 };
   }
 
   async getAppMetadata(): Promise<AppMetadataResult> {
