@@ -120,15 +120,20 @@ class PackageChangeCoreTest {
         aggregator.markBatchPushed(pushed.seq)
         aggregator.onPluginDetached()
 
-        // 新 WebView が起動し consumePendingBatch(appliedSeq = null) を呼ぶと取りこぼしなく回収できる
-        val recovered = aggregator.consumePendingBatch(appliedSeq = null)
+        // 新 WebView が起動し consumePendingBatch() を非破壊的に呼ぶと取りこぼしなく回収できる
+        val recovered = aggregator.consumePendingBatch()
         assertNotNull(recovered)
         assertEquals(1L, recovered!!.seq)
         assertEquals(listOf("com.example.newapp"), recovered.packages)
+        // 非破壊的回収のため、明示的な ackChangeSeq まではジャーナルが消えない
+        assertEquals(0L, aggregator.ackedChangeSeq())
+        val recoveredAgain = aggregator.consumePendingBatch()
+        assertNotNull(recoveredAgain)
+        assertEquals(1L, recoveredAgain!!.seq)
 
         // JS 側で一覧反映・キャッシュ無効化が完了し ackChangeSeq(1) した後は空になる
         assertTrue(aggregator.ackChangeSeq(1L))
-        assertNull(aggregator.consumePendingBatch(appliedSeq = 1L))
+        assertNull(aggregator.consumePendingBatch())
     }
 
     @Test
@@ -152,14 +157,14 @@ class PackageChangeCoreTest {
 
         // 部分 Ack (seq=1 まで完了): pkgA のみ消え、pkgB (seq=2) はジャーナルに保持される
         assertTrue(aggregator.ackChangeSeq(1L))
-        val remaining = aggregator.consumePendingBatch(appliedSeq = 1L)
+        val remaining = aggregator.consumePendingBatch()
         assertNotNull(remaining)
         assertEquals(2L, remaining!!.seq)
         assertEquals(listOf("com.example.pkgB"), remaining.packages)
 
         // seq=2 を Ack すると全件クリア
         assertTrue(aggregator.ackChangeSeq(2L))
-        assertNull(aggregator.consumePendingBatch(appliedSeq = 2L))
+        assertNull(aggregator.consumePendingBatch())
     }
 
     @Test
@@ -168,7 +173,7 @@ class PackageChangeCoreTest {
         aggregator.syncForegroundState(activityId = "a1", isStarted = true, nowMs = 1_000L)
 
         // WebView レンダラー終了による teardownDeadBridgeAndWebView -> バックグラウンド扱い・プラグイン切断
-        aggregator.onActivityBackground("a1")
+        assertTrue(aggregator.onActivityBackground("a1"))
         aggregator.onPluginDetached()
         assertFalse(aggregator.isForeground())
 
@@ -197,19 +202,207 @@ class PackageChangeCoreTest {
     }
 
     @Test
-    fun oldActivityStopOrDestroyDoesNotBackgroundNewerForegroundActivity() {
+    fun oldActivityStopOrDestroyAfterNewActivityStart_doesNotTransitionToBackgroundOrCancelTimer() {
         val aggregator = PackageChangeAggregator()
         aggregator.syncForegroundState(activityId = "a1", isStarted = true, nowMs = 1_000L)
-        // 新しい Activity a2 がフォアグラウンドへ遷移
+        // 新しい Activity a2 がフォアグラウンドへ遷移し、a2 上で変更イベントがデバウンス待機中になる
         aggregator.syncForegroundState(activityId = "a2", isStarted = true, nowMs = 1_200L)
-        // 旧 Activity a1 の onStop / onDestroy が遅れて到着しても a2 のフォアグラウンド状態を壊さない
-        aggregator.onActivityBackground("a1")
-        aggregator.onActivityDestroyed("a1")
-        assertTrue(aggregator.isForeground())
+        val recorded = aggregator.recordEvent(
+            AppChangeReason.CHANGED,
+            listOf("com.example.a2app"),
+            replacing = false,
+            nowMs = 1_250L,
+        )
+        assertNotNull(recorded.scheduleDelayMs)
 
-        // a2 自身の onStop でバックグラウンド化される
-        aggregator.onActivityBackground("a2")
+        // 旧 Activity a1 の onStop / onDestroy が遅れて到着しても false を返し、
+        // a2 のフォアグラウンド状態やデバウンスタイマーをキャンセルさせない
+        assertFalse(aggregator.onActivityBackground("a1"))
+        assertFalse(aggregator.onActivityDestroyed("a1"))
+        assertTrue(aggregator.isForeground())
+        val stillPending = aggregator.peekPushBatch()
+        assertNotNull(stillPending)
+        assertEquals(listOf("com.example.a2app"), stillPending!!.packages)
+
+        // a2 自身の onStop で初めて実際にバックグラウンド遷移し true（タイマー停止対象）を返す
+        assertTrue(aggregator.onActivityBackground("a2"))
         assertFalse(aggregator.isForeground())
+        // 既にバックグラウンド済みなので二重呼び出し・onDestroy は false
+        assertFalse(aggregator.onActivityBackground("a2"))
+        assertFalse(aggregator.onActivityDestroyed("a2"))
+    }
+
+    @Test
+    fun activityRecreationDuringDebounceWait_preservesAndFlushesUnackedEventInBothSequentialAndOverlappingOrders() {
+        // Case A: 逐次再生成 (a1 onStop -> a1 detach -> a2 attach -> a2 onStart)
+        val seqAggregator = PackageChangeAggregator()
+        val p1 = seqAggregator.allocatePluginId()
+        seqAggregator.attachPlugin(p1, activityId = "a1", isStarted = true, nowMs = 1_000L)
+
+        val e1 = seqAggregator.recordEvent(
+            AppChangeReason.CHANGED,
+            listOf("com.example.debounceSeq"),
+            replacing = false,
+            nowMs = 1_050L,
+        )
+        assertEquals(350L, e1.scheduleDelayMs)
+
+        // デバウンス発火前に a1 がバックグラウンド化・破棄される
+        assertTrue(seqAggregator.onActivityBackground("a1"))
+        assertTrue(seqAggregator.detachPlugin(p1))
+        assertFalse(seqAggregator.onActivityDestroyed("a1"))
+
+        // 新 Activity a2 / 新 Plugin p2 が作成→開始される
+        val p2 = seqAggregator.allocatePluginId()
+        val attachAction = seqAggregator.attachPlugin(p2, activityId = "a2", isStarted = false, nowMs = 1_200L)
+        assertEquals(ForegroundSyncActionKind.NONE, attachAction.kind)
+
+        val startAction = seqAggregator.syncForegroundState(activityId = "a2", isStarted = true, nowMs = 1_250L)
+        assertEquals(ForegroundSyncActionKind.FLUSH_NOW, startAction.kind)
+
+        // Push がリスナー未登録で不達だったとしても、p2 の非破壊的初期回収で確実に取り出せる
+        val consumeOutcome = seqAggregator.consumePendingBatchForPlugin(
+            pluginId = p2,
+            activityId = "a2",
+            isStarted = true,
+            nowMs = 1_300L,
+        )
+        assertTrue(consumeOutcome.accepted)
+        assertTrue(consumeOutcome.shouldCancelScheduledFlush)
+        assertEquals(listOf("com.example.debounceSeq"), consumeOutcome.batch?.packages)
+        assertTrue(seqAggregator.ackChangeSeqForPlugin(p2, 1L))
+        assertFalse(seqAggregator.hasUnackedChanges())
+
+        // Case B: 重複再生成 (a2 create/attach/start が a1 onStop/detach より先に来るケース)
+        val overlapAggregator = PackageChangeAggregator()
+        val op1 = overlapAggregator.allocatePluginId()
+        overlapAggregator.attachPlugin(op1, activityId = "a1", isStarted = true, nowMs = 2_000L)
+
+        val e2 = overlapAggregator.recordEvent(
+            AppChangeReason.ADDED,
+            listOf("com.example.debounceOverlap"),
+            replacing = false,
+            nowMs = 2_050L,
+        )
+        assertEquals(350L, e2.scheduleDelayMs)
+
+        val op2 = overlapAggregator.allocatePluginId()
+        overlapAggregator.attachPlugin(op2, activityId = "a2", isStarted = false, nowMs = 2_100L)
+        val a2Start = overlapAggregator.syncForegroundState(activityId = "a2", isStarted = true, nowMs = 2_150L)
+        assertEquals(ForegroundSyncActionKind.FLUSH_NOW, a2Start.kind)
+
+        // 遅れて届いた a1 の onStop / detach / onDestroy はいずれも false を返し a2 のタイマー・状態を壊さない
+        assertFalse(overlapAggregator.onActivityBackground("a1"))
+        assertFalse(overlapAggregator.detachPlugin(op1))
+        assertFalse(overlapAggregator.onActivityDestroyed("a1"))
+        assertTrue(overlapAggregator.isForeground())
+        assertEquals(op2, overlapAggregator.activePluginId())
+
+        val flushedForA2 = overlapAggregator.peekPushBatch()
+        assertNotNull(flushedForA2)
+        assertEquals(listOf("com.example.debounceOverlap"), flushedForA2!!.packages)
+    }
+
+    @Test
+    fun oldPluginDetachAfterNewPluginAttached_doesNotDetachOrResetNewPluginState() {
+        val aggregator = PackageChangeAggregator()
+        val p1 = aggregator.allocatePluginId()
+        val p2 = aggregator.allocatePluginId()
+
+        aggregator.attachPlugin(p1, activityId = "a1", isStarted = true, nowMs = 1_000L)
+        aggregator.recordEvent(AppChangeReason.CHANGED, listOf("com.example.app"), replacing = false, nowMs = 1_050L)
+        aggregator.markBatchPushed(1L)
+
+        // 新プラグイン p2 が接続され、p2 向けに seq=1 を Push 済みとする（まだ未 Ack）
+        val p2Attach = aggregator.attachPlugin(p2, activityId = "a2", isStarted = true, nowMs = 1_200L)
+        assertEquals(ForegroundSyncActionKind.FLUSH_NOW, p2Attach.kind)
+        assertEquals(p2, aggregator.activePluginId())
+        assertNotNull(aggregator.peekPushBatch())
+        aggregator.markBatchPushed(1L)
+        assertNull(aggregator.peekPushBatch())
+
+        // 新プラグイン接続後に旧プラグイン p1 が破棄されても完全 no-op
+        assertFalse(aggregator.detachPlugin(p1))
+        assertEquals(p2, aggregator.activePluginId())
+        // p2 の Push カーソルが勝手にリセットされない（重複 Push されない）
+        assertNull(aggregator.peekPushBatch())
+
+        // p2 自身が切断されたときのみ true を返して切断・Push カーソルリセットする
+        assertTrue(aggregator.detachPlugin(p2))
+        assertNull(aggregator.activePluginId())
+        assertNotNull(aggregator.peekPushBatch())
+    }
+
+    @Test
+    fun delayedConsumeAndAckFromOldPlugin_areIgnoredWithoutAffectingNewPluginOrJournal() {
+        val aggregator = PackageChangeAggregator()
+        val p1 = aggregator.allocatePluginId()
+        val p2 = aggregator.allocatePluginId()
+
+        aggregator.attachPlugin(p1, activityId = "a1", isStarted = true, nowMs = 1_000L)
+        aggregator.attachPlugin(p2, activityId = "a2", isStarted = true, nowMs = 1_100L)
+
+        val recorded = aggregator.recordEvent(
+            AppChangeReason.CHANGED,
+            listOf("com.example.critical"),
+            replacing = false,
+            nowMs = 1_150L,
+        )
+        assertEquals(1L, recorded.seq)
+
+        // 旧プラグイン p1 からの遅延した初期回収は拒否され、a2 のフォアグラウンド状態・タイマー・Push カーソルへ影響しない
+        val staleConsume = aggregator.consumePendingBatchForPlugin(
+            pluginId = p1,
+            activityId = "a1",
+            isStarted = false,
+            nowMs = 1_200L,
+        )
+        assertFalse(staleConsume.accepted)
+        assertNull(staleConsume.batch)
+        assertFalse(staleConsume.shouldCancelScheduledFlush)
+        assertTrue(aggregator.isForeground())
+        assertNotNull(aggregator.peekPushBatch())
+
+        // 旧プラグイン p1 からの遅延した Ack も拒否され、未 Ack ジャーナルを誤削除しない
+        assertFalse(aggregator.ackChangeSeqForPlugin(p1, 1L))
+        assertEquals(0L, aggregator.ackedChangeSeq())
+        assertTrue(aggregator.hasUnackedChanges())
+
+        // 新プラグイン p2 は非破壊的に未 Ack バッチを回収でき、明示的 Ack までジャーナルが維持される
+        val activeConsume1 = aggregator.consumePendingBatchForPlugin(
+            pluginId = p2,
+            activityId = "a2",
+            isStarted = true,
+            nowMs = 1_250L,
+        )
+        assertTrue(activeConsume1.accepted)
+        assertTrue(activeConsume1.shouldCancelScheduledFlush)
+        assertEquals(1L, activeConsume1.batch?.seq)
+        assertEquals(listOf("com.example.critical"), activeConsume1.batch?.packages)
+        assertEquals(0L, aggregator.ackedChangeSeq())
+
+        // 明示的 Ack 前の再回収でも同じバッチが残っている（非破壊的）
+        val activeConsume2 = aggregator.consumePendingBatchForPlugin(
+            pluginId = p2,
+            activityId = "a2",
+            isStarted = true,
+            nowMs = 1_260L,
+        )
+        assertTrue(activeConsume2.accepted)
+        assertEquals(1L, activeConsume2.batch?.seq)
+
+        // 新プラグイン p2 からの明示的 Ack で初めてジャーナルが刈り込まれる
+        assertTrue(aggregator.ackChangeSeqForPlugin(p2, 1L))
+        assertEquals(1L, aggregator.ackedChangeSeq())
+        val afterAck = aggregator.consumePendingBatchForPlugin(
+            pluginId = p2,
+            activityId = "a2",
+            isStarted = true,
+            nowMs = 1_300L,
+        )
+        assertTrue(afterAck.accepted)
+        assertNull(afterAck.batch)
+        assertFalse(afterAck.shouldCancelScheduledFlush)
     }
 
     @Test

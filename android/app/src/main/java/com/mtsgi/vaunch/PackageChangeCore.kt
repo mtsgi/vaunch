@@ -49,14 +49,23 @@ data class ForegroundSyncAction(
     val delayMs: Long = 0L,
 )
 
+data class PendingConsumeOutcome(
+    val accepted: Boolean,
+    val batch: PackageChangeBatch? = null,
+    val shouldCancelScheduledFlush: Boolean = false,
+)
+
 /**
  * Pure JVM でテスト可能なパッケージ変更集約・Ack 付き未反映ジャーナル・デバウンス調停コア。
  *
  * 設計上の不変条件:
- * - notifyListeners() による Push 送出だけでは反映完了とみなさず、JS からの明示的 ackChangeSeq(appliedSeq)
- *   （または consumePendingBatch(appliedSeq)）まで未反映エントリを安全に保持する。
+ * - notifyListeners() による Push 送出および consumePendingBatch() による初期回収はいずれも非破壊的とし、
+ *   ジャーナルの削除は JS からの明示的な ackChangeSeq / ackChangeSeqForPlugin に統一する。
  * - Push および初期回収は常に ackedChangeSeq より新しい全未反映エントリを統合したバッチを返すため、
  *   Push 直後の WebView 終了・再生成や Push と初期回収の順序逆転が起きても変更パッケージを失わない。
+ * - アクティブなプラグイン接続 ID (activePluginId) とフォアグラウンド Activity ID (foregroundActivityId) を
+ *   厳密に照合し、旧 Activity の遅延 onStop/onDestroy や旧プラグインの遅延破棄・回収・Ack が
+ *   新しい接続状態やデバウンスタイマーへ影響しないことを保証する。
  * - onPackagesUnavailable(replacing=true) のみが保留中の場合は一時消失ちらつきを抑えるため猶予デバウンスを適用し、
  *   後続イベント到着時に通常デバウンスへ短縮合流する。
  */
@@ -79,6 +88,9 @@ class PackageChangeAggregator(
     private var ackedChangeSeq: Long = 0L
     private var lastPushedSeq: Long = 0L
 
+    private var nextPluginId: Long = 0L
+    private var activePluginId: Long? = null
+
     private var foregroundActivityId: String? = null
     private var isForeground: Boolean = false
 
@@ -98,6 +110,13 @@ class PackageChangeAggregator(
     fun ackedChangeSeq(): Long = synchronized(lock) { ackedChangeSeq }
 
     fun isForeground(): Boolean = synchronized(lock) { isForeground }
+
+    fun activePluginId(): Long? = synchronized(lock) { activePluginId }
+
+    fun allocatePluginId(): Long = synchronized(lock) {
+        nextPluginId += 1L
+        nextPluginId
+    }
 
     fun hasUnackedChanges(): Boolean = synchronized(lock) {
         currentChangeSeq > ackedChangeSeq && hasAnyUnackedStateLocked()
@@ -225,6 +244,41 @@ class PackageChangeAggregator(
     }
 
     /**
+     * 新しいプラグイン接続をアクティブ化し、必要に応じてフォアグラウンド状態と Push カーソルを同期する。
+     */
+    fun attachPlugin(
+        pluginId: Long,
+        activityId: String?,
+        isStarted: Boolean,
+        nowMs: Long,
+    ): ForegroundSyncAction {
+        synchronized(lock) {
+            activePluginId = pluginId
+            return syncForegroundStateLocked(
+                activityId = activityId,
+                isStarted = isStarted,
+                nowMs = nowMs,
+                resetPushCursor = true,
+            )
+        }
+    }
+
+    /**
+     * 指定プラグインを切断する。現在の activePluginId と一致する場合のみ切断・Push カーソルリセットを行い true を返す。
+     * 新プラグイン接続後に遅れて破棄された旧プラグインの場合は何も変更せず false を返す。
+     */
+    fun detachPlugin(pluginId: Long): Boolean {
+        synchronized(lock) {
+            if (activePluginId != pluginId) {
+                return false
+            }
+            activePluginId = null
+            lastPushedSeq = ackedChangeSeq
+            return true
+        }
+    }
+
+    /**
      * Activity のフォアグラウンド/バックグラウンド状態を同期する。
      * WebView 復旧後に onStart() を経由しないケースでも、現在の Lifecycle.State.STARTED を渡すことで
      * 監視状態と未反映バッチのフラッシュを安全に復元できる。
@@ -236,67 +290,48 @@ class PackageChangeAggregator(
         resetPushCursor: Boolean = false,
     ): ForegroundSyncAction {
         synchronized(lock) {
-            if (resetPushCursor) {
-                lastPushedSeq = ackedChangeSeq
-                unpushedWindowFirstAtMs = if (hasAnyUnackedStateLocked()) nowMs else 0L
-            }
-
-            if (!isStarted) {
-                if (activityId == null || foregroundActivityId == null || foregroundActivityId == activityId) {
-                    isForeground = false
-                }
-                return ForegroundSyncAction(ForegroundSyncActionKind.NONE)
-            }
-
-            val wasForeground = isForeground
-            isForeground = true
-            if (activityId != null) {
-                foregroundActivityId = activityId
-            }
-
-            if (!hasAnyUnackedStateLocked() || currentChangeSeq <= ackedChangeSeq) {
-                return ForegroundSyncAction(ForegroundSyncActionKind.NONE)
-            }
-
-            // フォアグラウンド復帰・復旧時は、未 Ack 変更があれば未 Push でなくても再送可能にする
-            if (!wasForeground || resetPushCursor) {
-                lastPushedSeq = minOf(lastPushedSeq, ackedChangeSeq)
-            }
-
-            if (currentChangeSeq <= lastPushedSeq) {
-                return ForegroundSyncAction(ForegroundSyncActionKind.NONE)
-            }
-
-            if (isOnlyReplacingUnavailableLocked()) {
-                val ageMs = (nowMs - latestUnackedEventAtMs).coerceAtLeast(0L)
-                val remainingMs = (replacingDebounceMs - ageMs).coerceAtLeast(0L)
-                if (remainingMs > 0L) {
-                    return ForegroundSyncAction(ForegroundSyncActionKind.SCHEDULE_DELAYED, remainingMs)
-                }
-            }
-            return ForegroundSyncAction(ForegroundSyncActionKind.FLUSH_NOW, 0L)
-        }
-    }
-
-    fun onActivityBackground(activityId: String) {
-        synchronized(lock) {
-            if (foregroundActivityId == null || foregroundActivityId == activityId) {
-                isForeground = false
-            }
-        }
-    }
-
-    fun onActivityDestroyed(activityId: String) {
-        synchronized(lock) {
-            if (foregroundActivityId == activityId) {
-                foregroundActivityId = null
-                isForeground = false
-            }
+            return syncForegroundStateLocked(
+                activityId = activityId,
+                isStarted = isStarted,
+                nowMs = nowMs,
+                resetPushCursor = resetPushCursor,
+            )
         }
     }
 
     /**
-     * Plugin/WebView の切り離し・再接続時に Push カーソルを ackedChangeSeq へ戻す。
+     * 指定 Activity のバックグラウンド遷移を反映する。
+     * 実際にフォアグラウンドからバックグラウンドへ遷移した場合のみ true を返す（旧 Activity からの遅延 onStop では false）。
+     */
+    fun onActivityBackground(activityId: String): Boolean {
+        synchronized(lock) {
+            if (foregroundActivityId == null || foregroundActivityId == activityId) {
+                val wasForeground = isForeground
+                isForeground = false
+                return wasForeground
+            }
+            return false
+        }
+    }
+
+    /**
+     * 指定 Activity の破棄を反映する。
+     * 現在のフォアグラウンド Activity が破棄されてバックグラウンドへ遷移した場合のみ true を返す。
+     */
+    fun onActivityDestroyed(activityId: String): Boolean {
+        synchronized(lock) {
+            if (foregroundActivityId == activityId) {
+                val wasForeground = isForeground
+                foregroundActivityId = null
+                isForeground = false
+                return wasForeground
+            }
+            return false
+        }
+    }
+
+    /**
+     * Plugin/WebView の切り離し時に Push カーソルを ackedChangeSeq へ戻す。
      * 未 Ack ジャーナルは保持されるため、新 WebView 接続後に取りこぼしなく再送／回収できる。
      */
     fun onPluginDetached() {
@@ -334,24 +369,65 @@ class PackageChangeAggregator(
     }
 
     /**
-     * JS 側の初期回収（consumePendingAppsChanged）用。
-     * appliedSeq が指定されていれば既反映分を安全に刈り込んだうえで、それより新しい全未 Ack 変更を返す。
-     * 返却した未反映分は JS 側での一覧反映＋キャッシュ無効化完了後の ackChangeSeq() まで保持する。
+     * JS 側の初期回収（consumePendingAppsChanged）用（非破壊的）。
+     * ジャーナルの削除は一切行わず、ackedChangeSeq より新しい全未 Ack 変更を統合して返す。
+     * ジャーナルの刈り込みは JS 側での一覧反映・キャッシュ無効化完了後の明示的 ackChangeSeq に統一する。
      */
-    fun consumePendingBatch(appliedSeq: Long? = null): PackageChangeBatch? {
+    fun consumePendingBatch(): PackageChangeBatch? {
         synchronized(lock) {
-            if (appliedSeq != null && appliedSeq > 0L) {
-                ackLocked(appliedSeq)
+            return consumePendingBatchLocked()
+        }
+    }
+
+    /**
+     * プラグイン接続 ID を検証したうえで非破壊的に未 Ack バッチを回収する。
+     * - activePluginId と一致しない旧プラグインからの遅延呼び出しは無視（accepted=false）し、
+     *   フォアグラウンド状態・タイマー・Push カーソルに一切影響を与えない。
+     * - アクティブプラグインの場合は、所属 Activity の STARTED 状態を同期して WebView 復旧後（onStart 非経由）も
+     *   フォアグラウンド監視を復元したうえで、未 Ack バッチを非破壊的に返す。
+     */
+    fun consumePendingBatchForPlugin(
+        pluginId: Long,
+        activityId: String?,
+        isStarted: Boolean,
+        nowMs: Long,
+    ): PendingConsumeOutcome {
+        synchronized(lock) {
+            if (activePluginId != pluginId) {
+                return PendingConsumeOutcome(
+                    accepted = false,
+                    batch = null,
+                    shouldCancelScheduledFlush = false,
+                )
             }
-            if (!hasAnyUnackedStateLocked() || currentChangeSeq <= ackedChangeSeq) {
-                return null
+            syncForegroundStateLocked(
+                activityId = activityId,
+                isStarted = isStarted,
+                nowMs = nowMs,
+                resetPushCursor = false,
+            )
+            val batch = consumePendingBatchLocked()
+            return PendingConsumeOutcome(
+                accepted = true,
+                batch = batch,
+                shouldCancelScheduledFlush = batch != null,
+            )
+        }
+    }
+
+    /**
+     * プラグイン接続 ID を検証したうえで、JS 側で一覧反映・キャッシュ無効化まで完了したシーケンスを Ack する。
+     * 旧プラグインからの遅延 Ack は無視し、新プラグインが未反映のジャーナルを誤削除しない。
+     */
+    fun ackChangeSeqForPlugin(pluginId: Long, appliedSeq: Long): Boolean {
+        if (appliedSeq <= 0L) {
+            return false
+        }
+        synchronized(lock) {
+            if (activePluginId != pluginId) {
+                return false
             }
-            val batch = buildBatchLocked(afterSeq = ackedChangeSeq)
-            if (batch != null && batch.seq > lastPushedSeq) {
-                lastPushedSeq = batch.seq
-            }
-            unpushedWindowFirstAtMs = 0L
-            return batch
+            return ackLocked(appliedSeq)
         }
     }
 
@@ -366,6 +442,66 @@ class PackageChangeAggregator(
         synchronized(lock) {
             return ackLocked(appliedSeq)
         }
+    }
+
+    private fun consumePendingBatchLocked(): PackageChangeBatch? {
+        if (!hasAnyUnackedStateLocked() || currentChangeSeq <= ackedChangeSeq) {
+            return null
+        }
+        val batch = buildBatchLocked(afterSeq = ackedChangeSeq)
+        if (batch != null && batch.seq > lastPushedSeq) {
+            lastPushedSeq = batch.seq
+        }
+        unpushedWindowFirstAtMs = 0L
+        return batch
+    }
+
+    private fun syncForegroundStateLocked(
+        activityId: String?,
+        isStarted: Boolean,
+        nowMs: Long,
+        resetPushCursor: Boolean,
+    ): ForegroundSyncAction {
+        if (resetPushCursor) {
+            lastPushedSeq = ackedChangeSeq
+            unpushedWindowFirstAtMs = if (hasAnyUnackedStateLocked()) nowMs else 0L
+        }
+
+        if (!isStarted) {
+            if (activityId == null || foregroundActivityId == null || foregroundActivityId == activityId) {
+                isForeground = false
+            }
+            return ForegroundSyncAction(ForegroundSyncActionKind.NONE)
+        }
+
+        val wasForeground = isForeground
+        val activityChanged = activityId != null && foregroundActivityId != null && foregroundActivityId != activityId
+        isForeground = true
+        if (activityId != null) {
+            foregroundActivityId = activityId
+        }
+
+        if (!hasAnyUnackedStateLocked() || currentChangeSeq <= ackedChangeSeq) {
+            return ForegroundSyncAction(ForegroundSyncActionKind.NONE)
+        }
+
+        // フォアグラウンド復帰・Activity 切替・復旧時は、未 Ack 変更を再送可能にする
+        if (!wasForeground || activityChanged || resetPushCursor) {
+            lastPushedSeq = minOf(lastPushedSeq, ackedChangeSeq)
+        }
+
+        if (currentChangeSeq <= lastPushedSeq) {
+            return ForegroundSyncAction(ForegroundSyncActionKind.NONE)
+        }
+
+        if (isOnlyReplacingUnavailableLocked()) {
+            val ageMs = (nowMs - latestUnackedEventAtMs).coerceAtLeast(0L)
+            val remainingMs = (replacingDebounceMs - ageMs).coerceAtLeast(0L)
+            if (remainingMs > 0L) {
+                return ForegroundSyncAction(ForegroundSyncActionKind.SCHEDULE_DELAYED, remainingMs)
+            }
+        }
+        return ForegroundSyncAction(ForegroundSyncActionKind.FLUSH_NOW, 0L)
     }
 
     private fun ackLocked(appliedSeq: Long): Boolean {

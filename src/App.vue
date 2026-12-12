@@ -760,6 +760,8 @@ function handleAppsChangedEvent(payload: AppsChangedPayload, fromPending: boolea
       decision.fullInvalidation,
       decision.targetChangeSeq,
     );
+  } else if (decision.skipReason === "already_applied") {
+    sendAckAppsChanged(autoSyncController.consumeAckableSeq());
   }
 }
 
@@ -1648,19 +1650,17 @@ onMounted(() => {
         return;
       }
       appsChangedListener = handle;
-      // リスナー登録前・WebView 復旧前に発生した未反映変更を安全に回収し、監視状態も復元する
-      const appliedSeq = autoSyncController.getAppliedListChangeSeq();
-      return Launcher.consumePendingAppsChanged(appliedSeq > 0 ? { appliedSeq } : undefined).then(
-        (res) => {
-          if (isUnmounted) {
-            return;
-          }
-          autoSyncMonitoring.value = res.monitoring;
-          if (res.event !== null) {
-            handleAppsChangedEvent(res.event, true);
-          }
-        },
-      );
+      // リスナー登録前・WebView 復旧前に発生した未反映変更を非破壊的に回収し、監視状態も復元する
+      // （ジャーナルの削除は一覧反映＋キャッシュ無効化完了後の明示的な ackAppsChanged に統一する）
+      return Launcher.consumePendingAppsChanged().then((res) => {
+        if (isUnmounted) {
+          return;
+        }
+        autoSyncMonitoring.value = res.monitoring;
+        if (res.event !== null) {
+          handleAppsChangedEvent(res.event, true);
+        }
+      });
     })
     .catch((error) => {
       console.warn(`[Vaunch] appsChanged listener failed code=${getSafeErrorLogCode(error)}`);

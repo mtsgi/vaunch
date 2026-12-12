@@ -24,19 +24,35 @@ import org.json.JSONObject
 
 @CapacitorPlugin(name = "Launcher")
 class LauncherPlugin : Plugin() {
+    private var pluginConnectionId: Long = 0L
+    private var ownerActivityId: String? = null
+
+    private fun resolveOwnerActivityId(): String? {
+        val resolved = (activity as? MainActivity)
+            ?.getActivityInstanceId()
+            ?.takeIf { it.isNotBlank() && it != "-" }
+        if (resolved != null) {
+            ownerActivityId = resolved
+            return resolved
+        }
+        return ownerActivityId
+    }
+
     override fun load() {
         super.load()
+        pluginConnectionId = PackageChangeMonitor.allocatePluginId()
         val isStarted = activity?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == true
         PackageChangeMonitor.attachPlugin(
             context = context,
+            pluginId = pluginConnectionId,
             plugin = this,
-            activityId = PerfTracker.currentActivityId.takeIf { it != "-" },
+            activityId = resolveOwnerActivityId(),
             isActivityStarted = isStarted,
         )
     }
 
     override fun handleOnDestroy() {
-        PackageChangeMonitor.detachPlugin(this)
+        PackageChangeMonitor.detachPlugin(pluginConnectionId, this)
         super.handleOnDestroy()
     }
 
@@ -712,17 +728,12 @@ class LauncherPlugin : Plugin() {
 
     @PluginMethod
     fun consumePendingAppsChanged(call: PluginCall) {
-        val appliedSeq = if (call.data.has("appliedSeq") && !call.data.isNull("appliedSeq")) {
-            call.data.optLong("appliedSeq", 0L).takeIf { it > 0L }
-        } else {
-            null
-        }
         val isStarted = activity?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == true
         val pendingBatch = PackageChangeMonitor.consumePendingBatch(
             context = context,
+            pluginId = pluginConnectionId,
             plugin = this,
-            appliedSeq = appliedSeq,
-            activityId = PerfTracker.currentActivityId.takeIf { it != "-" },
+            activityId = resolveOwnerActivityId(),
             isActivityStarted = isStarted,
         )
         val result = JSObject().apply {
@@ -740,7 +751,11 @@ class LauncherPlugin : Plugin() {
         } else {
             0L
         }
-        val acked = PackageChangeMonitor.ackAppliedSeq(seq)
+        val acked = PackageChangeMonitor.ackAppliedSeq(
+            pluginId = pluginConnectionId,
+            plugin = this,
+            appliedSeq = seq,
+        )
         val result = JSObject().apply {
             put("acked", acked)
             put("currentChangeSeq", PackageChangeMonitor.currentChangeSeq())

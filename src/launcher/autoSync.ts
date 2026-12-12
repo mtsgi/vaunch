@@ -64,12 +64,20 @@ export interface ForegroundRecoveryDecision {
   changeSeq: number;
 }
 
+interface PendingPackageEntry {
+  maxSeq: number;
+  minPossibleSeq: number;
+}
+
 /**
  * 自動同期（LauncherApps.Callback 起点）のシーケンス追跡・未反映保持・失敗リトライを調停する。
  *
  * 設計上の不変条件:
  * - JS 受信済み (receivedChangeSeq)・一覧反映済み (appliedListChangeSeq)・
- *   パッケージ別キャッシュ無効化済み (invalidatedSeqByPackage / lastFullInvalidationSeq) を分離管理する。
+ *   パッケージ別キャッシュ無効化済み (invalidatedSeqByPackage / lastFullInvalidationSeq)・
+ *   ネイティブへ安全に Ack 可能な上限 (getSafeAckableSeq) を厳密に分離管理する。
+ * - 初期一覧取得 (trigger="initial") はキャッシュ全無効化を伴わないため、
+ *   一覧反映済みシーケンスのみを進め、未受信・未無効化の変更シーケンスを勝手に Ack しない。
  * - Push と consumePendingAppsChanged() が順序逆転し異なる変更パッケージを含んでいても、
  *   未反映・未無効化パッケージを絶対に落とさず pendingPackagesBySeq へ統合する。
  * - onSyncSuccess() では completedChangeSeq 以下の反映・無効化済みパッケージのみ消去し、
@@ -89,8 +97,9 @@ export class AutoSyncRetryController {
   private autoSyncCount = 0;
 
   private readonly invalidatedSeqByPackage = new Map<string, number>();
-  private readonly pendingPackagesBySeq = new Map<string, number>();
+  private readonly pendingPackagesBySeq = new Map<string, PendingPackageEntry>();
   private pendingFullInvalidationSeq = 0;
+  private pendingFullInvalidationMinSeq = 0;
   private pendingMaxChangeSeq = 0;
 
   private retryAttempt = 0;
@@ -115,6 +124,37 @@ export class AutoSyncRetryController {
 
   getReceivedChangeSeq(): number {
     return this.receivedChangeSeq;
+  }
+
+  /**
+   * 一覧反映とキャッシュ無効化の双方が完了している、ネイティブへ安全に Ack 可能な最大シーケンスを返す（非破壊的）。
+   * 一覧反映済みシーケンス (appliedListChangeSeq) とは厳密に区別する。
+   */
+  getSafeAckableSeq(): number {
+    // キャッシュ無効化まで確認できている上限シーケンス:
+    // - fullInvalidation（手動更新 / overflowed）で全キャッシュ無効化済みなら lastFullInvalidationSeq まで安全
+    // - パッケージ単位無効化の場合は、実際にイベントを受信して変更パッケージを把握済みの receivedChangeSeq までが上限
+    const cacheKnownCeiling = Math.max(this.lastFullInvalidationSeq, this.receivedChangeSeq);
+    let safeSeq = Math.min(this.appliedListChangeSeq, cacheKnownCeiling);
+    if (this.pendingFullInvalidationSeq > 0) {
+      const effectiveMin = Math.max(
+        this.pendingFullInvalidationMinSeq > 0 ? this.pendingFullInvalidationMinSeq : 1,
+        this.lastFullInvalidationSeq + 1,
+      );
+      safeSeq = Math.min(safeSeq, effectiveMin - 1);
+    }
+    for (const entry of this.pendingPackagesBySeq.values()) {
+      const effectiveMin = Math.max(entry.minPossibleSeq, this.lastFullInvalidationSeq + 1);
+      safeSeq = Math.min(safeSeq, effectiveMin - 1);
+    }
+    return Math.max(0, safeSeq);
+  }
+
+  /**
+   * 未送信の安全な Ack シーケンスがあれば lastAckedSeq を進めて返す。
+   */
+  consumeAckableSeq(): number | null {
+    return this.computeAckableSeq();
   }
 
   hasPendingDirty(): boolean {
@@ -146,9 +186,16 @@ export class AutoSyncRetryController {
     }
 
     const seq = Math.floor(payload.seq);
+    const prevReceivedSeq = this.receivedChangeSeq;
     if (seq > this.receivedChangeSeq) {
       this.receivedChangeSeq = seq;
     }
+
+    const baseFloor =
+      seq > prevReceivedSeq
+        ? Math.max(this.lastAckedSeq, this.lastFullInvalidationSeq, prevReceivedSeq)
+        : Math.max(this.lastAckedSeq, this.lastFullInvalidationSeq);
+    const batchMinPossibleSeq = Math.max(1, Math.min(seq, baseFloor + 1));
 
     const uninvalidatedPackages: string[] = [];
     for (const raw of payload.packages ?? []) {
@@ -162,16 +209,33 @@ export class AutoSyncRetryController {
       );
       if (seq > alreadyInvalidatedSeq) {
         uninvalidatedPackages.push(pkg);
-        const prevPending = this.pendingPackagesBySeq.get(pkg) ?? 0;
-        if (seq > prevPending) {
-          this.pendingPackagesBySeq.set(pkg, seq);
+        const prevPending = this.pendingPackagesBySeq.get(pkg);
+        if (prevPending) {
+          this.pendingPackagesBySeq.set(pkg, {
+            maxSeq: Math.max(prevPending.maxSeq, seq),
+            minPossibleSeq: Math.min(prevPending.minPossibleSeq, batchMinPossibleSeq),
+          });
+        } else {
+          this.pendingPackagesBySeq.set(pkg, {
+            maxSeq: seq,
+            minPossibleSeq: batchMinPossibleSeq,
+          });
         }
       }
     }
 
     const needsFullInvalidation = payload.overflowed && seq > this.lastFullInvalidationSeq;
-    if (needsFullInvalidation && seq > this.pendingFullInvalidationSeq) {
-      this.pendingFullInvalidationSeq = seq;
+    if (needsFullInvalidation) {
+      if (this.pendingFullInvalidationSeq === 0) {
+        this.pendingFullInvalidationSeq = seq;
+        this.pendingFullInvalidationMinSeq = batchMinPossibleSeq;
+      } else {
+        this.pendingFullInvalidationSeq = Math.max(this.pendingFullInvalidationSeq, seq);
+        this.pendingFullInvalidationMinSeq = Math.min(
+          this.pendingFullInvalidationMinSeq,
+          batchMinPossibleSeq,
+        );
+      }
     }
 
     const needsListSync =
@@ -211,19 +275,19 @@ export class AutoSyncRetryController {
       };
     }
 
-    // 一覧自体は既に seq 以上を反映済みだが、順序逆転バッチに未無効化パッケージが含まれていたケース
+    // 一覧自体は既に seq 以上を反映済みだが、初期回収や順序逆転バッチに未無効化パッケージが含まれていたケース
     return {
       shouldSyncList: false,
       shouldInvalidateCachesOnly: true,
-      packages: uninvalidatedPackages,
-      fullInvalidation: needsFullInvalidation,
-      targetChangeSeq: seq,
+      packages: mergedPackages,
+      fullInvalidation: mergedFull,
+      targetChangeSeq: targetSeq,
       skipReason: "none",
     };
   }
 
   /**
-   * 順序逆転バッチにより一覧再取得なしでキャッシュ無効化のみ完了した場合に呼ぶ。
+   * 初期回収・順序逆転バッチにより一覧再取得なしでキャッシュ無効化のみ完了した場合に呼ぶ。
    */
   markCacheInvalidationOnlyCompleted(options: {
     seq: number;
@@ -235,6 +299,12 @@ export class AutoSyncRetryController {
       this.lastFullInvalidationSeq = Math.max(this.lastFullInvalidationSeq, seq);
       if (this.pendingFullInvalidationSeq <= seq) {
         this.pendingFullInvalidationSeq = 0;
+        this.pendingFullInvalidationMinSeq = 0;
+      }
+      for (const [pkg, entry] of Array.from(this.pendingPackagesBySeq.entries())) {
+        if (entry.maxSeq <= seq) {
+          this.pendingPackagesBySeq.delete(pkg);
+        }
       }
     }
     for (const raw of options.packages) {
@@ -244,8 +314,8 @@ export class AutoSyncRetryController {
         pkg,
         Math.max(this.invalidatedSeqByPackage.get(pkg) ?? 0, seq),
       );
-      const pendingSeq = this.pendingPackagesBySeq.get(pkg);
-      if (pendingSeq !== undefined && pendingSeq <= seq) {
+      const pendingEntry = this.pendingPackagesBySeq.get(pkg);
+      if (pendingEntry !== undefined && pendingEntry.maxSeq <= seq) {
         this.pendingPackagesBySeq.delete(pkg);
       }
     }
@@ -268,8 +338,9 @@ export class AutoSyncRetryController {
       this.appliedListChangeSeq = completedSeq;
     }
 
-    const isFull =
-      input.fullInvalidation || input.trigger === "manual" || input.trigger === "initial";
+    // 初期取得 (trigger="initial") は一覧反映のみであり全キャッシュ無効化ではないため、
+    // fullInvalidation が明示された場合または手動更新 (trigger="manual") のみ全無効化済みとして記録する
+    const isFull = input.fullInvalidation || input.trigger === "manual";
     if (isFull && completedSeq > this.lastFullInvalidationSeq) {
       this.lastFullInvalidationSeq = completedSeq;
     }
@@ -287,9 +358,9 @@ export class AutoSyncRetryController {
     }
 
     // completedSeq 以下の反映済みかつキャッシュ無効化済みパッケージのみを消去する
-    for (const [pkg, pkgSeq] of Array.from(this.pendingPackagesBySeq.entries())) {
+    for (const [pkg, entry] of Array.from(this.pendingPackagesBySeq.entries())) {
       const cacheCovered = isFull || invalidatedSet.has(pkg);
-      if (pkgSeq <= completedSeq && cacheCovered) {
+      if (entry.maxSeq <= completedSeq && cacheCovered) {
         this.pendingPackagesBySeq.delete(pkg);
       }
     }
@@ -300,6 +371,7 @@ export class AutoSyncRetryController {
       isFull
     ) {
       this.pendingFullInvalidationSeq = 0;
+      this.pendingFullInvalidationMinSeq = 0;
     }
 
     if (input.trigger === "auto") {
@@ -353,16 +425,32 @@ export class AutoSyncRetryController {
     }
 
     const seq = Math.max(0, Math.floor(input.targetChangeSeq));
+    const fallbackMinSeq = Math.max(
+      1,
+      Math.min(seq > 0 ? seq : 1, Math.max(this.lastAckedSeq, this.lastFullInvalidationSeq) + 1),
+    );
     for (const raw of input.packages) {
       const pkg = raw.trim();
       if (pkg.length === 0) continue;
-      const prev = this.pendingPackagesBySeq.get(pkg) ?? 0;
-      if (seq > prev || prev === 0) {
-        this.pendingPackagesBySeq.set(pkg, Math.max(prev, seq));
+      const prev = this.pendingPackagesBySeq.get(pkg);
+      if (prev) {
+        this.pendingPackagesBySeq.set(pkg, {
+          maxSeq: Math.max(prev.maxSeq, seq),
+          minPossibleSeq: prev.minPossibleSeq,
+        });
+      } else {
+        this.pendingPackagesBySeq.set(pkg, {
+          maxSeq: seq,
+          minPossibleSeq: fallbackMinSeq,
+        });
       }
     }
     if (input.fullInvalidation) {
-      this.pendingFullInvalidationSeq = Math.max(this.pendingFullInvalidationSeq, seq || 1);
+      const nextFullSeq = Math.max(this.pendingFullInvalidationSeq, seq || 1);
+      if (this.pendingFullInvalidationSeq === 0) {
+        this.pendingFullInvalidationMinSeq = fallbackMinSeq;
+      }
+      this.pendingFullInvalidationSeq = nextFullSeq;
     }
     if (seq > this.pendingMaxChangeSeq) {
       this.pendingMaxChangeSeq = seq;
@@ -466,9 +554,9 @@ export class AutoSyncRetryController {
 
   private computeRemainingMaxSeq(): number {
     let maxSeq = this.pendingMaxChangeSeq;
-    for (const seq of this.pendingPackagesBySeq.values()) {
-      if (seq > maxSeq) {
-        maxSeq = seq;
+    for (const entry of this.pendingPackagesBySeq.values()) {
+      if (entry.maxSeq > maxSeq) {
+        maxSeq = entry.maxSeq;
       }
     }
     if (this.pendingFullInvalidationSeq > maxSeq) {
@@ -478,18 +566,10 @@ export class AutoSyncRetryController {
   }
 
   /**
-   * ネイティブ側へ安全に Ack 可能な最大シーケンスを算出する。
-   * 未反映パッケージが残っている場合は、それらの最小シーケンス未満までしか Ack しないことで
-   * WebView 再生成時に未反映パッケージがネイティブ側ジャーナルから消えるのを防ぐ。
+   * ネイティブ側へ安全に Ack 可能な最大シーケンスを算出し、未送信分があれば lastAckedSeq を進めて返す。
    */
   private computeAckableSeq(): number | null {
-    let safeSeq = this.appliedListChangeSeq;
-    if (this.pendingFullInvalidationSeq > 0) {
-      safeSeq = Math.min(safeSeq, this.pendingFullInvalidationSeq - 1);
-    }
-    for (const pkgSeq of this.pendingPackagesBySeq.values()) {
-      safeSeq = Math.min(safeSeq, pkgSeq - 1);
-    }
+    const safeSeq = this.getSafeAckableSeq();
     if (safeSeq > this.lastAckedSeq && safeSeq > 0) {
       this.lastAckedSeq = safeSeq;
       return safeSeq;

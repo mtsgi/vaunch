@@ -36,6 +36,8 @@ class MainActivity : BridgeActivity() {
 
     private var activityId: String = "-"
     private var webViewId: String = "-"
+
+    internal fun getActivityInstanceId(): String = activityId
     private var createdAtElapsedMs: Long = 0L
     private var isInOnCreate: Boolean = false
     private var resumeSeq: Int = 0

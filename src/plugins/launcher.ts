@@ -156,7 +156,7 @@ export interface LauncherPlugin {
   openAppInfo(options: { componentName?: string; packageName: string }): Promise<void>;
   openHomeSettings(): Promise<void>;
   consumePendingHomeIntent(): Promise<PendingHomeIntentResult>;
-  consumePendingAppsChanged(options?: { appliedSeq?: number }): Promise<PendingAppsChangedResult>;
+  consumePendingAppsChanged(): Promise<PendingAppsChangedResult>;
   ackAppsChanged(options: { seq: number }): Promise<AckAppsChangedResult>;
   loadSettings(): Promise<LoadSettingsResult>;
   saveSettings(options: { raw: string }): Promise<SaveSettingsResult>;

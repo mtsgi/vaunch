@@ -35,6 +35,7 @@ object PackageChangeMonitor {
     @Volatile
     private var activePlugin: LauncherPlugin? = null
 
+    private var activePluginId: Long? = null
     private var selfPackageName: String = ""
     private var callbackInstance: LauncherApps.Callback? = null
     private var pendingFlushRunnable: Runnable? = null
@@ -42,6 +43,8 @@ object PackageChangeMonitor {
     fun currentChangeSeq(): Long = aggregator.currentChangeSeq()
 
     fun isMonitoring(): Boolean = registered
+
+    fun allocatePluginId(): Long = aggregator.allocatePluginId()
 
     /**
      * LauncherApps.Callback をプロセスにつき 1 回登録する。
@@ -94,7 +97,7 @@ object PackageChangeMonitor {
                     val outcome = aggregator.recordSyntheticFullResync(SystemClock.elapsedRealtime())
                     LauncherAppRepository.invalidatePrefetch()
                     IconCacheManager.invalidateVersionCacheIfInitialized()
-                    outcome.scheduleDelayMs?.let { scheduleDebouncedFlush(it) }
+                    outcome.scheduleDelayMs?.let { scheduleDebouncedFlushLocked(it) }
                 }
                 true
             } catch (e: Exception) {
@@ -114,6 +117,7 @@ object PackageChangeMonitor {
 
     fun attachPlugin(
         context: Context,
+        pluginId: Long,
         plugin: LauncherPlugin,
         activityId: String?,
         isActivityStarted: Boolean,
@@ -121,76 +125,106 @@ object PackageChangeMonitor {
         ensureRegistered(context, source = "plugin_load")
         synchronized(monitorLock) {
             activePlugin = plugin
+            activePluginId = pluginId
+            val action = aggregator.attachPlugin(
+                pluginId = pluginId,
+                activityId = activityId,
+                isStarted = isActivityStarted,
+                nowMs = SystemClock.elapsedRealtime(),
+            )
+            handleForegroundActionLocked(action, trigger = "plugin_attach")
         }
-        val action = aggregator.syncForegroundState(
-            activityId = activityId,
-            isStarted = isActivityStarted,
-            nowMs = SystemClock.elapsedRealtime(),
-            resetPushCursor = true,
-        )
-        handleForegroundAction(action, trigger = "plugin_attach")
     }
 
-    fun detachPlugin(plugin: LauncherPlugin) {
+    fun detachPlugin(pluginId: Long, plugin: LauncherPlugin) {
+        if (pluginId <= 0L) {
+            return
+        }
         synchronized(monitorLock) {
-            if (activePlugin === plugin) {
+            // 現在のアクティブプラグインと参照・ID が一致する場合のみ切断・タイマー停止を行う
+            // （新プラグイン接続後に遅れて破棄された旧プラグインは完全 no-op）
+            if (activePlugin === plugin && activePluginId == pluginId) {
                 activePlugin = null
-                cancelScheduledFlushLocked()
+                activePluginId = null
+                if (aggregator.detachPlugin(pluginId)) {
+                    cancelScheduledFlushLocked()
+                }
             }
         }
-        aggregator.onPluginDetached()
     }
 
     fun onActivityForeground(context: Context, activityId: String) {
         ensureRegistered(context, source = "activity_foreground")
-        val action = aggregator.syncForegroundState(
-            activityId = activityId,
-            isStarted = true,
-            nowMs = SystemClock.elapsedRealtime(),
-        )
-        handleForegroundAction(action, trigger = "foreground_flush")
+        synchronized(monitorLock) {
+            val action = aggregator.syncForegroundState(
+                activityId = activityId,
+                isStarted = true,
+                nowMs = SystemClock.elapsedRealtime(),
+            )
+            handleForegroundActionLocked(action, trigger = "foreground_flush")
+        }
     }
 
     fun onActivityBackground(activityId: String) {
-        aggregator.onActivityBackground(activityId)
         synchronized(monitorLock) {
-            cancelScheduledFlushLocked()
+            // 実際に現在のフォアグラウンド Activity がバックグラウンドへ遷移した場合のみタイマーを停止する
+            // （新 Activity 開始後に届いた旧 Activity の onStop で新 Activity のデバウンスを止めない）
+            if (aggregator.onActivityBackground(activityId)) {
+                cancelScheduledFlushLocked()
+            }
         }
     }
 
     fun onActivityDestroyed(activityId: String) {
-        aggregator.onActivityDestroyed(activityId)
         synchronized(monitorLock) {
-            if (!aggregator.isForeground()) {
+            if (aggregator.onActivityDestroyed(activityId)) {
                 cancelScheduledFlushLocked()
             }
         }
     }
 
     /**
-     * JS リスナー登録直後の初期回収。
-     * WebView 復旧後に MainActivity.onStart() が再実行されない場合も、現在の STARTED 状態から監視を復元する。
+     * JS リスナー登録直後の初期回収（非破壊的）。
+     * - ジャーナルの削除は行わず、明示的な ackAppliedSeq() のみで刈り込む。
+     * - 旧プラグインからの遅延呼び出しは無視し、新しい接続状態・タイマーへ影響させない。
+     * - WebView 復旧後に MainActivity.onStart() が再実行されない場合も、現在の STARTED 状態から監視を復元する。
      */
     fun consumePendingBatch(
         context: Context,
+        pluginId: Long,
         plugin: LauncherPlugin,
-        appliedSeq: Long?,
         activityId: String?,
         isActivityStarted: Boolean,
     ): PackageChangeBatch? {
-        ensureRegistered(context, source = "pending_consume")
-        synchronized(monitorLock) {
-            if (activePlugin == null) {
-                activePlugin = plugin
-            }
-            cancelScheduledFlushLocked()
+        if (pluginId <= 0L) {
+            return null
         }
-        aggregator.syncForegroundState(
-            activityId = activityId,
-            isStarted = isActivityStarted,
-            nowMs = SystemClock.elapsedRealtime(),
-        )
-        val batch = aggregator.consumePendingBatch(appliedSeq)
+        val isCurrentActive = synchronized(monitorLock) {
+            activePlugin === plugin && activePluginId == pluginId
+        }
+        if (!isCurrentActive) {
+            return null
+        }
+
+        ensureRegistered(context, source = "pending_consume")
+
+        val outcome = synchronized(monitorLock) {
+            if (activePlugin !== plugin || activePluginId != pluginId) {
+                return null
+            }
+            val result = aggregator.consumePendingBatchForPlugin(
+                pluginId = pluginId,
+                activityId = activityId,
+                isStarted = isActivityStarted,
+                nowMs = SystemClock.elapsedRealtime(),
+            )
+            if (result.accepted && result.shouldCancelScheduledFlush) {
+                cancelScheduledFlushLocked()
+            }
+            result
+        }
+
+        val batch = if (outcome.accepted) outcome.batch else null
         if (batch != null) {
             PerfTracker.log(
                 "native.pkgBatchDispatch",
@@ -209,8 +243,16 @@ object PackageChangeMonitor {
         return batch
     }
 
-    fun ackAppliedSeq(appliedSeq: Long): Boolean {
-        return aggregator.ackChangeSeq(appliedSeq)
+    fun ackAppliedSeq(pluginId: Long, plugin: LauncherPlugin, appliedSeq: Long): Boolean {
+        if (pluginId <= 0L || appliedSeq <= 0L) {
+            return false
+        }
+        synchronized(monitorLock) {
+            if (activePlugin !== plugin || activePluginId != pluginId) {
+                return false
+            }
+            return aggregator.ackChangeSeqForPlugin(pluginId, appliedSeq)
+        }
     }
 
     private fun createCallback(applicationContext: Context): LauncherApps.Callback {
@@ -279,12 +321,20 @@ object PackageChangeMonitor {
         }
 
         val nowMs = SystemClock.elapsedRealtime()
-        val outcome = aggregator.recordEvent(
-            reason = reason,
-            packages = filtered,
-            replacing = replacing,
-            nowMs = nowMs,
-        )
+        val outcome = synchronized(monitorLock) {
+            val recorded = aggregator.recordEvent(
+                reason = reason,
+                packages = filtered,
+                replacing = replacing,
+                nowMs = nowMs,
+            )
+            if (recorded.recorded) {
+                recorded.scheduleDelayMs?.let { delayMs ->
+                    scheduleDebouncedFlushLocked(delayMs)
+                }
+            }
+            recorded
+        }
         if (!outcome.recorded) {
             return
         }
@@ -302,40 +352,37 @@ object PackageChangeMonitor {
                 "overflowed" to outcome.overflowedNow,
             ),
         )
-
-        outcome.scheduleDelayMs?.let { delayMs ->
-            scheduleDebouncedFlush(delayMs)
-        }
     }
 
-    private fun handleForegroundAction(action: ForegroundSyncAction, trigger: String) {
+    private fun handleForegroundActionLocked(action: ForegroundSyncAction, trigger: String) {
         when (action.kind) {
             ForegroundSyncActionKind.NONE -> Unit
             ForegroundSyncActionKind.FLUSH_NOW -> {
-                synchronized(monitorLock) {
-                    cancelScheduledFlushLocked()
-                }
-                mainHandler.post {
-                    flushToPluginIfReady(trigger = trigger)
-                }
+                scheduleDebouncedFlushLocked(0L, trigger = trigger)
             }
             ForegroundSyncActionKind.SCHEDULE_DELAYED -> {
-                scheduleDebouncedFlush(action.delayMs, trigger = trigger)
+                scheduleDebouncedFlushLocked(action.delayMs, trigger = trigger)
             }
         }
     }
 
-    private fun scheduleDebouncedFlush(delayMs: Long, trigger: String = "debounce") {
-        synchronized(monitorLock) {
-            cancelScheduledFlushLocked()
-            val runnable = Runnable {
-                synchronized(monitorLock) {
+    private fun scheduleDebouncedFlushLocked(delayMs: Long, trigger: String = "debounce") {
+        cancelScheduledFlushLocked()
+        lateinit var runnable: Runnable
+        runnable = Runnable {
+            synchronized(monitorLock) {
+                if (pendingFlushRunnable === runnable) {
                     pendingFlushRunnable = null
                 }
-                flushToPluginIfReady(trigger = trigger)
             }
-            pendingFlushRunnable = runnable
-            mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(0L))
+            flushToPluginIfReady(trigger = trigger)
+        }
+        pendingFlushRunnable = runnable
+        val clampedDelay = delayMs.coerceAtLeast(0L)
+        if (clampedDelay == 0L) {
+            mainHandler.post(runnable)
+        } else {
+            mainHandler.postDelayed(runnable, clampedDelay)
         }
     }
 
@@ -348,12 +395,21 @@ object PackageChangeMonitor {
     }
 
     private fun flushToPluginIfReady(trigger: String) {
-        val batch = aggregator.peekPushBatch() ?: return
-        val plugin = synchronized(monitorLock) { activePlugin }
-        val delivered = plugin?.dispatchAppsChanged(batch) == true
+        val (plugin, pluginId, batch) = synchronized(monitorLock) {
+            val currentPlugin = activePlugin ?: return
+            val currentPluginId = activePluginId ?: return
+            val candidateBatch = aggregator.peekPushBatch() ?: return
+            Triple(currentPlugin, currentPluginId, candidateBatch)
+        }
+        val delivered = plugin.dispatchAppsChanged(batch)
         if (delivered) {
-            // 連打抑止のため Push カーソルのみ進め、未 Ack ジャーナルは JS からの ackAppliedSeq() まで保持する
-            aggregator.markBatchPushed(batch.seq)
+            synchronized(monitorLock) {
+                // 送出完了時点でも同一アクティブプラグインである場合のみ Push カーソルを進める
+                if (activePlugin === plugin && activePluginId == pluginId) {
+                    // 連打抑止のため Push カーソルのみ進め、未 Ack ジャーナルは JS からの ackAppliedSeq() まで保持する
+                    aggregator.markBatchPushed(batch.seq)
+                }
+            }
         }
         PerfTracker.log(
             "native.pkgBatchDispatch",
