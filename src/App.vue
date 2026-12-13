@@ -68,10 +68,10 @@ import {
 import { AutoSyncRetryController } from "./launcher/autoSync";
 import { AppsSyncCoordinator, createAppsFetchRunner } from "./launcher/sync";
 import {
-  evaluateVisualViewportImeState,
   parseVaunchInsetsDetail,
   readInitialVaunchInsets,
   VAUNCH_INSETS_EVENT,
+  ViewportImeTracker,
 } from "./launcher/viewport";
 import {
   classifyMetadataError,
@@ -220,12 +220,10 @@ const clockNow = ref(new Date());
 
 // IME 制御（Native SystemUiController 優先＋Web/例外 OEM 向け visualViewport フォールバック）
 const initialNativeInsets = readInitialVaunchInsets();
-let nativeInsetsActive = initialNativeInsets !== null;
-let nativeImeVisible = initialNativeInsets?.imeVisible ?? false;
-let nativeImeDocked = initialNativeInsets?.imeDocked ?? false;
+const viewportImeTracker = new ViewportImeTracker(initialNativeInsets);
 const viewportOverrideHeightPx = ref<number | null>(null);
 const isVisualViewportImeFallback = ref(false);
-const isImeDocked = ref(nativeImeDocked);
+const isImeDocked = ref(initialNativeInsets?.imeDocked ?? false);
 
 const syncCoordinator = new AppsSyncCoordinator();
 const autoSyncController = new AutoSyncRetryController();
@@ -241,6 +239,7 @@ let cancelFirstPaint: (() => void) | null = null;
 let cancelListPaint: (() => void) | null = null;
 let cancelSummarySchedule: (() => void) | null = null;
 let clockTimerId: ReturnType<typeof setTimeout> | null = null;
+let viewportRecheckTimerId: ReturnType<typeof setTimeout> | null = null;
 let preserveErrorOnNextFetch = false;
 
 const filteredApps = computed(() => filterApps(apps.value, nav.value.query));
@@ -379,22 +378,34 @@ function syncClockNow(): void {
   scheduleNextClockTick();
 }
 
+function stopViewportRecheckTimer(): void {
+  if (viewportRecheckTimerId !== null) {
+    clearTimeout(viewportRecheckTimerId);
+    viewportRecheckTimerId = null;
+  }
+}
+
 function syncViewportHeight(): void {
-  if (typeof window === "undefined") {
+  if (typeof window === "undefined" || isUnmounted) {
     return;
   }
+  stopViewportRecheckTimer();
   const vv = window.visualViewport;
-  const evaluated = evaluateVisualViewportImeState({
+  const evaluated = viewportImeTracker.evaluate({
     innerHeight: window.innerHeight,
     visualViewportHeight: vv ? vv.height : null,
     visualViewportScale: vv ? vv.scale : 1,
-    nativeInsetsActive,
-    nativeImeVisible,
-    nativeImeDocked,
+    nowMs: performance.now(),
   });
   viewportOverrideHeightPx.value = evaluated.overrideHeightPx;
   isVisualViewportImeFallback.value = evaluated.isVisualViewportFallbackActive;
   isImeDocked.value = evaluated.isImeDocked;
+  if (evaluated.shouldRecheckAfterMs !== null) {
+    viewportRecheckTimerId = setTimeout(() => {
+      viewportRecheckTimerId = null;
+      syncViewportHeight();
+    }, evaluated.shouldRecheckAfterMs);
+  }
 }
 
 function handleNativeInsetsEvent(event: Event): void {
@@ -402,9 +413,7 @@ function handleNativeInsetsEvent(event: Event): void {
   if (!detail) {
     return;
   }
-  nativeInsetsActive = true;
-  nativeImeVisible = detail.imeVisible;
-  nativeImeDocked = detail.imeDocked;
+  viewportImeTracker.onNativeInsets(detail, performance.now());
   syncViewportHeight();
 }
 
@@ -1557,9 +1566,7 @@ onMounted(() => {
   syncClockNow();
   const hydratedInsets = readInitialVaunchInsets();
   if (hydratedInsets) {
-    nativeInsetsActive = true;
-    nativeImeVisible = hydratedInsets.imeVisible;
-    nativeImeDocked = hydratedInsets.imeDocked;
+    viewportImeTracker.onNativeInsets(hydratedInsets, performance.now());
   }
   syncViewportHeight();
 
@@ -1707,6 +1714,7 @@ onUnmounted(() => {
   settingsController.dispose();
   autoSyncController.dispose();
   stopClockTimer();
+  stopViewportRecheckTimer();
   syncCoordinator.invalidatePending();
   cancelFirstPaint?.();
   cancelListPaint?.();

@@ -10,7 +10,20 @@ import {
   parseCssPxValue,
   parseVaunchInsetsDetail,
   resolveDynamicEdgeExclusionInsets,
+  ViewportImeTracker,
+  type VaunchInsetsDetail,
 } from "./viewport";
+
+function makeInsets(overrides: Partial<VaunchInsetsDetail> = {}): VaunchInsetsDetail {
+  return {
+    safe: { top: 42, right: 0, bottom: 48, left: 0 },
+    gesture: { top: 42, right: 32, bottom: 48, left: 32 },
+    imeVisible: false,
+    imeDocked: false,
+    imeBottom: 0,
+    ...overrides,
+  };
+}
 
 describe("evaluateVisualViewportImeState", () => {
   it("prioritizes Native IME resize and avoids double-shrinking when innerHeight already matches visualViewport", () => {
@@ -27,10 +40,11 @@ describe("evaluateVisualViewportImeState", () => {
       isVisualViewportFallbackActive: false,
       isImeDocked: true,
       source: "native_docked",
+      shouldRecheckAfterMs: null,
     });
   });
 
-  it("leaves zero lingering margin immediately after Native reports IME closed even if visualViewport lags behind", () => {
+  it("suppresses transient visualViewport lag immediately after Native reports IME closed", () => {
     const result = evaluateVisualViewportImeState({
       innerHeight: 844,
       visualViewportHeight: 520, // transient lag frame after IME hide
@@ -38,12 +52,56 @@ describe("evaluateVisualViewportImeState", () => {
       nativeInsetsActive: true,
       nativeImeVisible: false,
       nativeImeDocked: false,
+      nowMs: 1050,
+      lastNativeImeClosedAtMs: 1000,
+      visualShrinkStartedAtMs: 1000,
     });
     expect(result).toEqual({
       overrideHeightPx: null,
       isVisualViewportFallbackActive: false,
       isImeDocked: false,
-      source: "native_floating_or_closed",
+      source: "native_close_grace",
+      shouldRecheckAfterMs: 250,
+    });
+  });
+
+  it("activates visualViewport fallback when shrink persists under nativeImeVisible=false (Native IME detection failure)", () => {
+    const pending = evaluateVisualViewportImeState({
+      innerHeight: 844,
+      visualViewportHeight: 520,
+      visualViewportScale: 1,
+      nativeInsetsActive: true,
+      nativeImeVisible: false,
+      nativeImeDocked: false,
+      nowMs: 2040,
+      lastNativeImeClosedAtMs: null,
+      visualShrinkStartedAtMs: 2000,
+    });
+    expect(pending).toEqual({
+      overrideHeightPx: null,
+      isVisualViewportFallbackActive: false,
+      isImeDocked: false,
+      source: "native_fallback_pending",
+      shouldRecheckAfterMs: 110,
+    });
+
+    const fallback = evaluateVisualViewportImeState({
+      innerHeight: 844,
+      visualViewportHeight: 520,
+      visualViewportScale: 1,
+      nativeInsetsActive: true,
+      nativeImeVisible: false,
+      nativeImeDocked: false,
+      nowMs: 2150,
+      lastNativeImeClosedAtMs: null,
+      visualShrinkStartedAtMs: 2000,
+    });
+    expect(fallback).toEqual({
+      overrideHeightPx: 520,
+      isVisualViewportFallbackActive: true,
+      isImeDocked: true,
+      source: "visual_viewport_fallback",
+      shouldRecheckAfterMs: null,
     });
   });
 
@@ -61,6 +119,7 @@ describe("evaluateVisualViewportImeState", () => {
       isVisualViewportFallbackActive: false,
       isImeDocked: false,
       source: "native_floating_or_closed",
+      shouldRecheckAfterMs: null,
     });
   });
 
@@ -78,6 +137,7 @@ describe("evaluateVisualViewportImeState", () => {
       isVisualViewportFallbackActive: true,
       isImeDocked: true,
       source: "visual_viewport_fallback",
+      shouldRecheckAfterMs: null,
     });
   });
 
@@ -95,6 +155,7 @@ describe("evaluateVisualViewportImeState", () => {
       isVisualViewportFallbackActive: false,
       isImeDocked: false,
       source: "pinch_zoom_ignored",
+      shouldRecheckAfterMs: null,
     });
 
     const nativeZoomWhileDocked = evaluateVisualViewportImeState({
@@ -110,6 +171,25 @@ describe("evaluateVisualViewportImeState", () => {
       isVisualViewportFallbackActive: false,
       isImeDocked: true,
       source: "pinch_zoom_ignored",
+      shouldRecheckAfterMs: null,
+    });
+
+    const nativeZoomWhileClosed = evaluateVisualViewportImeState({
+      innerHeight: 844,
+      visualViewportHeight: 520,
+      visualViewportScale: 1.5,
+      nativeInsetsActive: true,
+      nativeImeVisible: false,
+      nativeImeDocked: false,
+      nowMs: 5000,
+      visualShrinkStartedAtMs: 1000,
+    });
+    expect(nativeZoomWhileClosed).toEqual({
+      overrideHeightPx: null,
+      isVisualViewportFallbackActive: false,
+      isImeDocked: false,
+      source: "pinch_zoom_ignored",
+      shouldRecheckAfterMs: null,
     });
   });
 
@@ -127,6 +207,7 @@ describe("evaluateVisualViewportImeState", () => {
       isVisualViewportFallbackActive: true,
       isImeDocked: true,
       source: "visual_viewport_fallback",
+      shouldRecheckAfterMs: null,
     });
 
     const closed = evaluateVisualViewportImeState({
@@ -142,6 +223,7 @@ describe("evaluateVisualViewportImeState", () => {
       isVisualViewportFallbackActive: false,
       isImeDocked: false,
       source: "none",
+      shouldRecheckAfterMs: null,
     });
   });
 
@@ -183,6 +265,169 @@ describe("evaluateVisualViewportImeState", () => {
     // Active drawer layer & search query remain uninterrupted (no forced blur or reset)
     expect(getActiveLayer(state)).toBe("drawer");
     expect(state.query).toBe("vaunch");
+  });
+});
+
+describe("ViewportImeTracker", () => {
+  it("distinguishes transient post-IME-close lag from subsequent Native IME detection failure", () => {
+    const tracker = new ViewportImeTracker(makeInsets());
+
+    // 1. Normal Native docked IME open
+    tracker.onNativeInsets(makeInsets({ imeVisible: true, imeDocked: true, imeBottom: 320 }), 100);
+    expect(
+      tracker.evaluate({ innerHeight: 520, visualViewportHeight: 520, nowMs: 100 }),
+    ).toMatchObject({
+      overrideHeightPx: null,
+      isVisualViewportFallbackActive: false,
+      isImeDocked: true,
+      source: "native_docked",
+    });
+
+    // 2. Native reports IME closed; visualViewport lags behind for 2 frames -> suppressed (no lingering margin)
+    tracker.onNativeInsets(makeInsets({ imeVisible: false, imeDocked: false, imeBottom: 0 }), 1000);
+    const lag1 = tracker.evaluate({ innerHeight: 844, visualViewportHeight: 520, nowMs: 1000 });
+    expect(lag1).toEqual({
+      overrideHeightPx: null,
+      isVisualViewportFallbackActive: false,
+      isImeDocked: false,
+      source: "native_close_grace",
+      shouldRecheckAfterMs: 300,
+    });
+
+    // 3. visualViewport catches up at +48ms -> cleanly settles with zero margin and clears close-grace
+    const settled = tracker.evaluate({ innerHeight: 844, visualViewportHeight: 844, nowMs: 1048 });
+    expect(settled).toEqual({
+      overrideHeightPx: null,
+      isVisualViewportFallbackActive: false,
+      isImeDocked: false,
+      source: "native_floating_or_closed",
+      shouldRecheckAfterMs: null,
+    });
+
+    // 4. User re-opens IME shortly after, but Native FAILS to detect it (imeVisible remains false)
+    const shrinkStart = tracker.evaluate({
+      innerHeight: 844,
+      visualViewportHeight: 520,
+      nowMs: 1200,
+    });
+    expect(shrinkStart).toEqual({
+      overrideHeightPx: null,
+      isVisualViewportFallbackActive: false,
+      isImeDocked: false,
+      source: "native_fallback_pending",
+      shouldRecheckAfterMs: 150,
+    });
+
+    // 5. Shrink persists past 150ms -> fallback activates
+    const fallbackActive = tracker.evaluate({
+      innerHeight: 844,
+      visualViewportHeight: 520,
+      nowMs: 1350,
+    });
+    expect(fallbackActive).toEqual({
+      overrideHeightPx: 520,
+      isVisualViewportFallbackActive: true,
+      isImeDocked: true,
+      source: "visual_viewport_fallback",
+      shouldRecheckAfterMs: null,
+    });
+
+    // 6. Keyboard height adjusts while fallback active -> tracks immediately
+    const heightUpdated = tracker.evaluate({
+      innerHeight: 844,
+      visualViewportHeight: 480,
+      nowMs: 1600,
+    });
+    expect(heightUpdated.overrideHeightPx).toBe(480);
+    expect(heightUpdated.isVisualViewportFallbackActive).toBe(true);
+
+    // 7. Keyboard closes -> immediately clears override with zero lingering margin
+    const closed = tracker.evaluate({ innerHeight: 844, visualViewportHeight: 844, nowMs: 2000 });
+    expect(closed).toEqual({
+      overrideHeightPx: null,
+      isVisualViewportFallbackActive: false,
+      isImeDocked: false,
+      source: "native_floating_or_closed",
+      shouldRecheckAfterMs: null,
+    });
+  });
+
+  it("recovers with visualViewport fallback if Native falsely reports IME closed while keyboard stays open", () => {
+    const tracker = new ViewportImeTracker(
+      makeInsets({ imeVisible: true, imeDocked: true, imeBottom: 320 }),
+    );
+    tracker.onNativeInsets(makeInsets({ imeVisible: false, imeDocked: false, imeBottom: 0 }), 1000);
+
+    // Suppressed during 300ms post-close grace window
+    expect(
+      tracker.evaluate({ innerHeight: 844, visualViewportHeight: 520, nowMs: 1000 }).source,
+    ).toBe("native_close_grace");
+    expect(
+      tracker.evaluate({ innerHeight: 844, visualViewportHeight: 520, nowMs: 1299 }).source,
+    ).toBe("native_close_grace");
+
+    // Once grace window expires and shrink persists -> activates fallback
+    const recovered = tracker.evaluate({
+      innerHeight: 844,
+      visualViewportHeight: 520,
+      nowMs: 1300,
+    });
+    expect(recovered).toEqual({
+      overrideHeightPx: 520,
+      isVisualViewportFallbackActive: true,
+      isImeDocked: true,
+      source: "visual_viewport_fallback",
+      shouldRecheckAfterMs: null,
+    });
+  });
+
+  it("ignores brief 1-frame resize glitches and sustained pinch-zoom while keeping floating IME safe area", () => {
+    const tracker = new ViewportImeTracker(makeInsets());
+
+    // Brief 32ms orientation/fold resize mismatch -> never activates override
+    expect(
+      tracker.evaluate({ innerHeight: 844, visualViewportHeight: 600, nowMs: 100 }).source,
+    ).toBe("native_fallback_pending");
+    expect(tracker.evaluate({ innerHeight: 844, visualViewportHeight: 844, nowMs: 132 })).toEqual({
+      overrideHeightPx: null,
+      isVisualViewportFallbackActive: false,
+      isImeDocked: false,
+      source: "native_floating_or_closed",
+      shouldRecheckAfterMs: null,
+    });
+
+    // Sustained pinch-zoom for 2 seconds -> never triggers fallback and resets shrink timer
+    expect(
+      tracker.evaluate({
+        innerHeight: 844,
+        visualViewportHeight: 500,
+        visualViewportScale: 1.6,
+        nowMs: 500,
+      }),
+    ).toMatchObject({
+      overrideHeightPx: null,
+      isVisualViewportFallbackActive: false,
+      isImeDocked: false,
+      source: "pinch_zoom_ignored",
+    });
+    expect(
+      tracker.evaluate({
+        innerHeight: 844,
+        visualViewportHeight: 500,
+        visualViewportScale: 1.6,
+        nowMs: 2500,
+      }).source,
+    ).toBe("pinch_zoom_ignored");
+
+    // Floating IME (imeVisible=true, imeDocked=false, no viewport shrink) -> bottom safe area preserved
+    tracker.onNativeInsets(makeInsets({ imeVisible: true, imeDocked: false, imeBottom: 0 }), 3000);
+    expect(tracker.evaluate({ innerHeight: 844, visualViewportHeight: 844, nowMs: 3000 })).toEqual({
+      overrideHeightPx: null,
+      isVisualViewportFallbackActive: false,
+      isImeDocked: false,
+      source: "native_floating_or_closed",
+      shouldRecheckAfterMs: null,
+    });
   });
 });
 

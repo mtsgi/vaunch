@@ -48,11 +48,21 @@ class SystemUiController(
         val systemGesturesPx: RawInsetsPx,
     )
 
+    private data class ChildInsetsDispatchState(
+        val rawInsets: CachedRawInsets,
+        val contentBottomPaddingPx: Int,
+        val childInsetsConsumePx: RawInsetsPx,
+        val shouldClearChildImeInsets: Boolean,
+    )
+
     private val injectionCoordinator = InsetsInjectionCoordinator()
+    private val windowShrinkTracker = OsWindowShrinkTracker()
     private val locationScratch = IntArray(2)
+    private val decorScreenScratch = IntArray(2)
 
     private var activity: AppCompatActivity? = null
     private var contentRoot: ViewGroup? = null
+    private var installedDecorView: View? = null
     private var attachedWebView: WebView? = null
     private var mode: Mode = Mode.WEBVIEW
     private var isInstalled: Boolean = false
@@ -65,6 +75,8 @@ class SystemUiController(
 
     private var lastConfig: Configuration? = null
     private var lastRawInsets: CachedRawInsets? = null
+    private var lastWindowInsetsCompat: WindowInsetsCompat? = null
+    private var lastDispatchedChildState: ChildInsetsDispatchState? = null
     private var lastLoggedAppearance: ResolvedSystemUiAppearance? = null
     private var lastLoggedPlan: WebViewInsetsPlan? = null
     private var lastMeasuredShrunkPx: RawInsetsPx = RawInsetsPx.ZERO
@@ -72,13 +84,15 @@ class SystemUiController(
     private var fallbackInsetsCallback: ((FallbackInsetsSnapshot) -> Unit)? = null
     private var pendingRetryRunnable: Runnable? = null
 
-    private val contentLayoutChangeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+    private val layoutChangeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         val root = contentRoot ?: return@OnLayoutChangeListener
         val decor = activity?.window?.decorView ?: return@OnLayoutChangeListener
-        val currentShrunk = measureOsAlreadyShrunkPx(decor, root)
+        val imeVisible = lastRawInsets?.imeVisible
+            ?: (ViewCompat.getRootWindowInsets(decor)?.isVisible(WindowInsetsCompat.Type.ime()) == true)
+        val currentShrunk = measureOsAlreadyShrunkPx(decor, root, imeVisible)
         if (currentShrunk != lastMeasuredShrunkPx) {
             lastMeasuredShrunkPx = currentShrunk
-            recomputeFromCachedInsets()
+            recomputeFromCachedInsets(precomputedShrunk = currentShrunk)
         }
     }
 
@@ -101,10 +115,12 @@ class SystemUiController(
 
         if (!isInstalled) {
             isInstalled = true
+            installedDecorView = window.decorView
             ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
                 handleApplyWindowInsets(view, insets)
             }
-            root.addOnLayoutChangeListener(contentLayoutChangeListener)
+            root.addOnLayoutChangeListener(layoutChangeListener)
+            window.decorView.addOnLayoutChangeListener(layoutChangeListener)
         }
 
         applyAppearance(config, force = true)
@@ -130,6 +146,7 @@ class SystemUiController(
         mode = Mode.WEBVIEW
         fallbackInsetsCallback = null
         attachedWebView = webView
+        lastDispatchedChildState = null
         lastConfig = Configuration(config)
 
         applyAppearance(config, force = true)
@@ -172,6 +189,7 @@ class SystemUiController(
     fun detachWebView() {
         cancelPendingRetry()
         attachedWebView = null
+        lastDispatchedChildState = null
         injectionCoordinator.onWebViewDetached()
         activity?.window?.decorView?.let { resetViewPaddingIfNeeded(it) }
         contentRoot?.let { resetViewPaddingIfNeeded(it) }
@@ -186,6 +204,7 @@ class SystemUiController(
         }
         cancelPendingRetry()
         attachedWebView = null
+        lastDispatchedChildState = null
         injectionCoordinator.onWebViewDetached()
         mode = Mode.FALLBACK
         fallbackInsetsCallback = onInsetsChanged
@@ -197,7 +216,7 @@ class SystemUiController(
 
         val cached = lastRawInsets
         if (cached != null) {
-            val shrunk = currentOsAlreadyShrunkPx()
+            val shrunk = currentOsAlreadyShrunkPx(imeVisible = cached.imeVisible)
             onInsetsChanged(
                 FallbackInsetsSnapshot(
                     systemBarsAndCutoutPx = cached.systemBarsAndCutoutPx,
@@ -256,8 +275,15 @@ class SystemUiController(
         injectionCoordinator.onWebViewDetached()
         contentRoot?.let { root ->
             ViewCompat.setOnApplyWindowInsetsListener(root, null)
-            root.removeOnLayoutChangeListener(contentLayoutChangeListener)
+            root.removeOnLayoutChangeListener(layoutChangeListener)
         }
+        installedDecorView?.removeOnLayoutChangeListener(layoutChangeListener)
+        installedDecorView = null
+        lastRawInsets = null
+        lastWindowInsetsCompat = null
+        lastDispatchedChildState = null
+        lastMeasuredShrunkPx = RawInsetsPx.ZERO
+        windowShrinkTracker.reset()
         contentRoot = null
         activity = null
         isInstalled = false
@@ -344,11 +370,13 @@ class SystemUiController(
             systemGesturesPx = RawInsetsPx(gestures.left, gestures.top, gestures.right, gestures.bottom),
         )
         lastRawInsets = cached
+        lastWindowInsetsCompat = insets
 
-        val osShrunk = currentOsAlreadyShrunkPx()
+        val osShrunk = currentOsAlreadyShrunkPx(imeVisible = cached.imeVisible)
         lastMeasuredShrunkPx = osShrunk
 
         if (mode == Mode.FALLBACK) {
+            lastDispatchedChildState = null
             resetViewPaddingIfNeeded(view)
             fallbackInsetsCallback?.invoke(
                 FallbackInsetsSnapshot(
@@ -373,16 +401,24 @@ class SystemUiController(
 
         applyWebViewPlanToViewAndJs(view, plan, density)
 
-        return buildChildInsetsForWebView(insets, plan)
+        val childInsets = buildChildInsetsForWebView(insets, plan)
+        lastDispatchedChildState = ChildInsetsDispatchState(
+            rawInsets = cached,
+            contentBottomPaddingPx = plan.contentBottomPaddingPx,
+            childInsetsConsumePx = plan.childInsetsConsumePx,
+            shouldClearChildImeInsets = plan.shouldClearChildImeInsets,
+        )
+        return childInsets
     }
 
-    private fun recomputeFromCachedInsets() {
+    private fun recomputeFromCachedInsets(precomputedShrunk: RawInsetsPx? = null) {
         val cached = lastRawInsets ?: return
         val root = contentRoot ?: return
-        val osShrunk = currentOsAlreadyShrunkPx()
+        val osShrunk = precomputedShrunk ?: currentOsAlreadyShrunkPx(imeVisible = cached.imeVisible)
         lastMeasuredShrunkPx = osShrunk
 
         if (mode == Mode.FALLBACK) {
+            lastDispatchedChildState = null
             resetViewPaddingIfNeeded(root)
             fallbackInsetsCallback?.invoke(
                 FallbackInsetsSnapshot(
@@ -405,6 +441,31 @@ class SystemUiController(
             osAlreadyShrunkPx = osShrunk,
         )
         applyWebViewPlanToViewAndJs(root, plan, density)
+
+        val cachedCompat = lastWindowInsetsCompat ?: return
+        dispatchChildInsetsIfNeeded(root, cachedCompat, cached, plan)
+    }
+
+    private fun dispatchChildInsetsIfNeeded(
+        root: ViewGroup,
+        rawCompat: WindowInsetsCompat,
+        cached: CachedRawInsets,
+        plan: WebViewInsetsPlan,
+    ) {
+        val nextState = ChildInsetsDispatchState(
+            rawInsets = cached,
+            contentBottomPaddingPx = plan.contentBottomPaddingPx,
+            childInsetsConsumePx = plan.childInsetsConsumePx,
+            shouldClearChildImeInsets = plan.shouldClearChildImeInsets,
+        )
+        if (nextState == lastDispatchedChildState) {
+            return
+        }
+        lastDispatchedChildState = nextState
+        val childInsets = buildChildInsetsForWebView(rawCompat, plan)
+        for (i in 0 until root.childCount) {
+            ViewCompat.dispatchApplyWindowInsets(root.getChildAt(i), childInsets)
+        }
     }
 
     private fun applyWebViewPlanToViewAndJs(
@@ -452,13 +513,15 @@ class SystemUiController(
         insets: WindowInsetsCompat,
         plan: WebViewInsetsPlan,
     ): WindowInsetsCompat {
-        if (plan.contentBottomPaddingPx <= 0 && !plan.shouldClearChildImeInsets) {
+        val consume = plan.childInsetsConsumePx
+        val hasConsume = consume.left > 0 || consume.top > 0 || consume.right > 0 || consume.bottom > 0
+        if (!hasConsume && !plan.shouldClearChildImeInsets) {
             return insets
         }
 
-        // contentRoot の bottom パディングで吸収した IME 高さを inset() で差し引く（API 24〜36 共通）
-        val insetted = if (plan.contentBottomPaddingPx > 0) {
-            insets.inset(0, 0, 0, plan.contentBottomPaddingPx)
+        // OS 側の事前縮小分と contentRoot の bottom パディングで吸収した分を inset() で差し引く（API 24〜36 共通）
+        val insetted = if (hasConsume) {
+            insets.inset(consume.left, consume.top, consume.right, consume.bottom)
         } else {
             insets
         }
@@ -476,29 +539,20 @@ class SystemUiController(
     }
 
     private fun executeInjectionAttempt(webView: WebView, attempt: InsetsInjectionAttempt) {
-        if (isDisposed || webView !== attachedWebView) {
-            return
-        }
-        val script = SystemUiCore.buildWebViewInsetsScript(attempt.plan)
-        try {
-            webView.evaluateJavascript(script) { rawResult ->
-                if (isDisposed || webView !== attachedWebView) {
-                    return@evaluateJavascript
+        cancelPendingRetry()
+        dispatchInsetsInjectionAttempt(
+            coordinator = injectionCoordinator,
+            attempt = attempt,
+            isTargetUsable = { isWebViewUsable(webView) },
+            evaluateJs = { script, onResult ->
+                webView.evaluateJavascript(script) { rawResult ->
+                    onResult(rawResult)
                 }
-                val applied = SystemUiCore.isEvaluateResultApplied(rawResult)
-                when (val followUp = injectionCoordinator.onInjectionResult(attempt, applied)) {
-                    is InsetsInjectionFollowUp.None -> Unit
-                    is InsetsInjectionFollowUp.InjectNow -> {
-                        executeInjectionAttempt(webView, followUp.attempt)
-                    }
-                    is InsetsInjectionFollowUp.ScheduleRetry -> {
-                        scheduleDomRetry(webView, followUp.attempt, followUp.delayMs)
-                    }
-                }
-            }
-        } catch (_: Exception) {
-            // 破棄直前の WebView への評価失敗は復旧を妨げず無視
-        }
+            },
+            scheduleRetry = { scheduledAttempt, delayMs ->
+                scheduleDomRetry(webView, scheduledAttempt, delayMs)
+            },
+        )
     }
 
     private fun scheduleDomRetry(
@@ -507,9 +561,14 @@ class SystemUiController(
         delayMs: Long,
     ) {
         cancelPendingRetry()
+        if (!isWebViewUsable(webView)) {
+            injectionCoordinator.onScheduledRetryAborted(scheduledAttempt)
+            return
+        }
         val runnable = Runnable {
             pendingRetryRunnable = null
-            if (isDisposed || webView !== attachedWebView) {
+            if (!isWebViewUsable(webView)) {
+                injectionCoordinator.onScheduledRetryAborted(scheduledAttempt)
                 return@Runnable
             }
             val due = injectionCoordinator.onScheduledRetryDue(scheduledAttempt)
@@ -521,6 +580,17 @@ class SystemUiController(
         mainHandler.postDelayed(runnable, delayMs)
     }
 
+    private fun isWebViewUsable(webView: WebView): Boolean {
+        if (isDisposed || webView !== attachedWebView) {
+            return false
+        }
+        val host = activity ?: return false
+        if (host.isFinishing || host.isDestroyed) {
+            return false
+        }
+        return webView.parent != null
+    }
+
     private fun cancelPendingRetry() {
         pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingRetryRunnable = null
@@ -530,18 +600,22 @@ class SystemUiController(
         return activity?.resources?.displayMetrics?.density ?: 1f
     }
 
-    private fun currentOsAlreadyShrunkPx(): RawInsetsPx {
+    private fun currentOsAlreadyShrunkPx(imeVisible: Boolean): RawInsetsPx {
         val decor = activity?.window?.decorView ?: return RawInsetsPx.ZERO
         val root = contentRoot ?: return RawInsetsPx.ZERO
-        return measureOsAlreadyShrunkPx(decor, root)
+        return measureOsAlreadyShrunkPx(decor, root, imeVisible)
     }
 
     /**
-     * DecorView に対する contentRoot の実位置・サイズ差を計測し、
-     * API 24〜29 や OEM 側の adjustResize / fitsSystemWindows による事前縮小量を検出する。
+     * DecorView と contentRoot の実位置・サイズ差に加え、OS 側で DecorView と contentRoot の
+     * 双方が同時に縮小された場合（API 24〜29 の adjustResize や OEM 実装）も計測して返す。
      * contentRoot 自身の padding は height に含まれるため自己発振しない。
      */
-    private fun measureOsAlreadyShrunkPx(decorView: View, root: View): RawInsetsPx {
+    private fun measureOsAlreadyShrunkPx(
+        decorView: View,
+        root: View,
+        imeVisible: Boolean,
+    ): RawInsetsPx {
         val decorW = decorView.width
         val decorH = decorView.height
         val rootW = root.width
@@ -549,17 +623,60 @@ class SystemUiController(
         if (decorW <= 0 || decorH <= 0 || rootW <= 0 || rootH <= 0) {
             return RawInsetsPx.ZERO
         }
+
         root.getLocationInWindow(locationScratch)
         val rootLeft = locationScratch[0]
         val rootTop = locationScratch[1]
-        val rootRight = rootLeft + rootW
-        val rootBottom = rootTop + rootH
 
-        return RawInsetsPx(
-            left = rootLeft.coerceAtLeast(0),
-            top = rootTop.coerceAtLeast(0),
-            right = (decorW - rootRight).coerceAtLeast(0),
-            bottom = (decorH - rootBottom).coerceAtLeast(0),
+        val hostActivity = activity
+        val config = lastConfig ?: hostActivity?.resources?.configuration
+        val baselineKey = if (config != null) {
+            WindowShrinkBaselineKey(
+                decorWidthPx = decorW,
+                screenWidthDp = config.screenWidthDp,
+                screenHeightDp = config.screenHeightDp,
+                orientation = config.orientation,
+                densityDpi = config.densityDpi,
+                isInMultiWindowMode = hostActivity?.isInMultiWindowMode == true,
+            )
+        } else {
+            null
+        }
+
+        val windowBoundsRect = if (hostActivity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = hostActivity.windowManager.currentWindowMetrics.bounds
+            WindowRectPx(bounds.left, bounds.top, bounds.right, bounds.bottom)
+        } else {
+            null
+        }
+
+        val decorScreenRect = if (windowBoundsRect != null && decorView.isAttachedToWindow) {
+            decorView.getLocationOnScreen(decorScreenScratch)
+            val decorScreenLeft = decorScreenScratch[0]
+            val decorScreenTop = decorScreenScratch[1]
+            WindowRectPx(
+                left = decorScreenLeft,
+                top = decorScreenTop,
+                right = decorScreenLeft + decorW,
+                bottom = decorScreenTop + decorH,
+            )
+        } else {
+            null
+        }
+
+        return windowShrinkTracker.measure(
+            WindowShrinkMeasurementInput(
+                decorWidthPx = decorW,
+                decorHeightPx = decorH,
+                contentLeftInWindowPx = rootLeft,
+                contentTopInWindowPx = rootTop,
+                contentWidthPx = rootW,
+                contentHeightPx = rootH,
+                imeVisible = imeVisible,
+                baselineKey = baselineKey,
+                decorScreenRectPx = decorScreenRect,
+                windowBoundsRectPx = windowBoundsRect,
+            ),
         )
     }
 

@@ -320,4 +320,362 @@ class SystemUiCoreTest {
         // Late callback from dead WebView must be discarded
         assertEquals(InsetsInjectionFollowUp.None, coordinator.onInjectionResult(immediatePlanA, applied = false))
     }
+
+    @Test
+    fun osWindowShrinkTracker_detectsSimultaneousDecorAndContentShrinkAndResetsOnConfigChange() {
+        val tracker = OsWindowShrinkTracker()
+        val portraitKey = WindowShrinkBaselineKey(
+            decorWidthPx = 1080,
+            screenWidthDp = 411,
+            screenHeightDp = 914,
+            orientation = 1,
+            densityDpi = 420,
+            isInMultiWindowMode = false,
+        )
+
+        // 1. IME closed establishes unshrunk baseline (1080x2400)
+        assertEquals(
+            RawInsetsPx.ZERO,
+            tracker.measure(
+                WindowShrinkMeasurementInput(
+                    decorWidthPx = 1080,
+                    decorHeightPx = 2400,
+                    contentLeftInWindowPx = 0,
+                    contentTopInWindowPx = 0,
+                    contentWidthPx = 1080,
+                    contentHeightPx = 2400,
+                    imeVisible = false,
+                    baselineKey = portraitKey,
+                ),
+            ),
+        )
+
+        // 2. Layout fires 1 frame before imeVisible=true arrives: baseline MUST NOT shrink to 1560
+        assertEquals(
+            RawInsetsPx.ZERO,
+            tracker.measure(
+                WindowShrinkMeasurementInput(
+                    decorWidthPx = 1080,
+                    decorHeightPx = 1560,
+                    contentLeftInWindowPx = 0,
+                    contentTopInWindowPx = 0,
+                    contentWidthPx = 1080,
+                    contentHeightPx = 1560,
+                    imeVisible = false,
+                    baselineKey = portraitKey,
+                ),
+            ),
+        )
+
+        // 3. API 24-29 simultaneous DecorView + contentRoot shrink (both 1560px) while IME is visible
+        val simultaneousShrink = tracker.measure(
+            WindowShrinkMeasurementInput(
+                decorWidthPx = 1080,
+                decorHeightPx = 1560,
+                contentLeftInWindowPx = 0,
+                contentTopInWindowPx = 0,
+                contentWidthPx = 1080,
+                contentHeightPx = 1560,
+                imeVisible = true,
+                baselineKey = portraitKey,
+            ),
+        )
+        assertEquals(RawInsetsPx(bottom = 840), simultaneousShrink)
+
+        // 4. Combined DecorView shrink (500px) + contentRoot inner shrink (340px) = 840px total
+        val combinedShrink = tracker.measure(
+            WindowShrinkMeasurementInput(
+                decorWidthPx = 1080,
+                decorHeightPx = 1900,
+                contentLeftInWindowPx = 0,
+                contentTopInWindowPx = 0,
+                contentWidthPx = 1080,
+                contentHeightPx = 1560,
+                imeVisible = true,
+                baselineKey = portraitKey,
+            ),
+        )
+        assertEquals(RawInsetsPx(bottom = 840), combinedShrink)
+
+        // 5. Config change (landscape / fold / split-screen) resets old baseline -> no false shrink
+        val landscapeKey = WindowShrinkBaselineKey(
+            decorWidthPx = 2400,
+            screenWidthDp = 914,
+            screenHeightDp = 411,
+            orientation = 2,
+            densityDpi = 420,
+            isInMultiWindowMode = false,
+        )
+        assertEquals(
+            RawInsetsPx.ZERO,
+            tracker.measure(
+                WindowShrinkMeasurementInput(
+                    decorWidthPx = 2400,
+                    decorHeightPx = 1080,
+                    contentLeftInWindowPx = 0,
+                    contentTopInWindowPx = 0,
+                    contentWidthPx = 2400,
+                    contentHeightPx = 1080,
+                    imeVisible = true,
+                    baselineKey = landscapeKey,
+                ),
+            ),
+        )
+
+        // 6. API 30+ WindowMetrics bounds accurately separate top vs bottom DecorView frame shrink
+        val api30Tracker = OsWindowShrinkTracker()
+        val api30Shrink = api30Tracker.measure(
+            WindowShrinkMeasurementInput(
+                decorWidthPx = 1080,
+                decorHeightPx = 1448,
+                contentLeftInWindowPx = 0,
+                contentTopInWindowPx = 0,
+                contentWidthPx = 1080,
+                contentHeightPx = 1448,
+                imeVisible = true,
+                baselineKey = portraitKey,
+                decorScreenRectPx = WindowRectPx(0, 112, 1080, 1560),
+                windowBoundsRectPx = WindowRectPx(0, 0, 1080, 2400),
+            ),
+        )
+        assertEquals(RawInsetsPx(top = 112, bottom = 840), api30Shrink)
+
+        // 7. Geometrically inconsistent windowBounds (decor outside bounds) are safely ignored
+        assertEquals(
+            RawInsetsPx.ZERO,
+            api30Tracker.measure(
+                WindowShrinkMeasurementInput(
+                    decorWidthPx = 1080,
+                    decorHeightPx = 2400,
+                    contentLeftInWindowPx = 0,
+                    contentTopInWindowPx = 0,
+                    contentWidthPx = 1080,
+                    contentHeightPx = 2400,
+                    imeVisible = false,
+                    baselineKey = portraitKey,
+                    decorScreenRectPx = WindowRectPx(0, 0, 1080, 2400),
+                    windowBoundsRectPx = WindowRectPx(0, 0, 1080, 2000),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun computeWebViewInsetsPlan_keepsNativePaddingCssAndChildInsetsConsumeAlignedAcrossRecomputes() {
+        val bars = RawInsetsPx(left = 0, top = 112, right = 0, bottom = 126)
+        val gestures = RawInsetsPx(left = 84, top = 112, right = 84, bottom = 126)
+
+        // Pass 1 (before OS layout shrink): Native pads 840px and consumes 840px for child WebView
+        val beforeLayout = SystemUiCore.computeWebViewInsetsPlan(
+            systemBarsAndCutoutPx = bars,
+            imePx = RawInsetsPx(bottom = 840),
+            imeVisible = true,
+            systemGesturesPx = gestures,
+            density = 2.625f,
+            osAlreadyShrunkPx = RawInsetsPx.ZERO,
+        )
+        assertEquals(840, beforeLayout.contentBottomPaddingPx)
+        assertEquals(RawInsetsPx(bottom = 840), beforeLayout.childInsetsConsumePx)
+        assertEquals(0, beforeLayout.effectiveSafeAreaPx.bottom)
+        assertTrue(beforeLayout.shouldClearChildImeInsets)
+
+        // Pass 2 (recompute after OS simultaneously shrunk DecorView+contentRoot by 840px):
+        // Native padding drops to 0, while childInsetsConsumePx still consumes 840px so WebView env()/ime stay aligned
+        val afterSimultaneousShrink = SystemUiCore.computeWebViewInsetsPlan(
+            systemBarsAndCutoutPx = bars,
+            imePx = RawInsetsPx(bottom = 840),
+            imeVisible = true,
+            systemGesturesPx = gestures,
+            density = 2.625f,
+            osAlreadyShrunkPx = RawInsetsPx(bottom = 840),
+        )
+        assertEquals(0, afterSimultaneousShrink.contentBottomPaddingPx)
+        assertEquals(RawInsetsPx(bottom = 840), afterSimultaneousShrink.childInsetsConsumePx)
+        assertEquals(0, afterSimultaneousShrink.effectiveSafeAreaPx.bottom)
+        assertTrue(afterSimultaneousShrink.shouldClearChildImeInsets)
+
+        // Non-edge-to-edge OEM shrunk top+bottom bars with IME closed -> childInsetsConsumePx mirrors OS shrink
+        val oemBarsShrunk = SystemUiCore.computeWebViewInsetsPlan(
+            systemBarsAndCutoutPx = bars,
+            imePx = RawInsetsPx.ZERO,
+            imeVisible = false,
+            systemGesturesPx = gestures,
+            density = 2.625f,
+            osAlreadyShrunkPx = RawInsetsPx(top = 112, bottom = 126),
+        )
+        assertEquals(0, oemBarsShrunk.contentBottomPaddingPx)
+        assertEquals(RawInsetsPx.ZERO, oemBarsShrunk.effectiveSafeAreaPx)
+        assertEquals(RawInsetsPx(top = 112, bottom = 126), oemBarsShrunk.childInsetsConsumePx)
+        assertFalse(oemBarsShrunk.shouldClearChildImeInsets)
+    }
+
+    @Test
+    fun dispatchInsetsInjectionAttempt_recoversFromTransientEvaluateExceptionWithoutStuckInFlight() {
+        val coordinator = InsetsInjectionCoordinator(retryDelaysMs = listOf(32L, 80L))
+        val plan = SystemUiCore.computeWebViewInsetsPlan(
+            systemBarsAndCutoutPx = RawInsetsPx(top = 90, bottom = 60),
+            imePx = RawInsetsPx.ZERO,
+            imeVisible = false,
+            systemGesturesPx = RawInsetsPx(left = 60, top = 90, right = 60, bottom = 60),
+            density = 3f,
+        )
+
+        coordinator.onWebViewAttached()
+        val attempt1 = coordinator.onInsetsUpdated(plan)
+        assertNotNull(attempt1)
+        assertTrue(coordinator.hasInFlightAttempt())
+
+        val scheduledRetries = mutableListOf<Pair<InsetsInjectionAttempt, Long>>()
+        var evalCalls = 0
+
+        // 1st attempt throws transient exception on a valid WebView -> inFlight cleared & retry scheduled
+        dispatchInsetsInjectionAttempt(
+            coordinator = coordinator,
+            attempt = attempt1!!,
+            isTargetUsable = { true },
+            evaluateJs = { _, _ ->
+                evalCalls += 1
+                throw RuntimeException("transient ipc error")
+            },
+            scheduleRetry = { retryAttempt, delayMs ->
+                scheduledRetries.add(retryAttempt to delayMs)
+            },
+        )
+        assertEquals(1, evalCalls)
+        assertFalse(coordinator.hasInFlightAttempt())
+        assertEquals(1, scheduledRetries.size)
+        assertEquals(32L, scheduledRetries[0].second)
+
+        // Retry 1 fires and also throws -> schedules retry 2 at 80ms
+        val due1 = coordinator.onScheduledRetryDue(scheduledRetries[0].first)
+        assertNotNull(due1)
+        dispatchInsetsInjectionAttempt(
+            coordinator = coordinator,
+            attempt = due1!!,
+            isTargetUsable = { true },
+            evaluateJs = { _, _ ->
+                evalCalls += 1
+                throw IllegalStateException("temporary renderer busy")
+            },
+            scheduleRetry = { retryAttempt, delayMs ->
+                scheduledRetries.add(retryAttempt to delayMs)
+            },
+        )
+        assertEquals(2, evalCalls)
+        assertFalse(coordinator.hasInFlightAttempt())
+        assertEquals(2, scheduledRetries.size)
+        assertEquals(80L, scheduledRetries[1].second)
+
+        // Retry 2 fires and also throws -> retry budget exhausted, inFlight MUST still be cleared
+        val due2 = coordinator.onScheduledRetryDue(scheduledRetries[1].first)
+        assertNotNull(due2)
+        dispatchInsetsInjectionAttempt(
+            coordinator = coordinator,
+            attempt = due2!!,
+            isTargetUsable = { true },
+            evaluateJs = { _, _ ->
+                evalCalls += 1
+                throw RuntimeException("still transient")
+            },
+            scheduleRetry = { retryAttempt, delayMs ->
+                scheduledRetries.add(retryAttempt to delayMs)
+            },
+        )
+        assertEquals(3, evalCalls)
+        assertFalse(coordinator.hasInFlightAttempt())
+        assertEquals(2, scheduledRetries.size) // bounded retries respected
+
+        // Because inFlight was NOT stuck, subsequent onInsetsUpdated(same plan) or onPageLoaded() can re-inject and succeed
+        val recoveryAttempt = coordinator.onInsetsUpdated(plan)
+        assertNotNull(recoveryAttempt)
+        dispatchInsetsInjectionAttempt(
+            coordinator = coordinator,
+            attempt = recoveryAttempt!!,
+            isTargetUsable = { true },
+            evaluateJs = { _, onResult ->
+                evalCalls += 1
+                onResult("\"applied\"")
+            },
+            scheduleRetry = { retryAttempt, delayMs ->
+                scheduledRetries.add(retryAttempt to delayMs)
+            },
+        )
+        assertEquals(4, evalCalls)
+        assertFalse(coordinator.hasInFlightAttempt())
+        assertNull(coordinator.onPageLoaded()) // now confirmed!
+    }
+
+    @Test
+    fun dispatchInsetsInjectionAttempt_neverRetriesDestroyedOrDetachedWebView() {
+        val coordinator = InsetsInjectionCoordinator(retryDelaysMs = listOf(32L, 80L))
+        val plan = SystemUiCore.computeWebViewInsetsPlan(
+            systemBarsAndCutoutPx = RawInsetsPx(top = 90, bottom = 60),
+            imePx = RawInsetsPx.ZERO,
+            imeVisible = false,
+            systemGesturesPx = RawInsetsPx(left = 60, top = 90, right = 60, bottom = 60),
+            density = 3f,
+        )
+
+        coordinator.onWebViewAttached()
+        val attempt1 = coordinator.onInsetsUpdated(plan)
+        assertNotNull(attempt1)
+
+        var retryCount = 0
+        // 1. Destroyed-WebView exception -> clears inFlight and schedules ZERO retries
+        dispatchInsetsInjectionAttempt(
+            coordinator = coordinator,
+            attempt = attempt1!!,
+            isTargetUsable = { true },
+            evaluateJs = { _, _ ->
+                throw IllegalStateException("Application attempted to call on a destroyed WebView")
+            },
+            scheduleRetry = { _, _ -> retryCount += 1 },
+        )
+        assertFalse(coordinator.hasInFlightAttempt())
+        assertEquals(0, retryCount)
+        assertTrue(
+            SystemUiCore.isDestroyedWebViewException(
+                RuntimeException("wrapper", IllegalStateException("WebView called after destroy()")),
+            ),
+        )
+        assertFalse(SystemUiCore.isDestroyedWebViewException(RuntimeException("transient ipc error")))
+
+        // 2. Unusable (detached/finishing) WebView -> does NOT invoke evaluateJs, clears inFlight, schedules ZERO retries
+        val attempt2 = coordinator.onInsetsUpdated(plan)
+        assertNotNull(attempt2)
+        var evalCalledOnDeadWebView = false
+        dispatchInsetsInjectionAttempt(
+            coordinator = coordinator,
+            attempt = attempt2!!,
+            isTargetUsable = { false },
+            evaluateJs = { _, _ -> evalCalledOnDeadWebView = true },
+            scheduleRetry = { _, _ -> retryCount += 1 },
+        )
+        assertFalse(evalCalledOnDeadWebView)
+        assertFalse(coordinator.hasInFlightAttempt())
+        assertEquals(0, retryCount)
+
+        // 3. WebView becomes unusable during evaluateJs throw -> clears inFlight, schedules ZERO retries
+        var usable = true
+        val attempt3 = coordinator.onInsetsUpdated(plan)
+        assertNotNull(attempt3)
+        dispatchInsetsInjectionAttempt(
+            coordinator = coordinator,
+            attempt = attempt3!!,
+            isTargetUsable = { usable },
+            evaluateJs = { _, _ ->
+                usable = false
+                throw RuntimeException("generic error during teardown")
+            },
+            scheduleRetry = { _, _ -> retryCount += 1 },
+        )
+        assertFalse(coordinator.hasInFlightAttempt())
+        assertEquals(0, retryCount)
+
+        // 4. Newly recovered WebView attaches cleanly and injects immediately
+        coordinator.onWebViewDetached()
+        val recovered = coordinator.onWebViewAttached()
+        assertNotNull(recovered)
+        assertEquals(plan, recovered!!.plan)
+    }
 }

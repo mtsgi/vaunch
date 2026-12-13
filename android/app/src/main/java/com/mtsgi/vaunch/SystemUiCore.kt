@@ -97,7 +97,127 @@ data class WebViewInsetsPlan(
     val imeDocked: Boolean,
     val shouldClearChildImeInsets: Boolean,
     val osAlreadyShrunkPx: RawInsetsPx,
+    val childInsetsConsumePx: RawInsetsPx = RawInsetsPx.ZERO,
 )
+
+data class WindowRectPx(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+) {
+    val width: Int get() = (right - left).coerceAtLeast(0)
+    val height: Int get() = (bottom - top).coerceAtLeast(0)
+    val isValid: Boolean get() = width > 0 && height > 0
+}
+
+data class WindowShrinkBaselineKey(
+    val decorWidthPx: Int,
+    val screenWidthDp: Int,
+    val screenHeightDp: Int,
+    val orientation: Int,
+    val densityDpi: Int,
+    val isInMultiWindowMode: Boolean,
+)
+
+data class WindowShrinkMeasurementInput(
+    val decorWidthPx: Int,
+    val decorHeightPx: Int,
+    val contentLeftInWindowPx: Int,
+    val contentTopInWindowPx: Int,
+    val contentWidthPx: Int,
+    val contentHeightPx: Int,
+    val imeVisible: Boolean,
+    val baselineKey: WindowShrinkBaselineKey?,
+    val decorScreenRectPx: WindowRectPx? = null,
+    val windowBoundsRectPx: WindowRectPx? = null,
+)
+
+/**
+ * OS 側（API 24〜29 の adjustResize や OEM 実装）による事前縮小量を算出する純粋トラッカー。
+ *
+ * - DecorView と contentRoot の内部差分に加え、OS が DecorView と contentRoot の双方を
+ *   同時に縮小した場合も、API 30+ の WindowMetrics 境界および同一画面構成での IME 非表示基準高さから検出する。
+ * - 画面回転・折りたたみ開閉・画面サイズ/密度変更・マルチウィンドウ切替時は baselineKey が変わるため
+ *   古い基準高さは自動的に破棄される。
+ */
+class OsWindowShrinkTracker {
+    private var baselineKey: WindowShrinkBaselineKey? = null
+    private var baselineDecorHeightPx: Int = 0
+
+    fun reset() {
+        baselineKey = null
+        baselineDecorHeightPx = 0
+    }
+
+    fun measure(input: WindowShrinkMeasurementInput): RawInsetsPx {
+        if (
+            input.decorWidthPx <= 0 ||
+            input.decorHeightPx <= 0 ||
+            input.contentWidthPx <= 0 ||
+            input.contentHeightPx <= 0
+        ) {
+            return RawInsetsPx.ZERO
+        }
+
+        val innerLeft = input.contentLeftInWindowPx.coerceAtLeast(0)
+        val innerTop = input.contentTopInWindowPx.coerceAtLeast(0)
+        val innerRight = (input.decorWidthPx - (input.contentLeftInWindowPx + input.contentWidthPx)).coerceAtLeast(0)
+        val innerBottom = (input.decorHeightPx - (input.contentTopInWindowPx + input.contentHeightPx)).coerceAtLeast(0)
+
+        var decorFrameLeft = 0
+        var decorFrameTop = 0
+        var decorFrameRight = 0
+        var decorFrameBottom = 0
+        val decorScreen = input.decorScreenRectPx
+        val windowBounds = input.windowBoundsRectPx
+        if (
+            decorScreen != null &&
+            windowBounds != null &&
+            decorScreen.isValid &&
+            windowBounds.isValid &&
+            decorScreen.width == input.decorWidthPx &&
+            decorScreen.height == input.decorHeightPx &&
+            decorScreen.left >= windowBounds.left &&
+            decorScreen.top >= windowBounds.top &&
+            decorScreen.right <= windowBounds.right &&
+            decorScreen.bottom <= windowBounds.bottom
+        ) {
+            decorFrameLeft = decorScreen.left - windowBounds.left
+            decorFrameTop = decorScreen.top - windowBounds.top
+            decorFrameRight = windowBounds.right - decorScreen.right
+            decorFrameBottom = windowBounds.bottom - decorScreen.bottom
+        }
+
+        var baselineBottomShrink = 0
+        val key = input.baselineKey
+        if (key != null) {
+            if (baselineKey != key) {
+                if (!input.imeVisible) {
+                    baselineKey = key
+                    baselineDecorHeightPx = input.decorHeightPx
+                } else {
+                    baselineKey = null
+                    baselineDecorHeightPx = 0
+                }
+            } else if (!input.imeVisible) {
+                // 同一画面構成では IME 非表示時の最大高さを維持し、IME 閉鎖直後の 1 フレーム遅延や
+                // IME 表示直前の先行レイアウトで基準高さが縮まないようにする
+                baselineDecorHeightPx = max(baselineDecorHeightPx, input.decorHeightPx)
+            } else if (baselineDecorHeightPx > input.decorHeightPx) {
+                baselineBottomShrink = baselineDecorHeightPx - input.decorHeightPx
+            }
+        }
+
+        val effectiveDecorBottom = max(decorFrameBottom, baselineBottomShrink)
+        return RawInsetsPx(
+            left = decorFrameLeft + innerLeft,
+            top = decorFrameTop + innerTop,
+            right = decorFrameRight + innerRight,
+            bottom = effectiveDecorBottom + innerBottom,
+        )
+    }
+}
 
 enum class WebViewPageStage {
     DETACHED,
@@ -291,6 +411,51 @@ class InsetsInjectionCoordinator(
         return InsetsInjectionFollowUp.None
     }
 
+    fun hasInFlightAttempt(): Boolean = inFlight != null
+
+    fun onInjectionException(
+        attempt: InsetsInjectionAttempt,
+        canRetry: Boolean,
+    ): InsetsInjectionFollowUp {
+        if (
+            pageStage == WebViewPageStage.DETACHED ||
+            attempt.webViewGen != webViewGen ||
+            attempt.pageGen != pageGen ||
+            attempt.attemptId < lastDispatchedAttemptId
+        ) {
+            return InsetsInjectionFollowUp.None
+        }
+
+        if (inFlight?.attemptId == attempt.attemptId) {
+            inFlight = null
+        }
+
+        if (!canRetry) {
+            scheduledRetry = null
+            domRetryCount = 0
+            return InsetsInjectionFollowUp.None
+        }
+
+        // 有効な WebView での一時的な例外: inFlight を解除した上で同期再帰を避け遅延リトライを予約する
+        val currentLatest = latestPlan
+        if (currentLatest != null && pageStage != WebViewPageStage.LOADING) {
+            if (domRetryCount < retryDelaysMs.size && inFlight == null) {
+                val delayMs = retryDelaysMs[domRetryCount]
+                domRetryCount += 1
+                nextAttemptId += 1L
+                val retryAttempt = InsetsInjectionAttempt(
+                    webViewGen = webViewGen,
+                    pageGen = pageGen,
+                    attemptId = nextAttemptId,
+                    plan = currentLatest,
+                )
+                scheduledRetry = retryAttempt
+                return InsetsInjectionFollowUp.ScheduleRetry(retryAttempt, delayMs)
+            }
+        }
+        return InsetsInjectionFollowUp.None
+    }
+
     fun onScheduledRetryDue(scheduled: InsetsInjectionAttempt): InsetsInjectionAttempt? {
         if (
             pageStage == WebViewPageStage.DETACHED ||
@@ -310,6 +475,12 @@ class InsetsInjectionCoordinator(
             return null
         }
         return beginAttempt(currentLatest)
+    }
+
+    fun onScheduledRetryAborted(scheduled: InsetsInjectionAttempt) {
+        if (scheduledRetry?.attemptId == scheduled.attemptId) {
+            scheduledRetry = null
+        }
     }
 
     private fun inFlightMatches(plan: WebViewInsetsPlan): Boolean {
@@ -336,6 +507,66 @@ class InsetsInjectionCoordinator(
 
     companion object {
         val DEFAULT_RETRY_DELAYS_MS: List<Long> = listOf(32L, 80L)
+    }
+}
+
+/**
+ * evaluateJavascript の実行・例外処理・遅延リトライ予約を担う純粋ディスパッチャ。
+ * 例外発生時も InsetsInjectionCoordinator へ必ず失敗通知を行い、有効な WebView で
+ * inFlight が残留して再注入不能になることを防ぎつつ、破棄済み WebView への再試行を抑止する。
+ */
+internal fun dispatchInsetsInjectionAttempt(
+    coordinator: InsetsInjectionCoordinator,
+    attempt: InsetsInjectionAttempt,
+    isTargetUsable: () -> Boolean,
+    evaluateJs: (script: String, onResult: (String?) -> Unit) -> Unit,
+    scheduleRetry: (scheduledAttempt: InsetsInjectionAttempt, delayMs: Long) -> Unit,
+) {
+    if (!isTargetUsable()) {
+        coordinator.onInjectionException(attempt, canRetry = false)
+        return
+    }
+    val script = SystemUiCore.buildWebViewInsetsScript(attempt.plan)
+    try {
+        evaluateJs(script) { rawResult ->
+            if (!isTargetUsable()) {
+                coordinator.onInjectionException(attempt, canRetry = false)
+                return@evaluateJs
+            }
+            val applied = SystemUiCore.isEvaluateResultApplied(rawResult)
+            when (val followUp = coordinator.onInjectionResult(attempt, applied)) {
+                is InsetsInjectionFollowUp.None -> Unit
+                is InsetsInjectionFollowUp.InjectNow -> {
+                    dispatchInsetsInjectionAttempt(
+                        coordinator = coordinator,
+                        attempt = followUp.attempt,
+                        isTargetUsable = isTargetUsable,
+                        evaluateJs = evaluateJs,
+                        scheduleRetry = scheduleRetry,
+                    )
+                }
+                is InsetsInjectionFollowUp.ScheduleRetry -> {
+                    if (isTargetUsable()) {
+                        scheduleRetry(followUp.attempt, followUp.delayMs)
+                    } else {
+                        coordinator.onScheduledRetryAborted(followUp.attempt)
+                    }
+                }
+            }
+        }
+    } catch (error: Exception) {
+        val canRetry = isTargetUsable() && !SystemUiCore.isDestroyedWebViewException(error)
+        when (val followUp = coordinator.onInjectionException(attempt, canRetry)) {
+            is InsetsInjectionFollowUp.None -> Unit
+            is InsetsInjectionFollowUp.InjectNow -> Unit
+            is InsetsInjectionFollowUp.ScheduleRetry -> {
+                if (isTargetUsable()) {
+                    scheduleRetry(followUp.attempt, followUp.delayMs)
+                } else {
+                    coordinator.onScheduledRetryAborted(followUp.attempt)
+                }
+            }
+        }
     }
 }
 
@@ -474,6 +705,13 @@ object SystemUiCore {
             bottom = (max(safeBars.bottom, safeGestures.bottom) - totalBottomCoveredPx).coerceAtLeast(0),
         )
 
+        val childInsetsConsumePx = RawInsetsPx(
+            left = shrunk.left,
+            top = shrunk.top,
+            right = shrunk.right,
+            bottom = totalBottomCoveredPx,
+        )
+
         return WebViewInsetsPlan(
             contentBottomPaddingPx = contentBottomPaddingPx,
             effectiveSafeAreaPx = effectiveSafeAreaPx,
@@ -485,6 +723,7 @@ object SystemUiCore {
             imeDocked = imeDocked,
             shouldClearChildImeInsets = imeDocked,
             osAlreadyShrunkPx = shrunk,
+            childInsetsConsumePx = childInsetsConsumePx,
         )
     }
 
@@ -629,6 +868,28 @@ object SystemUiCore {
 
     fun isEvaluateResultApplied(rawResult: String?): Boolean {
         return rawResult?.trim() == "\"applied\""
+    }
+
+    /**
+     * WebView 破棄済みを示す例外（例: "Application attempted to call on a destroyed WebView"）を判定する。
+     */
+    fun isDestroyedWebViewException(error: Throwable): Boolean {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 4) {
+            val message = current.message
+            if (
+                message != null && (
+                    message.contains("destroyed", ignoreCase = true) ||
+                        message.contains("after destroy", ignoreCase = true)
+                    )
+            ) {
+                return true
+            }
+            current = current.cause
+            depth += 1
+        }
+        return false
     }
 
     /**
