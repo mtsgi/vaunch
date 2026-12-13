@@ -253,6 +253,7 @@ export interface HomeGestureControllerOptions {
   swipeUpMinDistancePx?: number;
   swipeUpVerticalRatio?: number;
   edgeInsets?: EdgeExclusionInsets;
+  getEdgeInsets?: () => EdgeExclusionInsets;
   getViewport: () => ViewportRect;
   onSwipeUp: () => void;
   onBlankLongPress: (pointerId: number) => void;
@@ -330,7 +331,10 @@ export function createHomeGestureController(
         return;
       }
 
-      if (isInSystemEdgeZone(sample.clientX, sample.clientY, options.getViewport(), edgeInsets)) {
+      const activeEdgeInsets = options.getEdgeInsets ? options.getEdgeInsets() : edgeInsets;
+      if (
+        isInSystemEdgeZone(sample.clientX, sample.clientY, options.getViewport(), activeEdgeInsets)
+      ) {
         reset();
         return;
       }

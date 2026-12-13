@@ -8,17 +8,24 @@
   --accent: #237f60;
   --accent-soft: rgba(35, 127, 96, 0.1);
   --accent-text: #ffffff;
-  --scrim: rgba(15, 17, 21, 0.34);
+  /* #F8F9FA 合成時 #BEBFC1 (L=0.5202): AOSP 60% 黒アイコンでも WCAG AA 4.64:1 を確保 */
+  --scrim: rgba(15, 17, 21, 0.25);
   --error-bg: rgba(185, 28, 28, 0.08);
   --error-text: #b91c1c;
   --warning-bg: rgba(180, 83, 9, 0.1);
   --warning-text: #92400e;
 
   --pad-x: clamp(24px, 6vw, 32px);
-  --safe-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
-  --safe-right: var(--safe-area-inset-right, env(safe-area-inset-right, 0px));
-  --safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
-  --safe-left: var(--safe-area-inset-left, env(safe-area-inset-left, 0px));
+  --safe-top: var(--vaunch-safe-top, var(--safe-area-inset-top, env(safe-area-inset-top, 0px)));
+  --safe-right: var(
+    --vaunch-safe-right,
+    var(--safe-area-inset-right, env(safe-area-inset-right, 0px))
+  );
+  --safe-bottom: var(
+    --vaunch-safe-bottom,
+    var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px))
+  );
+  --safe-left: var(--vaunch-safe-left, var(--safe-area-inset-left, env(safe-area-inset-left, 0px)));
 
   --icon-size-home: 24px;
   --icon-size-drawer: 22px;
@@ -82,17 +89,19 @@ body,
   color: var(--text);
 }
 
-/* visualViewport のみが縮む環境ではボトム安全領域を 0 にして二重余白を防ぐ */
-.launcher-root[data-ime-open="true"] {
+/* visualViewport のみが縮む環境（Web ブラウザ・例外 OEM）でのみボトム安全領域を 0 化して二重余白を防ぐ */
+.launcher-root[data-vv-ime-fallback="true"] {
   --safe-bottom: 0px;
 }
 
-/* 共通レイヤー */
+/* 共通レイヤー（横安全領域は全画面レイヤーで確保し、max-width 中央配置の偏りを防ぐ） */
 .screen-layer {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
+  padding-right: var(--safe-right);
+  padding-left: var(--safe-left);
   background-color: var(--bg);
   overflow: hidden;
   outline: none;
@@ -247,9 +256,9 @@ body,
   max-width: 920px;
   margin: 0 auto;
   padding-top: calc(12px + var(--safe-top));
-  padding-right: calc(var(--pad-x) + var(--safe-right));
+  padding-right: var(--pad-x);
   padding-bottom: calc(12px + var(--safe-bottom));
-  padding-left: calc(var(--pad-x) + var(--safe-left));
+  padding-left: var(--pad-x);
 }
 
 .home-topbar {
@@ -574,8 +583,8 @@ body,
   max-width: 920px;
   margin: 0 auto;
   padding-top: calc(8px + var(--safe-top));
-  padding-right: calc(var(--pad-x) + var(--safe-right));
-  padding-left: calc(var(--pad-x) + var(--safe-left));
+  padding-right: var(--pad-x);
+  padding-left: var(--pad-x);
 }
 
 .drawer-header {
@@ -741,8 +750,8 @@ body,
   max-width: 720px;
   margin: 0 auto;
   padding-top: calc(8px + var(--safe-top));
-  padding-right: calc(var(--pad-x) + var(--safe-right));
-  padding-left: calc(var(--pad-x) + var(--safe-left));
+  padding-right: var(--pad-x);
+  padding-left: var(--pad-x);
 }
 
 .subpage-header {
@@ -1200,6 +1209,7 @@ body,
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
+  padding: var(--safe-top) var(--safe-right) 0 var(--safe-left);
 }
 
 .sheet-backdrop {
@@ -1220,6 +1230,10 @@ body,
   position: relative;
   width: 100%;
   max-width: 560px;
+  max-height: calc(100% - 12px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   margin: 0 auto;
   background-color: var(--bg);
   border-top: 1px solid var(--border-subtle);
@@ -1375,6 +1389,11 @@ body,
 
   .clock-date {
     margin-top: 4px;
+  }
+
+  .launcher-root[data-ime-docked="true"] .search-dock {
+    padding-top: 6px;
+    padding-bottom: calc(8px + var(--safe-bottom));
   }
 }
 

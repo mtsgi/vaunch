@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="vaunch_background">#F8F9FA</color>
+    <!-- API 24-25 light mode protection scrim for OS-forced white navigation bar icons (CR >= 4.58:1 at 70% white over #F8F9FA) -->
+    <color name="vaunch_nav_bar_scrim">#B30F1115</color>
 </resources>

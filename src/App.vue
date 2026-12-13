@@ -68,6 +68,12 @@ import {
 import { AutoSyncRetryController } from "./launcher/autoSync";
 import { AppsSyncCoordinator, createAppsFetchRunner } from "./launcher/sync";
 import {
+  evaluateVisualViewportImeState,
+  parseVaunchInsetsDetail,
+  readInitialVaunchInsets,
+  VAUNCH_INSETS_EVENT,
+} from "./launcher/viewport";
+import {
   classifyMetadataError,
   getPluginErrorCode,
   getPluginErrorMessage,
@@ -84,7 +90,6 @@ import {
 } from "./plugins/launcher";
 
 const HOME_STATUS_DEDUP_MS = 300;
-const VISUAL_VIEWPORT_IME_DELTA_PX = 80;
 const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0";
 
 const androidPlatform = isAndroidNative();
@@ -213,9 +218,14 @@ const drawerContentReady = ref(false);
 // 時計（分単位更新・バックグラウンド抑制）
 const clockNow = ref(new Date());
 
-// IME 表示時に visualViewport のみが縮む環境向けの高さ同期（adjustResize 二重適用を回避）
+// IME 制御（Native SystemUiController 優先＋Web/例外 OEM 向け visualViewport フォールバック）
+const initialNativeInsets = readInitialVaunchInsets();
+let nativeInsetsActive = initialNativeInsets !== null;
+let nativeImeVisible = initialNativeInsets?.imeVisible ?? false;
+let nativeImeDocked = initialNativeInsets?.imeDocked ?? false;
 const viewportOverrideHeightPx = ref<number | null>(null);
-const isVisualViewportImeOpen = ref(false);
+const isVisualViewportImeFallback = ref(false);
+const isImeDocked = ref(nativeImeDocked);
 
 const syncCoordinator = new AppsSyncCoordinator();
 const autoSyncController = new AutoSyncRetryController();
@@ -374,21 +384,28 @@ function syncViewportHeight(): void {
     return;
   }
   const vv = window.visualViewport;
-  if (!vv) {
-    viewportOverrideHeightPx.value = null;
-    isVisualViewportImeOpen.value = false;
+  const evaluated = evaluateVisualViewportImeState({
+    innerHeight: window.innerHeight,
+    visualViewportHeight: vv ? vv.height : null,
+    visualViewportScale: vv ? vv.scale : 1,
+    nativeInsetsActive,
+    nativeImeVisible,
+    nativeImeDocked,
+  });
+  viewportOverrideHeightPx.value = evaluated.overrideHeightPx;
+  isVisualViewportImeFallback.value = evaluated.isVisualViewportFallbackActive;
+  isImeDocked.value = evaluated.isImeDocked;
+}
+
+function handleNativeInsetsEvent(event: Event): void {
+  const detail = parseVaunchInsetsDetail((event as CustomEvent).detail);
+  if (!detail) {
     return;
   }
-  const layoutHeight = window.innerHeight;
-  const visualHeight = Math.round(vv.height);
-  const delta = layoutHeight - visualHeight;
-  if (delta > VISUAL_VIEWPORT_IME_DELTA_PX) {
-    viewportOverrideHeightPx.value = visualHeight;
-    isVisualViewportImeOpen.value = true;
-  } else {
-    viewportOverrideHeightPx.value = null;
-    isVisualViewportImeOpen.value = false;
-  }
+  nativeInsetsActive = true;
+  nativeImeVisible = detail.imeVisible;
+  nativeImeDocked = detail.imeDocked;
+  syncViewportHeight();
 }
 
 function persistCacheIfNeeded(changed: boolean): void {
@@ -1538,10 +1555,18 @@ function handleVisibilityChange(): void {
 onMounted(() => {
   vueMountId = nextVueMountId();
   syncClockNow();
+  const hydratedInsets = readInitialVaunchInsets();
+  if (hydratedInsets) {
+    nativeInsetsActive = true;
+    nativeImeVisible = hydratedInsets.imeVisible;
+    nativeImeDocked = hydratedInsets.imeDocked;
+  }
   syncViewportHeight();
 
   if (typeof window !== "undefined") {
     window.addEventListener("keydown", handleGlobalKeyDown);
+    window.addEventListener("resize", syncViewportHeight);
+    window.addEventListener(VAUNCH_INSETS_EVENT, handleNativeInsetsEvent);
     window.visualViewport?.addEventListener("resize", syncViewportHeight);
   }
   document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -1688,6 +1713,8 @@ onUnmounted(() => {
   cancelSummarySchedule?.();
   if (typeof window !== "undefined") {
     window.removeEventListener("keydown", handleGlobalKeyDown);
+    window.removeEventListener("resize", syncViewportHeight);
+    window.removeEventListener(VAUNCH_INSETS_EVENT, handleNativeInsetsEvent);
     window.visualViewport?.removeEventListener("resize", syncViewportHeight);
   }
   document.removeEventListener("visibilitychange", handleVisibilityChange);
@@ -1715,7 +1742,8 @@ onUnmounted(() => {
   <div
     class="launcher-root"
     :style="shellStyle"
-    :data-ime-open="isVisualViewportImeOpen ? 'true' : undefined"
+    :data-vv-ime-fallback="isVisualViewportImeFallback ? 'true' : undefined"
+    :data-ime-docked="isImeDocked ? 'true' : undefined"
     :data-active-layer="activeLayer"
   >
     <HomeScreen

@@ -1,8 +1,18 @@
 <script setup lang="ts" vapor>
 import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { armGlobalPostGestureClickGuard, createHomeGestureController } from "../launcher/gestures";
+import {
+  armGlobalPostGestureClickGuard,
+  createHomeGestureController,
+  type EdgeExclusionInsets,
+} from "../launcher/gestures";
 import type { IconDisplayMap } from "../launcher/iconLoader";
 import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
+import {
+  parseVaunchInsetsDetail,
+  readInitialVaunchInsets,
+  resolveDynamicEdgeExclusionInsets,
+  VAUNCH_INSETS_EVENT,
+} from "../launcher/viewport";
 import type { LauncherApp } from "../plugins/launcher";
 import type { AppIconEventPayload } from "./AppIcon.vue";
 import AppRow from "./AppRow.vue";
@@ -53,12 +63,25 @@ const isFavoritesScrollable = ref(false);
 let capturedPointerId: number | null = null;
 let windowListenersAttached = false;
 let favoritesResizeObserver: ResizeObserver | null = null;
+let nativeGestureInsets: EdgeExclusionInsets | null = readInitialVaunchInsets()?.gesture ?? null;
+
+function handleNativeInsetsUpdate(event: Event): void {
+  const detail = parseVaunchInsetsDetail((event as CustomEvent).detail);
+  if (detail) {
+    nativeGestureInsets = detail.gesture;
+  }
+}
 
 const homeGesture = createHomeGestureController({
   getViewport: () => ({
     width: typeof window !== "undefined" ? window.innerWidth : 0,
     height: typeof window !== "undefined" ? window.innerHeight : 0,
   }),
+  getEdgeInsets: () =>
+    resolveDynamicEdgeExclusionInsets(nativeGestureInsets, {
+      width: typeof window !== "undefined" ? window.innerWidth : 0,
+      height: typeof window !== "undefined" ? window.innerHeight : 0,
+    }),
   onSwipeUp: () => {
     releaseCaptureIfNeeded();
     detachWindowListeners();
@@ -167,8 +190,10 @@ watch(
 
 onMounted(() => {
   updateFavoritesScrollable();
+  nativeGestureInsets = readInitialVaunchInsets()?.gesture ?? nativeGestureInsets;
   if (typeof window !== "undefined") {
     window.addEventListener("resize", updateFavoritesScrollable);
+    window.addEventListener(VAUNCH_INSETS_EVENT, handleNativeInsetsUpdate);
   }
   if (typeof ResizeObserver !== "undefined" && favoritesContainerRef.value) {
     favoritesResizeObserver = new ResizeObserver(() => {
@@ -184,6 +209,7 @@ onUnmounted(() => {
   detachWindowListeners();
   if (typeof window !== "undefined") {
     window.removeEventListener("resize", updateFavoritesScrollable);
+    window.removeEventListener(VAUNCH_INSETS_EVENT, handleNativeInsetsUpdate);
   }
   favoritesResizeObserver?.disconnect();
   favoritesResizeObserver = null;

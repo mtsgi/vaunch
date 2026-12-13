@@ -113,6 +113,7 @@ defineExpose({
         type="button"
         aria-label="検索をクリア"
         class="search-clear-btn"
+        @mousedown.prevent
         @click="handleClear"
       >
         <svg

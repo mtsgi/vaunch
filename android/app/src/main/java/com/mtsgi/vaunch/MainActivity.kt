@@ -1,9 +1,9 @@
 package com.mtsgi.vaunch
 
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
-import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -38,6 +38,12 @@ class MainActivity : BridgeActivity() {
     private var webViewId: String = "-"
 
     internal fun getActivityInstanceId(): String = activityId
+    private val systemUiController = SystemUiController(
+        mainHandler = mainHandler,
+        activityIdProvider = { activityId },
+        webViewIdProvider = { webViewId },
+    )
+
     private var createdAtElapsedMs: Long = 0L
     private var isInOnCreate: Boolean = false
     private var resumeSeq: Int = 0
@@ -48,6 +54,7 @@ class MainActivity : BridgeActivity() {
 
     private var startInFallbackMode: Boolean = false
     private var isShowingFallbackUi: Boolean = false
+    private var fallbackViewRefs: FallbackViewRefs? = null
     private var pendingRendererRecovery: Boolean = false
     private var pendingRendererDidCrash: Boolean = false
     private var pendingFallbackUi: Boolean = false
@@ -142,6 +149,8 @@ class MainActivity : BridgeActivity() {
             },
         )
 
+        ensureSystemUiInstalled()
+
         if (startInFallbackMode) {
             PerfTracker.setActiveContext(activityId, "-", createdAtElapsedMs)
             showNativeFallbackUi(trigger = "startup_crash_loop_lock")
@@ -157,10 +166,11 @@ class MainActivity : BridgeActivity() {
 
         webViewId = PerfTracker.registerWebView(currentWebView)
         PerfTracker.setActiveContext(activityId, webViewId, createdAtElapsedMs)
-        syncSystemThemeAppearance(resources.configuration)
+        systemUiController.attachWebView(currentWebView, resources.configuration)
         mainHandler.post {
             if (!isFinishing && !isDestroyed && !isShowingFallbackUi) {
-                syncSystemThemeAppearance(resources.configuration)
+                // Capacitor SystemBars.initSystemBars() の executeOnMainThread より後に確定再同期する
+                systemUiController.syncAppearance(resources.configuration, requestInsets = true)
             }
         }
 
@@ -189,11 +199,15 @@ class MainActivity : BridgeActivity() {
     }
 
     override fun load() {
+        ensureSystemUiInstalled()
         if (startInFallbackMode) {
             // 連続クラッシュ抑止中は Capacitor Bridge / WebView の読み込みをスキップし、
             // ネイティブフォールバック UI で復旧・脱出手段を提供する
             bridge = null
             return
+        }
+        findViewById<WebView>(com.getcapacitor.android.R.id.webview)?.let { initialWebView ->
+            systemUiController.applyInitialWebViewBackground(initialWebView, resources.configuration)
         }
         super.load()
         bridge?.let { currentBridge ->
@@ -332,6 +346,14 @@ class MainActivity : BridgeActivity() {
         if (!isShowingFallbackUi && !pendingRendererRecovery && bridge != null) {
             PackageChangeMonitor.onActivityForeground(applicationContext, activityId)
         }
+        systemUiController.syncAppearance(resources.configuration, requestInsets = true)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && !isFinishing && !isDestroyed) {
+            systemUiController.syncAppearance(resources.configuration)
+        }
     }
 
     override fun onPause() {
@@ -375,14 +397,19 @@ class MainActivity : BridgeActivity() {
             "night" to PerfDiagnostics.isNightModeUiMode(newConfig.uiMode),
         )
         super.onConfigurationChanged(newConfig)
-        // Capacitor SystemBars は初回初期化時に STYLE_DEFAULT を具体値へ固定するため、
-        // super.onConfigurationChanged の後に現在の uiMode と再同期する
-        syncSystemThemeAppearance(newConfig)
+        // Capacitor SystemBars.handleOnConfigurationChanged の固定スタイル上書きを同一フレーム内で即時補正し、
+        // 新しい density / 向き / 折りたたみ状態に合わせて Insets とフォールバック配色を再同期する
+        systemUiController.onConfigurationChanged(newConfig)
+        if (isShowingFallbackUi) {
+            applyFallbackTheme(newConfig)
+        }
     }
 
     override fun onDestroy() {
         val nowMs = SystemClock.elapsedRealtime()
         val lifetimeMs = (nowMs - createdAtElapsedMs).coerceAtLeast(0L)
+        systemUiController.dispose()
+        fallbackViewRefs = null
         PackageChangeMonitor.onActivityDestroyed(activityId)
         val remaining = PerfTracker.registerActivityDestroyed(
             activityId = activityId,
@@ -405,6 +432,7 @@ class MainActivity : BridgeActivity() {
     private fun createDiagnosticWebViewListener(): WebViewListener {
         return object : WebViewListener() {
             override fun onPageStarted(webView: WebView) {
+                systemUiController.onWebViewPageStarted(webView)
                 val seq = pageStartSeq.incrementAndGet()
                 val sinceActMs = (SystemClock.elapsedRealtime() - createdAtElapsedMs).coerceAtLeast(0L)
                 PerfTracker.log(
@@ -418,6 +446,7 @@ class MainActivity : BridgeActivity() {
             }
 
             override fun onPageCommitVisible(view: WebView, url: String) {
+                systemUiController.onWebViewPageCommitVisible(view)
                 val sinceActMs = (SystemClock.elapsedRealtime() - createdAtElapsedMs).coerceAtLeast(0L)
                 val appOrigin = bridge?.localUrl
                 val isAppOrigin = appOrigin != null && url.startsWith(appOrigin)
@@ -432,6 +461,7 @@ class MainActivity : BridgeActivity() {
             }
 
             override fun onPageLoaded(webView: WebView) {
+                systemUiController.onWebViewPageLoaded(webView)
                 val sinceActMs = (SystemClock.elapsedRealtime() - createdAtElapsedMs).coerceAtLeast(0L)
                 PerfTracker.log(
                     "webview.pageLoaded",
@@ -537,14 +567,17 @@ class MainActivity : BridgeActivity() {
     }
 
     /**
-     * レンダラー終了済みの WebView とそれに紐づく Capacitor Bridge・SystemBars リスナーを安全に解除・破棄する。
+     * レンダラー終了済みの WebView とそれに紐づく Capacitor Bridge・SystemUiController の
+     * 参照・パディングを安全に解除・破棄する。
      * BridgeActivity の各ライフサイクルは bridge == null ならスキップされるため、破棄済み WebView へのアクセスを防げる。
      */
     private fun teardownDeadBridgeAndWebView(deadWebView: WebView) {
         PackageChangeMonitor.onActivityBackground(activityId)
+        systemUiController.detachWebView()
         val decorView = window?.decorView
         if (decorView != null) {
             ViewCompat.setOnApplyWindowInsetsListener(decorView, null)
+            decorView.setPadding(0, 0, 0, 0)
         }
 
         val deadBridge = bridge
@@ -592,64 +625,44 @@ class MainActivity : BridgeActivity() {
 
     /**
      * WebView を使用できない連続クラッシュ抑止時に表示する最小限のネイティブ復旧・脱出 UI。
+     * システムのライト／ダーク設定と Edge-to-Edge WindowInsets に追従する。
      */
     private fun showNativeFallbackUi(trigger: String) {
         if (isShowingFallbackUi || isFinishing || isDestroyed) {
             return
         }
         isShowingFallbackUi = true
+        ensureSystemUiInstalled()
 
         val contentRoot = findViewById<ViewGroup>(android.R.id.content)
         destroyLingeringWebViews(contentRoot)
 
-        val bgColor = Color.parseColor("#0f1115")
-        val surfaceColor = Color.parseColor("#181c23")
-        val borderColor = Color.parseColor("#2a313d")
-        val textColor = Color.parseColor("#eef1f6")
-        val mutedColor = Color.parseColor("#98a2b3")
-        val accentColor = Color.parseColor("#4c8dff")
-
-        window?.decorView?.setBackgroundColor(bgColor)
-        window?.let { win ->
-            val controller = WindowCompat.getInsetsController(win, win.decorView)
-            controller.isAppearanceLightStatusBars = false
-            controller.isAppearanceLightNavigationBars = false
-        }
+        val palette = SystemUiCore.paletteFor(PerfDiagnostics.isNightModeUiMode(resources.configuration.uiMode))
 
         val scrollView = ScrollView(this).apply {
             isFillViewport = true
-            setBackgroundColor(bgColor)
+            clipToPadding = false
+            setBackgroundColor(palette.backgroundColor)
         }
 
         val basePadH = dp(20)
         val basePadV = dp(24)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(bgColor)
+            gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
+            setBackgroundColor(palette.backgroundColor)
             setPadding(basePadH, basePadV, basePadH, basePadV)
         }
 
-        ViewCompat.setOnApplyWindowInsetsListener(container) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            view.setPadding(
-                basePadH + bars.left,
-                basePadV + bars.top,
-                basePadH + bars.right,
-                basePadV + bars.bottom,
-            )
-            insets
-        }
-
-        val card = LinearLayout(this).apply {
+        val card = MaxWidthLinearLayout(this, maxWidthDp = FALLBACK_CARD_MAX_WIDTH_DP).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(20), dp(20), dp(20))
-            background = createRoundedDrawable(surfaceColor, borderColor, dp(12).toFloat())
+            background = createRoundedDrawable(palette.surfaceColor, palette.borderColor, dp(12).toFloat())
         }
 
         val titleView = TextView(this).apply {
             text = "Vaunch を復旧できませんでした"
-            setTextColor(textColor)
+            setTextColor(palette.textColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             setPadding(0, 0, 0, dp(10))
         }
@@ -660,7 +673,7 @@ class MainActivity : BridgeActivity() {
             } else {
                 "WebView の描画プロセスが短時間に繰り返し終了したため、クラッシュループを防ぐ目的で自動再読み込みを停止しました。\n\n「再試行」で再読み込みするか、ホームアプリ設定から別のホームアプリへ切り替えてください。"
             }
-            setTextColor(mutedColor)
+            setTextColor(palette.mutedTextColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setLineSpacing(dp(4).toFloat(), 1f)
             setPadding(0, 0, 0, dp(20))
@@ -668,9 +681,9 @@ class MainActivity : BridgeActivity() {
 
         val retryButton = createFallbackButton(
             label = "再試行",
-            fillColor = accentColor,
-            strokeColor = accentColor,
-            textColor = Color.WHITE,
+            fillColor = palette.accentColor,
+            strokeColor = palette.accentColor,
+            textColor = palette.accentTextColor,
         ).apply {
             setOnClickListener { button ->
                 if (isRecoveringRenderer) {
@@ -692,9 +705,9 @@ class MainActivity : BridgeActivity() {
 
         val homeSettingsButton = createFallbackButton(
             label = "ホームアプリ設定を開く",
-            fillColor = surfaceColor,
-            strokeColor = borderColor,
-            textColor = textColor,
+            fillColor = palette.backgroundColor,
+            strokeColor = palette.borderColor,
+            textColor = palette.textColor,
         ).apply {
             setOnClickListener {
                 openEscapeSettings(
@@ -710,9 +723,9 @@ class MainActivity : BridgeActivity() {
 
         val androidSettingsButton = createFallbackButton(
             label = "Android 設定を開く",
-            fillColor = surfaceColor,
-            strokeColor = borderColor,
-            textColor = textColor,
+            fillColor = palette.backgroundColor,
+            strokeColor = palette.borderColor,
+            textColor = palette.textColor,
         ).apply {
             setOnClickListener {
                 openEscapeSettings(
@@ -739,12 +752,40 @@ class MainActivity : BridgeActivity() {
             container,
             ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
             ),
         )
 
+        fallbackViewRefs = FallbackViewRefs(
+            scrollView = scrollView,
+            container = container,
+            card = card,
+            titleView = titleView,
+            messageView = messageView,
+            retryButton = retryButton,
+            homeSettingsButton = homeSettingsButton,
+            androidSettingsButton = androidSettingsButton,
+        )
+
         setContentView(scrollView)
-        ViewCompat.requestApplyInsets(container)
+        systemUiController.enterFallbackMode(resources.configuration) { snapshot ->
+            val pad = SystemUiCore.computeFallbackPaddingPx(
+                baseHorizontalPx = dp(20),
+                baseVerticalPx = dp(24),
+                systemBarsAndCutoutPx = snapshot.systemBarsAndCutoutPx,
+                imePx = snapshot.imePx,
+                imeVisible = snapshot.imeVisible,
+                osAlreadyShrunkPx = snapshot.osAlreadyShrunkPx,
+            )
+            if (
+                container.paddingLeft != pad.left ||
+                container.paddingTop != pad.top ||
+                container.paddingRight != pad.right ||
+                container.paddingBottom != pad.bottom
+            ) {
+                container.setPadding(pad.left, pad.top, pad.right, pad.bottom)
+            }
+        }
 
         PerfTracker.log(
             "webview.fallbackUiShown",
@@ -752,7 +793,24 @@ class MainActivity : BridgeActivity() {
             webViewId = "-",
             "trigger" to trigger,
             "recentCrashes" to PerfTracker.recentRendererCrashCount(SystemClock.elapsedRealtime()),
+            "dark" to PerfDiagnostics.isNightModeUiMode(resources.configuration.uiMode),
         )
+    }
+
+    private fun applyFallbackTheme(config: Configuration) {
+        val refs = fallbackViewRefs ?: return
+        val palette = SystemUiCore.paletteFor(PerfDiagnostics.isNightModeUiMode(config.uiMode))
+        refs.scrollView.setBackgroundColor(palette.backgroundColor)
+        refs.container.setBackgroundColor(palette.backgroundColor)
+        refs.card.background = createRoundedDrawable(palette.surfaceColor, palette.borderColor, dp(12).toFloat())
+        refs.titleView.setTextColor(palette.textColor)
+        refs.messageView.setTextColor(palette.mutedTextColor)
+        refs.retryButton.setTextColor(palette.accentTextColor)
+        refs.retryButton.background = createRoundedDrawable(palette.accentColor, palette.accentColor, dp(10).toFloat())
+        refs.homeSettingsButton.setTextColor(palette.textColor)
+        refs.homeSettingsButton.background = createRoundedDrawable(palette.backgroundColor, palette.borderColor, dp(10).toFloat())
+        refs.androidSettingsButton.setTextColor(palette.textColor)
+        refs.androidSettingsButton.background = createRoundedDrawable(palette.backgroundColor, palette.borderColor, dp(10).toFloat())
     }
 
     private fun openEscapeSettings(actionName: String, actions: List<String>) {
@@ -838,27 +896,13 @@ class MainActivity : BridgeActivity() {
         }
     }
 
-    private fun getLauncherPlugin(): LauncherPlugin? {
-        return bridge?.getPlugin("Launcher")?.instance as? LauncherPlugin
+    private fun ensureSystemUiInstalled() {
+        val contentRoot = findViewById<ViewGroup>(android.R.id.content) ?: return
+        systemUiController.install(this, contentRoot, resources.configuration)
     }
 
-    private fun syncSystemThemeAppearance(config: Configuration) {
-        if (isShowingFallbackUi) {
-            return
-        }
-        val isNight = PerfDiagnostics.isNightModeUiMode(config.uiMode)
-        val bgColor = if (isNight) {
-            Color.parseColor("#0F1115")
-        } else {
-            Color.parseColor("#F8F9FA")
-        }
-        window?.decorView?.setBackgroundColor(bgColor)
-        bridge?.webView?.setBackgroundColor(bgColor)
-        window?.let { win ->
-            val controller = WindowCompat.getInsetsController(win, win.decorView)
-            controller.isAppearanceLightStatusBars = !isNight
-            controller.isAppearanceLightNavigationBars = !isNight
-        }
+    private fun getLauncherPlugin(): LauncherPlugin? {
+        return bridge?.getPlugin("Launcher")?.instance as? LauncherPlugin
     }
 
     private fun readWebViewVersion(): String {
@@ -867,5 +911,40 @@ class MainActivity : BridgeActivity() {
         } else {
             "pre_o"
         }
+    }
+
+    private data class FallbackViewRefs(
+        val scrollView: ScrollView,
+        val container: LinearLayout,
+        val card: LinearLayout,
+        val titleView: TextView,
+        val messageView: TextView,
+        val retryButton: Button,
+        val homeSettingsButton: Button,
+        val androidSettingsButton: Button,
+    )
+
+    private class MaxWidthLinearLayout(
+        context: Context,
+        private val maxWidthDp: Int,
+    ) : LinearLayout(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val maxWidthPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP,
+                maxWidthDp.toFloat(),
+                resources.displayMetrics,
+            ).toInt()
+            val measuredWidth = MeasureSpec.getSize(widthMeasureSpec)
+            val clampedWidthSpec = if (maxWidthPx in 1 until measuredWidth) {
+                MeasureSpec.makeMeasureSpec(maxWidthPx, MeasureSpec.getMode(widthMeasureSpec))
+            } else {
+                widthMeasureSpec
+            }
+            super.onMeasure(clampedWidthSpec, heightMeasureSpec)
+        }
+    }
+
+    companion object {
+        private const val FALLBACK_CARD_MAX_WIDTH_DP = 560
     }
 }

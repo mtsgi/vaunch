@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Base.V28.AppTheme.NoActionBar" parent="Base.V27.AppTheme.NoActionBar">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+
+    <style name="Base.V28.AppTheme.NoActionBarLaunch" parent="Base.V27.AppTheme.NoActionBarLaunch">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+
+    <style name="AppTheme.NoActionBar" parent="Base.V28.AppTheme.NoActionBar" />
+    <style name="AppTheme.NoActionBarLaunch" parent="Base.V28.AppTheme.NoActionBarLaunch" />
+</resources>
