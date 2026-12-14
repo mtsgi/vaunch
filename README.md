@@ -5,7 +5,7 @@ Vaunch は Vue 3.6 Pure Vapor + Pure CSS + Capacitor（Android）で構成した
 
 - Application ID: `com.mtsgi.vaunch`
 - アプリ名: `Vaunch`
-- 対象 Issue: [#1](https://github.com/mtsgi/vaunch/issues/1), [#2](https://github.com/mtsgi/vaunch/issues/2), [#3](https://github.com/mtsgi/vaunch/issues/3), [#4](https://github.com/mtsgi/vaunch/issues/4), [#5](https://github.com/mtsgi/vaunch/issues/5), [#7](https://github.com/mtsgi/vaunch/issues/7)
+- 対象 Issue: [#1](https://github.com/mtsgi/vaunch/issues/1), [#2](https://github.com/mtsgi/vaunch/issues/2), [#3](https://github.com/mtsgi/vaunch/issues/3), [#4](https://github.com/mtsgi/vaunch/issues/4), [#5](https://github.com/mtsgi/vaunch/issues/5), [#6](https://github.com/mtsgi/vaunch/issues/6), [#7](https://github.com/mtsgi/vaunch/issues/7)
 
 ## 採用バージョンと構成
 
@@ -22,7 +22,7 @@ Vaunch は Vue 3.6 Pure Vapor + Pure CSS + Capacitor（Android）で構成した
 | Android ビルド     | Gradle Wrapper / AGP / Kotlin                             | Gradle `8.14.3` / AGP `8.13.0` / Kotlin `2.2.21` | JDK 21 / `minSdk 24` / `compileSdk 36` / `targetSdk 36`                                  |
 | CI                 | GitHub Actions (`voidzero-dev/setup-vp`)                  | `v1.22.0`                                        | PR / push / 手動実行で Debug APK を artifact 保存                                        |
 
-### 画面構成と基本操作（Issue #3 / #4 / #5 / #7）
+### 画面構成と基本操作（Issue #3 / #4 / #5 / #6 / #7）
 
 - **ホーム画面 (`HomeScreen`)**: 左揃えの大きな横並び時計（秒なし・分単位更新・バックグラウンド抑制）と曜日付き日付、お気に入り一覧（見出しなし・0 件時は非表示・配置は上寄り／中央／下寄りから設定可能・初期値下寄り、多数登録時は先頭見切れのない安全スクロール＋上スワイプ共存）、右上の歯車ボタン（設定）、下部中央の全アプリボタン。空白領域の上スワイプでアプリドロワー、空白領域の長押しで設定を開きます。600 CSS px 以上では時計・日付とお気に入りを 2 カラム横並びで配置します。ホームのお気に入りアイコンは最優先で非同期取得します。
 - **全画面アプリドロワー (`AppsScreen`)**: 下から CSS `transform` でスライド表示（`prefers-reduced-motion` 対応）。ヘッダーはアプリ件数と閉じるボタンのみ、下部に検索欄を固定配置。通常時は `A〜Z`・`日本語`・`その他` のグループ分け（600 CSS px 以上はグループ内 2 列・行優先）、検索中は見出しを省略し `完全一致 > 前方一致 > 部分一致 > パッケージ名一致` でランク付けして先頭候補を強調表示します。`Enter` で先頭候補を起動（空クエリ・0 件・日本語 IME 変換確定中は起動しない）。起動成功時はホーム画面へ戻して検索状態をリセットし、起動失敗時はエラー表示＋一覧再取得で復旧します。ドロワーが実際に開いている間のみ `IntersectionObserver`（`rootMargin: 240px 0px`）で可視行・近傍行のアイコンをマイクロバッチ遅延取得します。
@@ -47,6 +47,12 @@ Vaunch は Vue 3.6 Pure Vapor + Pure CSS + Capacitor（Android）で構成した
    - フォアグラウンド中（`onStart`〜`onStop`、折りたたみマルチウィンドウ含む）は 350ms デバウンス（最大待機 1500ms、`onPackagesUnavailable(replacing=true)` 単独時は 1000ms 猶予）で 1 バッチへ集約して Push し、バックグラウンド中は WebView を起こさずネイティブ側に集約保留して復帰時に 1 回だけ同期します（変更なしの通常 HOME 復帰では一切再取得しません）。
    - 一覧本体は single-flight の正規全件再同期（`getApps`）としつつ、アイコンキャッシュはネイティブ 2 段階無効化（同期の世代加算・旧 L2 再利用/配信遮断＋非同期の旧世代限定 L2 削除）と JS のパッケージ単位無効化（`IconLoader.invalidatePackages`）、WebAPK 概要と生メタデータも変更パッケージ単位に限定します（`AppsSyncCoordinator` が未完了 WebAPK 再検証を保持するため、無関係な通常アプリ更新による途中破棄でも漏れなく再開し、通常アプリのみの変更時は不要な WebAPK 再取得を行いません）。
    - 自動更新失敗時は既存一覧を保持したままフォアグラウンド中のみ最大 2 回（1s → 3s）バックオフ再試行し、全失敗時のみエラーバナー表示＋未反映状態を保持して次回フォアグラウンド復帰時に 1 回再同期します。
+5. **システムバー・Edge-to-Edge・WindowInsets の一元制御（#6）**
+   - Capacitor 8.6.2 の組み込み `SystemBars` は `insetsHandling: "disable"` とし、API 24〜36 全域の Edge-to-Edge 有効化・バー配色/コントラスト・`WindowInsets` 計算・WebView CSS 注入を Vaunch 独自の `SystemUiCore` / `SystemUiController` へ一元化しています（`SystemBars.initSystemBars()` / `handleOnConfigurationChanged()` の固定スタイル上書きに対して同一フレーム／直後キューで確定再同期）。
+   - XML テーマ（`values/bools.xml`, `values-night/bools.xml`, `values/colors.xml`, `values-night/colors.xml`, `values/styles.xml`〜`values-v31/styles.xml` の `Base.VXX.*` 継承）と `MainActivity.load()` 内の `super.load()` 前段での `WebView` 背景色設定により、起動直後〜初回描画の白／黒点滅を防いでいます。API 24〜25 のライトモード（OS 仕様により白ナビアイコン固定）では保護スクリム `#B30F1115`（70% 白アイコンで WCAG AA 4.58:1）を適用し、ライトモード操作シートの `--scrim` は `rgba(15, 17, 21, 0.25)`（AOSP 60% 黒アイコンで 4.64:1）としてアイコン色フリッカーなしで視認性を確保しています。
+   - `android.R.id.content` 上の単一リスナーでドック IME 高さのみネイティブ bottom パディングへ適用し（API 24〜29 / OEM 側で `DecorView` と `contentRoot` の一方または双方が事前縮小された場合も含め `osAlreadyShrunkPx` を差し引いて二重パディングを防止）、子 WebView へは OS 事前縮小分＋ネイティブパディング分の `insets.inset(...)` と API 29+ `Type.ime()` 非可視化を再計算時も含めて整合配信します。これにより WebView >= 139 の `visualViewport` 二重縮小と浮動 IME 時のナビバー余白消失を回避します。Web 側（`src/launcher/viewport.ts`）は Native 優先・ピンチズーム除外・IME 閉鎖直後の遅延抑止（残留余白ゼロ）を維持しつつ、Native IME 検出失敗による継続的な `visualViewport` 縮小時はフォールバックを有効化します。
+   - `InsetsInjectionCoordinator` が `(webViewGen, pageGen, attemptId)` で注入を追跡するため、同一 Insets 値でも新ページ・WebView 復旧時は必ず再注入し、DOM 準備前（`"no_dom"`）や有効な WebView での一時的な `evaluateJavascript` 例外時は `inFlight` を解除して限定リトライ（破棄済み WebView への再試行は抑止）、古い非同期コールバックは破棄します。OS の `Type.systemGestures()` / `systemBars()` / `displayCutout()` 由来の動的端除外インセット（`--vaunch-gesture-*`）を `HomeScreen` へ連携し、`setSystemGestureExclusionRects` を使わずに OS 端ジェスチャーを尊重します。
+   - ネイティブフォールバック UI もシステムのライト／ダーク設定と `onConfigurationChanged`・Edge-to-Edge Insets・最大カード幅（560dp）へ追従します。テーマ明示指定は `#9`、壁紙透過モードは `#10`、ジェスチャー割当・通知パネル連携は `#13` の責務とし、`SystemUiAppearanceSpec` / `SystemUiController.setSurfaceOverrides` / `getEdgeInsets` を拡張境界として維持しています。
 
 ## セットアップ
 
@@ -120,23 +126,23 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - **一覧の更新タイミング**: 初回起動時（`onCreate` 先読み＋マウント時同期）・`LauncherApps.Callback` によるアプリ追加/削除/更新/利用可能状態変化の検知時（デバウンス集約＋バックグラウンド保留）・設定画面の手動更新押下時・アプリ起動失敗からの復旧時のみ `getApps()` を実行します。変更のない通常の HOME 復帰・画面切替・画面サイズ変更（折りたたみ開閉等）ではアプリ一覧再取得や Vue 再マウントを行いません。
 - **端末内キャッシュと WebAPK 再検証**: 軽量なアプリ一覧（`GET_META_DATA` を除いた基本情報と WebAPK サマリ）のみ `localStorage` (`vaunch.apps.cache.v1`) に保存し、再初期化時の初回描画を即時化します。スキーマ検証・有効期限（24 時間、ネイティブ確認成功時に 1 時間間隔で更新時刻をリフレッシュ）・破損時自動破棄を行い、初回描画後にインストール済み全 WebAPK の概要情報を再検証して更新・項目削除を反映します（一時失敗 `status=error` は既存キャッシュを保持し、正常な空メタデータ `status=ok` / 不在 `status=not_found` と区別）。自動検知時は変更・追加された WebAPK のみを対象に再検証し、無関係な通常アプリ更新で進行中の再検証が破棄された場合も未完了ターゲットを保持して次回完了時に自動再開します。世代管理 (`AppsSyncCoordinator`) により、非同期の概要取得・詳細取得と手動更新・自動同期が競合しても古いレスポンスで新しい状態を上書きしません。
 - **詳細メタデータの遅延取得**: 初回 `getApps()` では全アプリへの `PackageManager.GET_META_DATA` IPC を行わず、`LauncherApps.getActivityList()` のみ実行します。WebAPK の `startUrl` / `scope` / `themeColor` は初回描画後に WebAPK のみ対象で遅延再検証し、操作シートからメタデータ閲覧画面を開いた時のみ対象パッケージ単体の `GET_META_DATA` をオンデマンド取得します。
-- **WebView レンダラー終了時の安全な復旧とクラッシュループ対策**: `WebViewListener.onRenderProcessGone` で常に `true` を返し、アプリプロセス強制終了→ホーム自動再起動による無限ループを防ぎます。終了済み `WebView` とそれに紐づく Capacitor `Bridge`（および `SystemBars` の Insets リスナー）を即座に切り離して破棄し、以後のライフサイクルが破棄済み `WebView` へアクセスしないようにします。OS によるメモリ回収 (`!didCrash`) は回数計上せず自動復旧し（フォアグラウンド時は即時 `recreate()`、バックグラウンド時は次回 `onStart()` まで遅延）、レンダラー自体のクラッシュ (`didCrash`) は `SharedPreferences` でプロセスをまたいで直近 60 秒間の発生回数を追跡します。連続クラッシュ上限（60 秒内に 3 回目）到達時は `BridgeActivity.load()` での WebView 起動も抑止し、WebView 非依存のネイティブフォールバック画面で「再試行」「ホームアプリ設定を開く」「Android 設定を開く」の脱出手段を提供します。
-- **システム連動ライト／ダークテーマと背景色統一**: Android リソース（`values/colors.xml` Light `#F8F9FA`、`values-night/colors.xml` Dark `#0F1115`）・スプラッシュ画面・Activity ウィンドウ・`WebView`・システムバーアイコン色・`index.html` インラインスタイル・CSS (`prefers-color-scheme`) をシステム設定へ連動させています。
+- **WebView レンダラー終了時の安全な復旧とクラッシュループ対策**: `WebViewListener.onRenderProcessGone` で常に `true` を返し、アプリプロセス強制終了→ホーム自動再起動による無限ループを防ぎます。終了済み `WebView` とそれに紐づく Capacitor `Bridge`・`SystemUiController` の参照およびパディングを即座に切り離して破棄し、以後のライフサイクルが破棄済み `WebView` へアクセスしないようにします。OS によるメモリ回収 (`!didCrash`) は回数計上せず自動復旧し（フォアグラウンド時は即時 `recreate()`、バックグラウンド時は次回 `onStart()` まで遅延）、レンダラー自体のクラッシュ (`didCrash`) は `SharedPreferences` でプロセスをまたいで直近 60 秒間の発生回数を追跡します。連続クラッシュ上限（60 秒内に 3 回目）到達時は `BridgeActivity.load()` での WebView 起動も抑止し、システムライト／ダーク連動のネイティブフォールバック画面で「再試行」「ホームアプリ設定を開く」「Android 設定を開く」の脱出手段を提供します。
+- **システム連動ライト／ダークテーマと背景色・システムバー統一（#6）**: Android リソース（`values/colors.xml` Light `#F8F9FA`、`values-night/colors.xml` Dark `#0F1115`、`values/bools.xml`・`values-night/bools.xml`、`values/styles.xml`〜`values-v31/styles.xml`）・スプラッシュ画面・Activity ウィンドウ・`WebView`・システムバーアイコン色・`index.html` インラインスタイル・CSS (`prefers-color-scheme`) をシステム設定へ連動させています。
 - **強制常駐の禁止**: Foreground Service やバッテリー最適化除外などによる強制常駐は行わず、Android によるプロセス／レンダラー終了を前提としています。
-- **診断ログのプライバシー保護**: `VaunchPerf` および `VaunchWebApk` のいずれの診断ログにも、機微なアプリ名・パッケージ名・URL・メタデータ値・検索語・生の例外メッセージは出力しません（件数・有無フラグ・所要時間・成功/失敗・例外クラス名・識別子のみ記録）。また `PluginCall.reject` 経由で Capacitor ログへ例外詳細が漏れないよう例外オブジェクトや生メッセージを渡さない設計としています。
+- **診断ログのプライバシー保護**: `VaunchPerf` および `VaunchWebApk` のいずれの診断ログにも、機微なアプリ名・パッケージ名・URL・メタデータ値・検索語・生の例外メッセージは出力しません（件数・有無フラグ・所要時間・成功/失敗・例外クラス名・識別子・非機微 Insets 数値のみ記録）。また `PluginCall.reject` 経由で Capacitor ログへ例外詳細が漏れないよう例外オブジェクトや生メッセージを渡さない設計としています。
 - **パッケージ可視性**: `QUERY_ALL_PACKAGES` は追加せず、`ACTION_MAIN` + `CATEGORY_LAUNCHER` の最小 `<queries>` のみを `AndroidManifest.xml` に宣言しています。実機で列挙漏れが発生した場合は記録して見直します。
 - **WebAPK 識別**: `org.chromium.webapk.` プレフィックスによるヒューリスティック識別です。`PackageManager.GET_META_DATA` の具体的なキー・型・値は操作シートの「メタデータを表示」から確認できます。
-- **後続 Issue の対象範囲**: システムバー・Edge-to-Edge 詳細最適化（#6）、テーマ・サイズ・アクセント選択（#9）、Android 壁紙表示（#10）、時計・カレンダーアプリ起動（#11）、メタデータ閲覧拡張（#12）、ジェスチャーカスタマイズ・通知パネル連携（#13）。
+- **後続 Issue の対象範囲**: テーマ・サイズ・アクセント選択（#9）、Android 壁紙表示（#10）、時計・カレンダーアプリ起動（#11）、メタデータ閲覧拡張（#12）、ジェスチャーカスタマイズ・通知パネル連携（#13）。
 
-### `AndroidManifest.xml` 設定の調査と方針（Issue #2 / #3）
+### `AndroidManifest.xml` 設定の調査と方針（Issue #2 / #3 / #6）
 
 | 属性                          | 設定値                                                                                                                                                                                                                            | Android / Capacitor 仕様上の挙動と判断                                                                                                                                                                                                                                                                                                                                                       |
 | :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `android:launchMode`          | `singleTask`                                                                                                                                                                                                                      | 維持。HOME Intent を既存タスクの `onNewIntent()` にルーティングし、Activity の重複生成を防ぐ。Capacitor `BridgeActivity.onNewIntent` は WebView を再読み込みしない。                                                                                                                                                                                                                         |
 | `android:clearTaskOnLaunch`   | `true`                                                                                                                                                                                                                            | 維持。ルート Activity (`MainActivity`) の上に積まれた同一タスク内サブ Activity（例: `RoleManager` ダイアログ等）をホーム復帰時に整理する。ルート `MainActivity` 自体は再生成されない（AOSP `Launcher3` と同一）。                                                                                                                                                                            |
 | `android:stateNotNeeded`      | `true`                                                                                                                                                                                                                            | 維持。ホーム画面向け標準設定。`onSaveInstanceState` を省略しクラッシュループを防ぐ。Capacitor 8 の `BridgeActivity` は `savedInstanceState == null` で正常起動し、`LauncherPlugin.requestDefaultHome` も AndroidX `ActivityResultLauncher` を利用するため互換性あり。なお `savedState` が常に `false` となるため、診断では `pid` / `proc` / `act` 連番でコールドスタートと再生成を識別する。 |
-| `android:windowSoftInputMode` | `adjustResize`                                                                                                                                                                                                                    | 追加（#3）。ドロワー下部固定の検索欄が IME 表示時にキーボード直上へ収まり、結果リストをスクロール可能にする（Capacitor `SystemBars` の IME Insets 調整と併用し二重余白を回避）。                                                                                                                                                                                                             |
-| `android:configChanges`       | `orientation\|keyboardHidden\|keyboard\|screenSize\|locale\|smallestScreenSize\|screenLayout\|uiMode\|navigation\|density\|mcc\|mnc\|fontScale\|fontWeightAdjustment\|layoutDirection\|colorMode\|touchscreen\|grammaticalGender` | 拡張維持。折りたたみ開閉やシステムライト／ダーク切替 (`uiMode`) 等で不要な `MainActivity` / `WebView` 再生成を抑止し、`onConfigurationChanged` でシステムバー・背景色を再同期する。発生した構成変更は `activity.onConfigurationChanged` に diff ビット付きで記録される。                                                                                                                     |
+| `android:windowSoftInputMode` | `adjustResize`                                                                                                                                                                                                                    | 維持（#3 / #6）。`SystemUiController` が `android.R.id.content` の bottom パディング（OS 事前縮小分を差し引き）と子 `WindowInsets` での `Type.ime()` クリアを一元制御し、ドロワー下部検索欄をキーボード直上へ密着させつつ浮動 IME 時のナビバー余白と二重縮小回避を両立。                                                                                                                     |
+| `android:configChanges`       | `orientation\|keyboardHidden\|keyboard\|screenSize\|locale\|smallestScreenSize\|screenLayout\|uiMode\|navigation\|density\|mcc\|mnc\|fontScale\|fontWeightAdjustment\|layoutDirection\|colorMode\|touchscreen\|grammaticalGender` | 拡張維持。折りたたみ開閉・システムライト／ダーク切替 (`uiMode`)・表示/フォントサイズ変更等で不要な `MainActivity` / `WebView` 再生成を抑止し、`onConfigurationChanged` で `SystemUiController` によりシステムバー・背景色・新 density の Insets を同一フレームで再同期する。                                                                                                                 |
 
 ## ライフサイクル診断ログ（`VaunchPerf`）の読み方
 
@@ -154,6 +160,11 @@ Android ネイティブ（`VaunchApplication` / `MainActivity` / `LauncherPlugin
 ## 実機検証手順（Pixel 10 Pro Fold / Pixel 6a）
 
 ### 機能チェックリスト
+
+- [ ] システムバー・Edge-to-Edge・起動点滅防止（#6）: ライト／ダーク双方で `am force-stop` からのコールドスタート時にスプラッシュ〜初回描画の白／黒点滅やバーアイコン色反転が起きないこと。全画面（ホーム／ドロワー／設定／お気に入り管理／メタデータ）で Android 実ステータスバーが常時表示され、ライト時は暗アイコン・ダーク時は明アイコンで明確に視認できること
+- [ ] 操作シートコントラスト・横画面・大フォント（#6）: ライト（`--scrim: 0.25`）／ダーク双方で操作シート表示中のステータスバー・ナビバー視認性が維持され、開閉時に不要なアイコン色フリッカーがないこと。横画面・フォントサイズ最大でも操作シートがカットアウト・サイド 3 ボタンナビと重ならずスクロール可能であること
+- [ ] 安全領域・IME・浮動キーボード・フォーカス維持（#6）: ジェスチャー／3 ボタンナビ双方で二重余白やボタン・検索欄の隠れがないこと。ドック IME 表示時に下部検索欄がキーボード直上へ密着し、IME を閉じた後に残留余白が残らないこと。浮動キーボード時に検索欄がナビバー裏へ沈まないこと。クリアボタン押下・回転・折りたたみ開閉で検索欄フォーカスとクエリが維持されること
+- [ ] OS 端ジェスチャー競合防止・フォールバック画面（#6）: 左右戻るジェスチャー（感度「高」含む）・下端ホーム／履歴・上端通知シェードが Vaunch 独自ジェスチャーに妨害されないこと。ネイティブフォールバック画面がライト／ダーク設定と `onConfigurationChanged` に追従し、WebView 復旧後も Insets と配色が正常に再適用されること
 
 - [ ] アプリの追加・更新・削除・状態変化の自動検知（#5）: Play ストアや `adb install` / `adb install -r` / `adb uninstall` / `pm disable-user` / `pm enable` による通常アプリ・WebAPK の変更が、手動更新なしで A〜Z・日本語・その他グループ、検索順位、2 列/1 列レイアウト、アイコン（変更対象のみ再生成）、WebAPK 概要、お気に入り（アンインストールでホーム非表示・管理画面で利用不可、再インストールで元位置復活）に自動反映されること
 - [ ] バックグラウンド集約と通常 HOME 復帰の無再取得（#5）: バックグラウンド中に複数アプリをインストール／更新した後にホーム復帰すると 1 回だけ自動同期（`js.getApps trigger=auto`）が走り、設定画面「開発・診断 > 自動更新」の回数が増えること。一方、変更のない通常の他アプリ切替↔HOME 復帰を 10 回繰り返しても `js.getApps` が走らず自動同期回数が増えないこと
@@ -241,6 +252,13 @@ adb uninstall com.example.sample
 # 既存アプリの一時無効化・再有効化（利用可能状態変化の自動反映確認）
 adb shell pm disable-user --user 0 <target_package>
 adb shell pm enable <target_package>
+
+# (I) システムバー・ライト／ダーク起動同期・WindowInsets 確認 (#6)
+adb shell cmd uimode night no
+adb shell am force-stop com.mtsgi.vaunch && adb shell am start -W -n com.mtsgi.vaunch/.MainActivity
+adb shell cmd uimode night yes
+adb shell am force-stop com.mtsgi.vaunch && adb shell am start -W -n com.mtsgi.vaunch/.MainActivity
+adb shell dumpsys window windows | grep -E "Window #|mAttrs|mFrame|insets"
 ```
 
 #### 3. 推奨検証シナリオと記録項目
@@ -258,7 +276,7 @@ adb shell pm enable <target_package>
    - Pixel 10 Pro Fold の画面分割（マルチウィンドウ）で Vaunch を表示したまま別アプリを削除／更新し、検索・スクロール位置が維持されること、および操作シート・メタデータ画面の安全な閉じ／自動再取得を確認。
 7. **WebView レンダラー終了・連続クラッシュフォールバック確認（Debug ビルド限定）**:
    - PC の Chrome で `chrome://inspect/#devices` を開き、Vaunch の WebView に対して `inspect` → コンソールで `window.location.href = "chrome://crash"` を実行して `onRenderProcessGone(didCrash=true)` を再現。
-   - 1〜2 回目は `action=recreate_now` で自動復旧し、復旧後もアイコン配信とアプリ変更自動検知（#5）が正常継続すること。60 秒以内の 3 回目でプロセスが終了せず `action=show_fallback_now` → `webview.fallbackUiShown` でネイティブフォールバック画面が表示されることを確認。
+   - 1〜2 回目は `action=recreate_now` で自動復旧し、復旧後もアイコン配信とアプリ変更自動検知（#5）および Edge-to-Edge / Insets 制御（#6）が正常継続すること。60 秒以内の 3 回目でプロセスが終了せず `action=show_fallback_now` → `webview.fallbackUiShown` でシステムテーマ追従のネイティブフォールバック画面が表示されることを確認。
    - フォールバック画面表示中に `adb shell am force-stop com.mtsgi.vaunch` → 再起動しても 60 秒以内なら `crashLoopLocked=true` で即フォールバック画面に留まり無限ループしないことを確認。
    - 「ホームアプリ設定を開く」「Android 設定を開く」で設定画面へ脱出できること、および「再試行」タップで履歴クリア後に通常復旧することを確認。
    - バックグラウンド状態の再現: 他アプリを前面にした状態で `chrome://inspect` から同様にクラッシュさせ、`action=defer_until_start`（または 3 回目で `defer_fallback_until_start`）となり、ホーム復帰時の `onStart` で復旧／フォールバック遷移することを確認。
@@ -272,9 +290,9 @@ adb shell pm enable <target_package>
 - 通常のホーム復帰速度は体感上問題なし。
 - ホーム復帰時に時々画面の再読み込みが発生し、復帰が遅くなる事象を確認（発生頻度は不定、原因未特定）。
 
-#### Issue #2 / #3 / #4 / #5 / #7 実装後の実測結果
+#### Issue #2 / #3 / #4 / #5 / #6 / #7 実装後の実測結果
 
-- **未確認（実機計測待ち）**: ベースライン（`main` APK）と実装版 APK の起動時間・通常 HOME 復帰時間・自動検知のデバウンス/再同期所要時間・`js.icons.favoritesReady`・`native.iconBatch`・ドロワースクロール（`dumpsys gfxinfo`）・メモリ消費（`dumpsys meminfo` / `ps`）の比較実測値、ならびに実機での通常アプリ/WebAPK 追加・更新・削除自動反映、`AdaptiveIconDrawable` 視認性、折りたたみマルチウィンドウ、WebView 復旧後配信・監視再開は、実機（Pixel 10 Pro Fold / Pixel 6a）へ APK を導入して計測した後に記録します。
+- **未確認（実機計測待ち）**: ベースライン（`main` APK）と実装版 APK の起動時間・通常 HOME 復帰時間・自動検知のデバウンス/再同期所要時間・`js.icons.favoritesReady`・`native.iconBatch`・ドロワースクロール（`dumpsys gfxinfo`）・メモリ消費（`dumpsys meminfo` / `ps`）の比較実測値、ならびに実機でのシステムバー／Edge-to-Edge／IME／操作シート視認性・通常アプリ/WebAPK 追加・更新・削除自動反映・`AdaptiveIconDrawable` 視認性・折りたたみマルチウィンドウ・WebView 復旧後配信/監視/Insets 再適用は、実機（Pixel 10 Pro Fold / Pixel 6a）へ APK を導入して計測した後に記録します。
 
 #### 未解決事項・次回実機検証で確認すること
 
@@ -284,25 +302,32 @@ adb shell pm enable <target_package>
   3. Android OS（LMK / メモリ制限等）によるアプリプロセス自体の終了（`process.exitHistory` で理由確定）
   4. 同一 WebView 内でのリロードや別タスク重複（`pageStartSeq` / `startKind=concurrent_activity` / `taskId` で判別）
 - 実機での `LauncherApps.Callback` 発火挙動（Play ストア連続更新、Chrome WebAPK の追加・更新・削除、`pm disable-user` / `pm suspend`、Android Cached App Freezer 解除後のイベント到達、バックグラウンド集約後の復帰時 1 回同期、通常 HOME 復帰での無再取得）。
-- `onRenderProcessGone` のフォアグラウンド／バックグラウンド復旧および連続クラッシュ抑止時のネイティブフォールバック UI（「再試行」「ホームアプリ設定」「Android 設定」）と、復旧後の `VaunchBridgeWebViewClient` アイコン配信・`PackageChangeMonitor` 自動検知継続の実機動作確認。
+- `onRenderProcessGone` のフォアグラウンド／バックグラウンド復旧および連続クラッシュ抑止時のネイティブフォールバック UI（「再試行」「ホームアプリ設定」「Android 設定」）と、復旧後の `VaunchBridgeWebViewClient` アイコン配信・`PackageChangeMonitor` 自動検知・`SystemUiController` Insets 再適用の実機動作確認。
 - ベースライン（`main` APK）vs 実装版 APK における起動・HOME 復帰・ドロワースクロール・メモリ消費の実測比較、およびログ出力に機微情報が含まれないことの実機確認。
-- 実機 Android IME（Gboard 等）・予測型 Back ジェスチャー・OS 端スワイプ・システムライト／ダーク切替時のステータスバー／ナビゲーションバー視認性と二重余白の有無。
+- 実機 Android IME（Gboard ドック／フローティング）・予測型 Back ジェスチャー・OS 端スワイプ・ジェスチャー／3 ボタンナビ・システムライト／ダーク切替時のステータスバー／ナビゲーションバー視認性・起動点滅有無・二重余白の有無。
 
 ## 確認状況
 
-### 確認済み（開発環境 / 自動チェック）
+### 確認済み（開発環境 / 自動チェック・単体テスト・APK/実ブラウザ統合検証）
 
 - `vp run check`（Vize Corsa 型チェック・Vize lint・Oxlint・Vize fmt・Oxfmt）
-- `vp test --run`（11 ファイル・109 テスト：検索順位・グループ分け・IME/Enter ガード・ナビゲーション/設定子画面/Back/HOME・ジェスチャー・時計・キャッシュ/WebAPK 更新除外・同期/取得中変更破棄と後続マージ/WebAPK 再検証途中破棄の自動再開/失敗パッケージ引継ぎ・`AutoSyncRetryController` の Push/consume 順序逆転・シーケンス別 `pendingDirty` 保持と安全 Ack・フォアグラウンド 1s→3s バックオフとバックグラウンド停止/復帰回復・Perf サニタイズ・共通設定スキーマ/移行/部分復旧/お気に入り操作・設定競合制御・`IconLoader` パッケージ単位無効化と消失掃除）
+- `vp test --run`（12 ファイル・122 テスト：検索順位・グループ分け・IME/Enter ガード・ナビゲーション/設定子画面/Back/HOME・ジェスチャーおよび動的 OS 端除外・`viewport.ts` の Native 優先 IME/残留余白防止/浮動 IME/ピンチズーム除外/検索状態維持・時計・キャッシュ/WebAPK 更新除外・同期・`AutoSyncRetryController`・Perf サニタイズ・共通設定スキーマ/移行/部分復旧/お気に入り操作・設定競合制御・`IconLoader`）
 - `vp build`（Vue 3.6 Pure Vapor ローカルバンドル出力）
-- `npx cap sync android`
-- `./gradlew testDebugUnitTest assembleDebug`（Android JUnit テスト全 43 件：ログ無害化・クラッシュループ判定・HOME Intent 保留制御・夜間モード判定・`SettingsStore` 直列 I/O・`PackageChangeCoreTest` の 7 種別集約/デバウンス/`replacing=true` 猶予/バックグラウンド保留と通常復帰無送信/Push 直後 WebView 終了復旧/Push と初期回収の順序逆転・部分 Ack/`onStart` 非経由の WebView 復旧時監視再開/旧 Activity 破棄ガード/上限超過フォールバック・`IconCacheCoreTest` の 2 段階パッケージ無効化による L2 削除待機中の旧アイコン遮断/L2 削除前先行生成の保護/同一パッケージ連続更新・`clearAll`・LRU 競合/古い一覧結果による `authoritativeAppList` 巻き戻りと孤立キャッシュ誤削除防止、および Debug APK 生成）
+- `npx cap sync android`（`SystemBars.insetsHandling: "disable"` を含む Android 同期）
+- `./gradlew testDebugUnitTest assembleDebug`（Android JUnit テスト全 53 件：`SystemUiCoreTest` 7 件の API 24〜36 バー配色/カットアウト/WCAG AA コントラスト/OS 事前リサイズ重複防止/浮動 IME/世代追跡 `InsetsInjectionCoordinator`・ログ無害化・クラッシュループ判定・HOME Intent 保留制御・夜間モード判定・`SettingsStore`・`PackageChangeCoreTest`・`IconCacheCoreTest`、および Debug APK 生成）
+- APK リソース統合検証（`aapt2 dump resources` により `app-debug.apk` 内の `bool/vaunch_light_system_bars`・`color/vaunch_background`・`color/vaunch_nav_bar_scrim` および `AppTheme.NoActionBar` / `AppTheme.NoActionBarLaunch` の v24〜v31 継承が `-night` シャドーイングなくコンパイル済みであることを確認）
+- 実 Chromium 統合検証（Playwright 上で `dist/` に対し、ライト/ダーク `--scrim` 配色、小数 CSS px 安全領域、横画面左カットアウト＋右 3 ボタンナビ、動的 OS 端ジェスチャー除外、ドック IME／浮動 IME／IME 終了後の残留余白ゼロ、検索欄クリア押下・Insets 更新時のフォーカス維持を確認）
+
+### 未検証（Android エミュレーター）
+
+- 実行環境に `/dev/kvm`・Android Emulator バイナリ・システムイメージが未導入のため、Android エミュレーター上での実行検証は未実施。
 
 ### 未確認（Android 実機での検証待ち）
 
-- Pixel 10 Pro Fold / Pixel 6a 実機での全実機検証項目:
+- Pixel 10 Pro Fold / Pixel 6a 実機および API 24〜29・WebView < 140 等の実機検証項目:
+  - ライト／ダーク起動時のスプラッシュ〜WebView 点滅防止、全画面および操作シート表示時の実システムバー視認性、横画面カットアウト・3 ボタン／ジェスチャーナビ・Gboard ドック／フローティング IME・予測型 Back・OS 端スワイプ・折りたたみ開閉・表示/フォントサイズ変更・フォールバック画面テーマ追従・WebView 復旧後の Insets 同期（#6）
   - 通常アプリおよび Chrome WebAPK の実機インストール／更新／削除／無効化・有効化・一時停止における `LauncherApps.Callback` 自動検知と画面反映（グループ分け・検索順位・アイコン・WebAPK 概要・生メタデータ自動再取得・操作シート/詳細の自動閉じ・お気に入り利用不可と再インストール復活）
   - Play ストア連続更新やバックグラウンド変更後の HOME 復帰時 1 回同期、および変更なし通常 HOME 復帰 10 回で `getApps` / 自動同期回数が増えないことの実測確認
   - Pixel 10 Pro Fold の画面分割（マルチウィンドウ）でのフォアグラウンド即時反映、および検索クエリ・スクロール位置・折りたたみ開閉時の表示維持
   - Android Cached App Freezer やプロセス終了・`chrome://crash` による WebView レンダラー復旧後の自動検知継続とネイティブフォールバック脱出
-  - 実機 `LauncherActivityInfo` からのアイコン描画、`AdaptiveIconDrawable` マスク視認性、起動・HOME 復帰・`dumpsys gfxinfo` スクロール・`dumpsys meminfo` メモリ実測比較、`am send-trim-memory` 解放挙動、`VaunchPerf` / `Capacitor` Logcat プライバシー確認、お気に入り永続化・IME・予測型 Back・OS 端ジェスチャー・ライト／ダーク切替・生 `GET_META_DATA` 実機確認
+  - 実機 `LauncherActivityInfo` からのアイコン描画、`AdaptiveIconDrawable` マスク視認性、起動・HOME 復帰・`dumpsys gfxinfo` スクロール・`dumpsys meminfo` メモリ実測比較、`am send-trim-memory` 解放挙動、`VaunchPerf` / `Capacitor` Logcat プライバシー確認、お気に入り永続化・生 `GET_META_DATA` 実機確認

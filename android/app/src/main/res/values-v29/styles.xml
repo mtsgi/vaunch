@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Base.V29.AppTheme.NoActionBar" parent="Base.V28.AppTheme.NoActionBar">
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+
+    <style name="Base.V29.AppTheme.NoActionBarLaunch" parent="Base.V28.AppTheme.NoActionBarLaunch">
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+
+    <style name="AppTheme.NoActionBar" parent="Base.V29.AppTheme.NoActionBar" />
+    <style name="AppTheme.NoActionBarLaunch" parent="Base.V29.AppTheme.NoActionBarLaunch" />
+</resources>

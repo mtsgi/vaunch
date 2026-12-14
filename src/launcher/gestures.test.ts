@@ -323,6 +323,64 @@ describe("createHomeGestureController", () => {
     ctrl.onLostPointerCapture(2);
     expect(ctrl.isTracking()).toBe(false);
   });
+
+  it("adapts edge exclusion zone dynamically when getEdgeInsets changes (rotation, 3-button nav, back sensitivity)", () => {
+    const timers = createFakeTimers();
+    let swipeUps = 0;
+    let currentEdgeInsets = { left: 24, right: 24, top: 36, bottom: 36 };
+    let currentViewport = { width: 390, height: 844 };
+
+    const ctrl = createHomeGestureController({
+      getViewport: () => currentViewport,
+      getEdgeInsets: () => currentEdgeInsets,
+      onSwipeUp: () => {
+        swipeUps += 1;
+      },
+      onBlankLongPress: () => {},
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    // At x=350 (40px from right edge) with 24px right inset -> allowed
+    ctrl.onPointerDown(
+      { pointerId: 1, clientX: 350, clientY: 500, button: 0 },
+      { isBlankArea: true },
+    );
+    ctrl.onPointerMove({ pointerId: 1, clientX: 350, clientY: 420 });
+    ctrl.onPointerUp({ pointerId: 1, clientX: 350, clientY: 420 });
+    expect(swipeUps).toBe(1);
+
+    // Switch to landscape with 48px 3-button nav on right edge + 52px cutout on left edge
+    currentViewport = { width: 844, height: 390 };
+    currentEdgeInsets = { left: 52, right: 48, top: 36, bottom: 36 };
+
+    // Inside right 3-button nav zone (x=805 -> 39px from right < 48px) -> ignored
+    ctrl.onPointerDown(
+      { pointerId: 2, clientX: 805, clientY: 240, button: 0 },
+      { isBlankArea: true },
+    );
+    ctrl.onPointerMove({ pointerId: 2, clientX: 805, clientY: 160 });
+    ctrl.onPointerUp({ pointerId: 2, clientX: 805, clientY: 160 });
+    expect(swipeUps).toBe(1);
+
+    // Inside left cutout zone (x=45 < 52px) -> ignored
+    ctrl.onPointerDown(
+      { pointerId: 3, clientX: 45, clientY: 240, button: 0 },
+      { isBlankArea: true },
+    );
+    ctrl.onPointerMove({ pointerId: 3, clientX: 45, clientY: 160 });
+    ctrl.onPointerUp({ pointerId: 3, clientX: 45, clientY: 160 });
+    expect(swipeUps).toBe(1);
+
+    // Inside safe interior (x=420, y=240) -> allowed
+    ctrl.onPointerDown(
+      { pointerId: 4, clientX: 420, clientY: 240, button: 0 },
+      { isBlankArea: true },
+    );
+    ctrl.onPointerMove({ pointerId: 4, clientX: 420, clientY: 160 });
+    ctrl.onPointerUp({ pointerId: 4, clientX: 420, clientY: 160 });
+    expect(swipeUps).toBe(2);
+  });
 });
 
 describe("createGhostClickGuard", () => {
