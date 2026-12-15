@@ -6,7 +6,7 @@ export type ActiveLayer =
   | "metadata"
   | "sheet";
 
-export type SettingsSubpage = "favorites";
+export type SettingsSubpage = "favorites" | "appearance";
 
 export type MetadataReturnTarget = "home" | "drawer";
 

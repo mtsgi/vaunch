@@ -727,6 +727,36 @@ class LauncherPlugin : Plugin() {
     }
 
     @PluginMethod
+    fun applyNativeAppearance(call: PluginCall) {
+        val themeMode = SystemUiThemeMode.fromIdOrNull(call.getString("theme"))
+        if (themeMode == null) {
+            call.reject("Invalid theme mode.", "INVALID_THEME")
+            return
+        }
+        val rawAccent = call.getString("accentColor")
+        val accentRgb = if (rawAccent != null) {
+            val parsed = SystemUiCore.parseHexColorRgb(rawAccent)
+            if (parsed == null) {
+                call.reject("Invalid accentColor format.", "INVALID_ACCENT_COLOR")
+                return
+            }
+            parsed
+        } else {
+            null
+        }
+
+        val hostActivity = activity as? MainActivity
+        if (hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed) {
+            hostActivity.runOnUiThread {
+                if (!hostActivity.isFinishing && !hostActivity.isDestroyed) {
+                    hostActivity.applyAppearancePreference(themeMode, accentRgb)
+                }
+            }
+        }
+        call.resolve()
+    }
+
+    @PluginMethod
     fun consumePendingAppsChanged(call: PluginCall) {
         val isStarted = activity?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == true
         val pendingBatch = PackageChangeMonitor.consumePendingBatch(

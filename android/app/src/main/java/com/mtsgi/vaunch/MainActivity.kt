@@ -55,6 +55,8 @@ class MainActivity : BridgeActivity() {
     private var startInFallbackMode: Boolean = false
     private var isShowingFallbackUi: Boolean = false
     private var fallbackViewRefs: FallbackViewRefs? = null
+    private var appearancePreference: NativeAppearancePreference = NativeAppearancePreference()
+    private var appearanceLoadedFromStore: Boolean = false
     private var pendingRendererRecovery: Boolean = false
     private var pendingRendererDidCrash: Boolean = false
     private var pendingFallbackUi: Boolean = false
@@ -98,6 +100,10 @@ class MainActivity : BridgeActivity() {
         )
 
         PackageChangeMonitor.ensureRegistered(applicationContext, source = "activity_create")
+
+        // BridgeActivity.onCreate() -> load() より前に保存済みテーマを同期復元し、
+        // 起動直後のウィンドウ背景・WebView 背景・システムバーを初回フレームから整合させる
+        ensureInitialAppearanceLoaded()
 
         if (!startInFallbackMode) {
             // WebView 初期化と並列でアプリ一覧を先読みし、初回描画までの待ち時間を短縮する
@@ -199,6 +205,7 @@ class MainActivity : BridgeActivity() {
     }
 
     override fun load() {
+        ensureInitialAppearanceLoaded()
         ensureSystemUiInstalled()
         if (startInFallbackMode) {
             // 連続クラッシュ抑止中は Capacitor Bridge / WebView の読み込みをスキップし、
@@ -632,12 +639,14 @@ class MainActivity : BridgeActivity() {
             return
         }
         isShowingFallbackUi = true
+        ensureInitialAppearanceLoaded()
         ensureSystemUiInstalled()
 
         val contentRoot = findViewById<ViewGroup>(android.R.id.content)
         destroyLingeringWebViews(contentRoot)
 
-        val palette = SystemUiCore.paletteFor(PerfDiagnostics.isNightModeUiMode(resources.configuration.uiMode))
+        val effectiveDark = resolveEffectiveDark(resources.configuration)
+        val palette = SystemUiCore.paletteFor(effectiveDark, appearancePreference.accentColorRgb)
 
         val scrollView = ScrollView(this).apply {
             isFillViewport = true
@@ -793,13 +802,15 @@ class MainActivity : BridgeActivity() {
             webViewId = "-",
             "trigger" to trigger,
             "recentCrashes" to PerfTracker.recentRendererCrashCount(SystemClock.elapsedRealtime()),
-            "dark" to PerfDiagnostics.isNightModeUiMode(resources.configuration.uiMode),
+            "dark" to effectiveDark,
+            "themeMode" to appearancePreference.themeMode.id,
         )
     }
 
     private fun applyFallbackTheme(config: Configuration) {
         val refs = fallbackViewRefs ?: return
-        val palette = SystemUiCore.paletteFor(PerfDiagnostics.isNightModeUiMode(config.uiMode))
+        val effectiveDark = resolveEffectiveDark(config)
+        val palette = SystemUiCore.paletteFor(effectiveDark, appearancePreference.accentColorRgb)
         refs.scrollView.setBackgroundColor(palette.backgroundColor)
         refs.container.setBackgroundColor(palette.backgroundColor)
         refs.card.background = createRoundedDrawable(palette.surfaceColor, palette.borderColor, dp(12).toFloat())
@@ -894,6 +905,39 @@ class MainActivity : BridgeActivity() {
                 recreate()
             }
         }
+    }
+
+    private fun ensureInitialAppearanceLoaded() {
+        if (appearanceLoadedFromStore) {
+            return
+        }
+        appearanceLoadedFromStore = true
+        val raw = try {
+            SettingsRepository.getStore(applicationContext).loadRawSync()
+        } catch (_: Throwable) {
+            null
+        }
+        appearancePreference = SystemUiCore.parseNativeAppearanceFromSettingsJson(raw)
+        systemUiController.setThemeMode(appearancePreference.themeMode)
+    }
+
+    internal fun applyAppearancePreference(themeMode: SystemUiThemeMode, accentColorRgb: Int?) {
+        appearanceLoadedFromStore = true
+        appearancePreference = NativeAppearancePreference(
+            themeMode = themeMode,
+            accentColorRgb = accentColorRgb,
+        )
+        systemUiController.setThemeMode(themeMode)
+        if (isShowingFallbackUi) {
+            applyFallbackTheme(resources.configuration)
+        }
+    }
+
+    private fun resolveEffectiveDark(config: Configuration): Boolean {
+        return SystemUiCore.resolveEffectiveDark(
+            themeMode = appearancePreference.themeMode,
+            systemIsDark = PerfDiagnostics.isNightModeUiMode(config.uiMode),
+        )
     }
 
     private fun ensureSystemUiInstalled() {

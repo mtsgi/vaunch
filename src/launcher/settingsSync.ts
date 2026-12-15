@@ -333,11 +333,12 @@ export function createSettingsPersistenceController(
         desiredSettings = replayed;
         desiredRevision += 1;
 
-        // ミラーがすでに正本と一致している場合は不要な localStorage 書き込みを省略し、
-        // 古いミラーや欠損・破損時のみ正本でミラーを同期する
+        // ミラーがすでに最新スキーマかつ正本と一致している場合は不要な localStorage 書き込みを省略し、
+        // 古いミラー・旧スキーマ版・欠損・破損時のみ正本でミラーを同期する
         if (
           mirrorStorage !== null &&
           mirrorInit.status === "ok" &&
+          mirrorInit.detectedVersion === SETTINGS_SCHEMA_VERSION &&
           areSettingsEquivalent(mirrorInit.settings, lastConfirmedSettings)
         ) {
           mirrorSyncState = "synced";

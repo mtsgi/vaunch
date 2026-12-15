@@ -3,18 +3,28 @@ import type { LauncherApp } from "../plugins/launcher";
 import {
   addFavorite,
   areSettingsEquivalent,
+  createDefaultAppearanceSettings,
   createDefaultSettings,
   createFavoriteEntryFromApp,
+  DEFAULT_ACCENT_COLOR,
+  isDefaultAppearanceSettings,
   isFavoriteComponent,
   loadSettingsMirror,
   moveFavorite,
   moveFavoriteByComponent,
+  normalizeStoredHexColor,
   parseAndMigrateSettings,
   removeFavorite,
+  resetAppearanceSettings,
   resolveFavoriteItems,
   saveSettingsMirror,
   serializeSettings,
+  setAccentColor,
+  setDrawerItemSize,
   setFavoritesAlign,
+  setHomeItemSize,
+  setIconShape,
+  setThemePreference,
   SETTINGS_MIRROR_STORAGE_KEY,
   SETTINGS_SCHEMA_VERSION,
 } from "./settings";
@@ -63,7 +73,7 @@ function createMemoryStorage(options?: {
   };
 }
 
-describe("settings schema, migration, sanitization, and favorites operations", () => {
+describe("settings schema, migration, sanitization, and favorites/appearance operations", () => {
   it("returns default settings when raw input is null or empty", () => {
     const resNull = parseAndMigrateSettings(null);
     expect(resNull.status).toBe("empty");
@@ -73,9 +83,10 @@ describe("settings schema, migration, sanitization, and favorites operations", (
     expect(resBlank.status).toBe("empty");
     expect(resBlank.settings.home.favorites).toEqual([]);
     expect(resBlank.settings.home.favoritesAlign).toBe("bottom");
+    expect(resBlank.settings.appearance).toEqual(createDefaultAppearanceSettings());
   });
 
-  it("parses valid v1 settings including normal apps and WebAPKs", () => {
+  it("migrates valid v1 settings to v2 while preserving favorites/alignment and filling default appearance", () => {
     const raw = JSON.stringify({
       schemaVersion: 1,
       home: {
@@ -93,8 +104,9 @@ describe("settings schema, migration, sanitization, and favorites operations", (
 
     const res = parseAndMigrateSettings(raw);
     expect(res.status).toBe("ok");
-    expect(res.detectedVersion).toBe(SETTINGS_SCHEMA_VERSION);
+    expect(res.detectedVersion).toBe(1);
     expect(res.sanitizedFields).toEqual([]);
+    expect(res.settings.schemaVersion).toBe(SETTINGS_SCHEMA_VERSION);
     expect(res.settings.home.favoritesAlign).toBe("center");
     expect(res.settings.home.favorites).toEqual([
       { componentName: "com.example.mail/.MainActivity", label: "Mail" },
@@ -104,11 +116,41 @@ describe("settings schema, migration, sanitization, and favorites operations", (
         isWebApk: true,
       },
     ]);
+    expect(res.settings.appearance).toEqual(createDefaultAppearanceSettings());
   });
 
-  it("recovers valid favorites while sanitizing invalid alignment, duplicates, and malformed items", () => {
+  it("parses valid v2 settings and normalizes lowercase HEX accent colors", () => {
     const raw = JSON.stringify({
-      schemaVersion: 1,
+      schemaVersion: 2,
+      home: {
+        favorites: [{ componentName: "com.a/.Main", label: "Alpha" }],
+        favoritesAlign: "top",
+      },
+      appearance: {
+        theme: "dark",
+        homeItemSize: "large",
+        drawerItemSize: "small",
+        iconShape: "circle",
+        accentColor: "#3b82f6",
+      },
+    });
+
+    const res = parseAndMigrateSettings(raw);
+    expect(res.status).toBe("ok");
+    expect(res.detectedVersion).toBe(2);
+    expect(res.sanitizedFields).toEqual([]);
+    expect(res.settings.appearance).toEqual({
+      theme: "dark",
+      homeItemSize: "large",
+      drawerItemSize: "small",
+      iconShape: "circle",
+      accentColor: "#3B82F6",
+    });
+  });
+
+  it("recovers valid fields while sanitizing invalid v2 appearance fields and malformed favorites", () => {
+    const raw = JSON.stringify({
+      schemaVersion: 2,
       home: {
         favorites: [
           { componentName: "com.a/.Main", label: "App A" },
@@ -119,17 +161,52 @@ describe("settings schema, migration, sanitization, and favorites operations", (
         ],
         favoritesAlign: "diagonal",
       },
+      appearance: {
+        theme: "amoled",
+        homeItemSize: "xlarge",
+        drawerItemSize: "small",
+        iconShape: "triangle",
+        accentColor: "#123",
+      },
     });
 
     const res = parseAndMigrateSettings(raw);
     expect(res.status).toBe("sanitized");
     expect(res.sanitizedFields).toContain("home.favoritesAlign");
     expect(res.sanitizedFields).toContain("home.favorites");
+    expect(res.sanitizedFields).toContain("appearance.theme");
+    expect(res.sanitizedFields).toContain("appearance.homeItemSize");
+    expect(res.sanitizedFields).not.toContain("appearance.drawerItemSize");
+    expect(res.sanitizedFields).toContain("appearance.iconShape");
+    expect(res.sanitizedFields).toContain("appearance.accentColor");
     expect(res.settings.home.favoritesAlign).toBe("bottom");
     expect(res.settings.home.favorites).toEqual([
       { componentName: "com.a/.Main", label: "App A" },
       { componentName: "com.b/.Main" },
     ]);
+    expect(res.settings.appearance).toEqual({
+      theme: "system",
+      homeItemSize: "medium",
+      drawerItemSize: "small",
+      iconShape: "system",
+      accentColor: DEFAULT_ACCENT_COLOR,
+    });
+  });
+
+  it("sanitizes missing appearance object on v2 while preserving valid home settings", () => {
+    const raw = JSON.stringify({
+      schemaVersion: 2,
+      home: {
+        favorites: [{ componentName: "com.a/.Main", label: "App A" }],
+        favoritesAlign: "top",
+      },
+    });
+
+    const res = parseAndMigrateSettings(raw);
+    expect(res.status).toBe("sanitized");
+    expect(res.sanitizedFields).toEqual(["appearance"]);
+    expect(res.settings.home.favoritesAlign).toBe("top");
+    expect(res.settings.appearance).toEqual(createDefaultAppearanceSettings());
   });
 
   it("falls back to defaults on corrupt JSON or invalid schemaVersion", () => {
@@ -149,6 +226,45 @@ describe("settings schema, migration, sanitization, and favorites operations", (
     expect(res.status).toBe("unsupported_version");
     expect(res.detectedVersion).toBe(SETTINGS_SCHEMA_VERSION + 1);
     expect(res.settings).toEqual(createDefaultSettings());
+  });
+
+  it("handles appearance mutations purely, rejects invalid HEX values, and resets appearance without touching home", () => {
+    let settings = createDefaultSettings();
+    settings = addFavorite(settings, { componentName: "com.fav/.Main", label: "Fav" });
+    settings = setFavoritesAlign(settings, "top");
+
+    expect(isDefaultAppearanceSettings(settings.appearance)).toBe(true);
+    expect(normalizeStoredHexColor("#42b883")).toBe("#42B883");
+    expect(normalizeStoredHexColor("42b883")).toBeNull();
+    expect(normalizeStoredHexColor("#123")).toBeNull();
+
+    settings = setThemePreference(settings, "dark");
+    expect(settings.appearance.theme).toBe("dark");
+    expect(setThemePreference(settings, "dark")).toBe(settings);
+
+    settings = setHomeItemSize(settings, "large");
+    settings = setDrawerItemSize(settings, "small");
+    settings = setIconShape(settings, "rounded");
+    expect(settings.appearance.homeItemSize).toBe("large");
+    expect(settings.appearance.drawerItemSize).toBe("small");
+    expect(settings.appearance.iconShape).toBe("rounded");
+
+    // 不正 HEX は変更せず同一参照を返す
+    expect(setAccentColor(settings, "")).toBe(settings);
+    expect(setAccentColor(settings, "#GGG000")).toBe(settings);
+    expect(setAccentColor(settings, "#123")).toBe(settings);
+    expect(setAccentColor(settings, "3B82F6")).toBe(settings);
+
+    settings = setAccentColor(settings, "#3b82f6");
+    expect(settings.appearance.accentColor).toBe("#3B82F6");
+    expect(setAccentColor(settings, "#3B82F6")).toBe(settings);
+    expect(isDefaultAppearanceSettings(settings.appearance)).toBe(false);
+
+    // 外観リセットはお気に入りと配置を保持したまま appearance のみ初期化する
+    const reset = resetAppearanceSettings(settings);
+    expect(reset.appearance).toEqual(createDefaultAppearanceSettings());
+    expect(reset.home).toEqual(settings.home);
+    expect(resetAppearanceSettings(reset)).toBe(reset);
   });
 
   it("handles add, duplicate guard, remove, move, and alignment changes purely", () => {
@@ -272,9 +388,15 @@ describe("settings schema, migration, sanitization, and favorites operations", (
 
   it("loads and saves localStorage mirror safely and reports storage errors", () => {
     const storage = createMemoryStorage();
-    const s = setFavoritesAlign(
-      addFavorite(createDefaultSettings(), { componentName: "com.a/.Main", label: "Alpha" }),
-      "top",
+    const s = setAccentColor(
+      setThemePreference(
+        setFavoritesAlign(
+          addFavorite(createDefaultSettings(), { componentName: "com.a/.Main", label: "Alpha" }),
+          "top",
+        ),
+        "dark",
+      ),
+      "#3B82F6",
     );
 
     expect(saveSettingsMirror(storage, s).ok).toBe(true);
@@ -290,5 +412,6 @@ describe("settings schema, migration, sanitization, and favorites operations", (
       initial: { [SETTINGS_MIRROR_STORAGE_KEY]: serializeSettings(s) },
     });
     expect(loadSettingsMirror(mirrorWithRaw).settings.home.favoritesAlign).toBe("top");
+    expect(loadSettingsMirror(mirrorWithRaw).settings.appearance.theme).toBe("dark");
   });
 });

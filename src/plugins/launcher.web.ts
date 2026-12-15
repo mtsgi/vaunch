@@ -80,6 +80,10 @@ export class LauncherWeb extends WebPlugin implements LauncherPlugin {
     return { bytes: new TextEncoder().encode(options.raw).length };
   }
 
+  async applyNativeAppearance(): Promise<void> {
+    // Web 環境では CSS 変数・color-scheme のみで完結するためネイティブ同期は不要
+  }
+
   async isDefaultHome(): Promise<{ value: boolean }> {
     return { value: false };
   }

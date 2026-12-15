@@ -678,4 +678,112 @@ class SystemUiCoreTest {
         assertNotNull(recovered)
         assertEquals(plan, recovered!!.plan)
     }
+
+    @Test
+    fun resolveEffectiveDark_respectsExplicitLightAndDarkOverridesOverSystemMode() {
+        assertFalse(SystemUiCore.resolveEffectiveDark(SystemUiThemeMode.SYSTEM, systemIsDark = false))
+        assertTrue(SystemUiCore.resolveEffectiveDark(SystemUiThemeMode.SYSTEM, systemIsDark = true))
+        assertFalse(SystemUiCore.resolveEffectiveDark(SystemUiThemeMode.LIGHT, systemIsDark = false))
+        assertFalse(SystemUiCore.resolveEffectiveDark(SystemUiThemeMode.LIGHT, systemIsDark = true))
+        assertTrue(SystemUiCore.resolveEffectiveDark(SystemUiThemeMode.DARK, systemIsDark = false))
+        assertTrue(SystemUiCore.resolveEffectiveDark(SystemUiThemeMode.DARK, systemIsDark = true))
+    }
+
+    @Test
+    fun parseNativeAppearanceFromSettingsJson_handlesV1V2CorruptNestedStringsAndFutureVersions() {
+        // Null / blank / corrupt JSON -> safe defaults
+        assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson(null))
+        assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson("   "))
+        assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson("{corrupt"))
+        assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson("[]"))
+
+        // v1 settings (even if an app label contains tricky JSON-like text) -> SYSTEM default
+        val v1Raw = """{"schemaVersion":1,"home":{"favorites":[{"componentName":"a/.B","label":"\"theme\":\"dark\""}],"favoritesAlign":"bottom"}}"""
+        assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson(v1Raw))
+
+        // Valid v2 settings -> extracts explicit theme and accentColor
+        val v2Raw = """{"schemaVersion":2,"home":{"favorites":[],"favoritesAlign":"top"},"appearance":{"theme":"dark","homeItemSize":"large","drawerItemSize":"small","iconShape":"circle","accentColor":"#3b82f6"}}"""
+        assertEquals(
+            NativeAppearancePreference(themeMode = SystemUiThemeMode.DARK, accentColorRgb = 0x3B82F6),
+            SystemUiCore.parseNativeAppearanceFromSettingsJson(v2Raw),
+        )
+
+        // v2 with invalid theme/accent -> safely falls back field-by-field
+        val v2Partial = """{"schemaVersion":2,"home":{"favorites":[],"favoritesAlign":"bottom"},"appearance":{"theme":"amoled","accentColor":"#123"}}"""
+        assertEquals(
+            NativeAppearancePreference(themeMode = SystemUiThemeMode.SYSTEM, accentColorRgb = null),
+            SystemUiCore.parseNativeAppearanceFromSettingsJson(v2Partial),
+        )
+
+        // Future schemaVersion (v3+) -> falls back to defaults without throwing
+        val v3Raw = """{"schemaVersion":3,"home":{"favorites":[]},"appearance":{"theme":"dark","accentColor":"#FF0000"}}"""
+        assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson(v3Raw))
+
+        // Float schemaVersion or trailing garbage -> rejected safely
+        assertEquals(
+            NativeAppearancePreference(),
+            SystemUiCore.parseNativeAppearanceFromSettingsJson("""{"schemaVersion":2.5,"appearance":{"theme":"dark"}}"""),
+        )
+        assertEquals(
+            NativeAppearancePreference(),
+            SystemUiCore.parseNativeAppearanceFromSettingsJson("""{"schemaVersion":2,"appearance":{"theme":"dark"}} trailing"""),
+        )
+    }
+
+    @Test
+    fun resolveAccentPalette_andPaletteFor_meetWcagAaAcrossExtremeColors() {
+        val sampleColors = listOf(
+            null,
+            0x42B883,
+            0x0D9488,
+            0x3B82F6,
+            0x6366F1,
+            0x8B5CF6,
+            0xE11D48,
+            0xD97706,
+            0x64748B,
+            0xFFFFFF,
+            0x000000,
+            0xFFFF00,
+            0x00FF00,
+            0x0000FF,
+            0x808080,
+            0x1E3A8A,
+        )
+
+        for (rgb in sampleColors) {
+            val lightPalette = SystemUiCore.paletteFor(isDark = false, accentColorRgb = rgb)
+            assertTrue(
+                "Light bg contrast failed for ${rgb?.toString(16)}",
+                SystemUiCore.contrastRatio(lightPalette.accentColor, lightPalette.backgroundColor) >= 4.5,
+            )
+            assertTrue(
+                "Light surface contrast failed for ${rgb?.toString(16)}",
+                SystemUiCore.contrastRatio(lightPalette.accentColor, lightPalette.surfaceColor) >= 3.0,
+            )
+            assertTrue(
+                "Light button text contrast failed for ${rgb?.toString(16)}",
+                SystemUiCore.contrastRatio(lightPalette.accentTextColor, lightPalette.accentColor) >= 4.5,
+            )
+
+            val darkPalette = SystemUiCore.paletteFor(isDark = true, accentColorRgb = rgb)
+            assertTrue(
+                "Dark bg contrast failed for ${rgb?.toString(16)}",
+                SystemUiCore.contrastRatio(darkPalette.accentColor, darkPalette.backgroundColor) >= 4.5,
+            )
+            assertTrue(
+                "Dark surface contrast failed for ${rgb?.toString(16)}",
+                SystemUiCore.contrastRatio(darkPalette.accentColor, darkPalette.surfaceColor) >= 4.5,
+            )
+            assertTrue(
+                "Dark button text contrast failed for ${rgb?.toString(16)}",
+                SystemUiCore.contrastRatio(darkPalette.accentTextColor, darkPalette.accentColor) >= 4.5,
+            )
+        }
+
+        // Default #42B883 stays unchanged in dark mode (already >= 6.5:1 on dark surface)
+        val defaultDark = SystemUiCore.paletteFor(isDark = true, accentColorRgb = 0x42B883)
+        assertEquals(0xFF42B883.toInt(), defaultDark.accentColor)
+        assertEquals(SystemUiCore.DARK_BACKGROUND_COLOR, defaultDark.accentTextColor)
+    }
 }

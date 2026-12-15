@@ -5,6 +5,40 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <title>Vaunch</title>
+    <script>
+      (function () {
+        try {
+          var raw =
+            window.localStorage.getItem("vaunch.settings.mirror.v1") ||
+            window.localStorage.getItem("vaunch.settings.v1");
+          if (!raw) {
+            return;
+          }
+          var parsed = JSON.parse(raw);
+          if (
+            !parsed ||
+            typeof parsed !== "object" ||
+            typeof parsed.schemaVersion !== "number" ||
+            parsed.schemaVersion < 1 ||
+            parsed.schemaVersion > 2
+          ) {
+            return;
+          }
+          var theme = parsed.appearance && parsed.appearance.theme;
+          if (theme === "light" || theme === "dark") {
+            var root = document.documentElement;
+            root.dataset.theme = theme;
+            root.style.colorScheme = theme;
+            var meta = document.querySelector('meta[name="color-scheme"]');
+            if (meta) {
+              meta.setAttribute("content", theme);
+            }
+          }
+        } catch (_e) {
+          // ストレージ参照不可・破損時はシステム連動へフォールバック
+        }
+      })();
+    </script>
     <style>
       html,
       body,
@@ -15,12 +49,19 @@
       }
 
       @media (prefers-color-scheme: dark) {
-        html,
-        body,
-        #app {
+        html:not([data-theme="light"]),
+        html:not([data-theme="light"]) body,
+        html:not([data-theme="light"]) #app {
           background-color: #0f1115;
           color: #eef0f3;
         }
+      }
+
+      html[data-theme="dark"],
+      html[data-theme="dark"] body,
+      html[data-theme="dark"] #app {
+        background-color: #0f1115;
+        color: #eef0f3;
       }
     </style>
   </head>
