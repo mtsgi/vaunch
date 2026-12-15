@@ -5,8 +5,8 @@
   --border-subtle: rgba(32, 36, 42, 0.08);
   --text: #20242a;
   --text-muted: #656d76;
-  --accent: #237f60;
-  --accent-soft: rgba(35, 127, 96, 0.1);
+  --accent: #276d4e;
+  --accent-soft: rgba(39, 109, 78, 0.1);
   --accent-text: #ffffff;
   /* #F8F9FA 合成時 #BEBFC1 (L=0.5202): AOSP 60% 黒アイコンでも WCAG AA 4.64:1 を確保 */
   --scrim: rgba(15, 17, 21, 0.25);

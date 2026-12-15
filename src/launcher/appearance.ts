@@ -34,6 +34,13 @@ export interface ResolvedThemeAccent {
   contrastWithBg: number;
   contrastWithSurface: number;
   contrastWithOnAccent: number;
+  minTextContrast: number;
+  minNonTextContrast: number;
+}
+
+export interface NativeBootAppearance {
+  theme: ThemePreference;
+  accentColor: string | null;
 }
 
 export interface AccentColorInputValidation {
@@ -44,24 +51,83 @@ export interface AccentColorInputValidation {
 
 export const LIGHT_BG_HEX = "#F8F9FA";
 export const LIGHT_SURFACE_HEX = "#E9ECEF";
+export const LIGHT_SURFACE_HOVER_HEX = "#DEE2E6";
 export const DARK_BG_HEX = "#0F1115";
 export const DARK_SURFACE_HEX = "#20242A";
+export const DARK_SURFACE_HOVER_HEX = "#2A3038";
 export const LIGHT_ON_ACCENT_HEX = "#FFFFFF";
 export const DARK_ON_ACCENT_HEX = "#0F1115";
 
 export const LIGHT_BG_RGB: RgbColor = { r: 0xf8, g: 0xf9, b: 0xfa };
 export const LIGHT_SURFACE_RGB: RgbColor = { r: 0xe9, g: 0xec, b: 0xef };
+export const LIGHT_SURFACE_HOVER_RGB: RgbColor = { r: 0xde, g: 0xe2, b: 0xe6 };
 export const DARK_BG_RGB: RgbColor = { r: 0x0f, g: 0x11, b: 0x15 };
 export const DARK_SURFACE_RGB: RgbColor = { r: 0x20, g: 0x24, b: 0x2a };
+export const DARK_SURFACE_HOVER_RGB: RgbColor = { r: 0x2a, g: 0x30, b: 0x38 };
 export const WHITE_RGB: RgbColor = { r: 0xff, g: 0xff, b: 0xff };
 export const DARK_ON_ACCENT_RGB: RgbColor = { r: 0x0f, g: 0x11, b: 0x15 };
 
 /** WCAG 2.1 AA 通常テキスト基準 */
 export const MIN_ACCENT_CONTRAST_RATIO = 4.5;
 
-const LIGHT_ACCENT_SOFT_ALPHA = 0.1;
-const DARK_ACCENT_SOFT_ALPHA = 0.14;
+/** WCAG 2.1 AA 非テキスト UI 識別基準 */
+export const MIN_NON_TEXT_CONTRAST_RATIO = 3.0;
+
+export const LIGHT_ACCENT_SOFT_ALPHA = 0.1;
+export const DARK_ACCENT_SOFT_ALPHA = 0.14;
+
 const HEX_WITHOUT_HASH_RE = /^[0-9a-fA-F]{6}$/;
+const EIGHT_DIGIT_HEX_RE = /^#?[0-9a-fA-F]{8}$/;
+
+/**
+ * 前景色 (RGB) を指定アルファ (0..1) で不透明背景色 (RGB) へ合成する。
+ * Android 側 SystemUiCore.compositeOverAlpha と同一の丸め規則を用いる。
+ */
+export function compositeRgbOver(fg: RgbColor, alpha: number, bg: RgbColor): RgbColor {
+  const a = Math.max(0, Math.min(1, alpha));
+  return {
+    r: Math.max(0, Math.min(255, Math.round(fg.r * a + bg.r * (1 - a)))),
+    g: Math.max(0, Math.min(255, Math.round(fg.g * a + bg.g * (1 - a)))),
+    b: Math.max(0, Math.min(255, Math.round(fg.b * a + bg.b * (1 - a)))),
+  };
+}
+
+export const LIGHT_ERROR_SURFACE_RGB: RgbColor = compositeRgbOver(
+  { r: 185, g: 28, b: 28 },
+  0.08,
+  LIGHT_BG_RGB,
+);
+export const LIGHT_WARNING_SURFACE_RGB: RgbColor = compositeRgbOver(
+  { r: 180, g: 83, b: 9 },
+  0.1,
+  LIGHT_BG_RGB,
+);
+export const DARK_ERROR_SURFACE_RGB: RgbColor = compositeRgbOver(
+  { r: 248, g: 113, b: 113 },
+  0.14,
+  DARK_BG_RGB,
+);
+export const DARK_WARNING_SURFACE_RGB: RgbColor = compositeRgbOver(
+  { r: 245, g: 158, b: 11 },
+  0.16,
+  DARK_BG_RGB,
+);
+
+const LIGHT_TEXT_SURFACES: readonly RgbColor[] = [
+  LIGHT_BG_RGB,
+  LIGHT_SURFACE_RGB,
+  LIGHT_ERROR_SURFACE_RGB,
+  LIGHT_WARNING_SURFACE_RGB,
+];
+const LIGHT_NON_TEXT_SURFACES: readonly RgbColor[] = [LIGHT_SURFACE_HOVER_RGB];
+
+const DARK_TEXT_SURFACES: readonly RgbColor[] = [
+  DARK_BG_RGB,
+  DARK_SURFACE_RGB,
+  DARK_ERROR_SURFACE_RGB,
+  DARK_WARNING_SURFACE_RGB,
+];
+const DARK_NON_TEXT_SURFACES: readonly RgbColor[] = [DARK_SURFACE_HOVER_RGB];
 
 export const ACCENT_COLOR_PRESETS: readonly AccentColorPreset[] = [
   { id: "emerald", label: "エメラルド（既定）", hex: DEFAULT_ACCENT_COLOR },
@@ -146,6 +212,18 @@ export function resolveEffectiveDark(theme: ThemePreference, systemIsDark: boole
 }
 
 /**
+ * 入力途中でも明らかに 6 桁 HEX（#RRGGBB / RRGGBB）の上限長を超えているか判定する。
+ * maxlength で暗黙に切り詰めず、8 桁 HEX の貼り付け等を即座に検知するために用いる。
+ */
+export function isHexInputOverlong(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return trimmed.startsWith("#") ? trimmed.length > 7 : trimmed.length > 6;
+}
+
+/**
  * HEX テキスト入力欄用の検証・正規化。
  * - 先頭 # 省略の 6 桁（例: 42b883）は #42B883 へ正規化して許容する。
  * - 空文字・3 桁短縮・8 桁アルファ・非 16 進文字は不正として保存を拒否する。
@@ -165,6 +243,14 @@ export function parseAccentColorInput(raw: string): AccentColorInputValidation {
   }
   if (HEX_WITHOUT_HASH_RE.test(trimmed)) {
     return { ok: true, normalizedHex: `#${trimmed.toUpperCase()}`, error: null };
+  }
+  if (EIGHT_DIGIT_HEX_RE.test(trimmed)) {
+    return {
+      ok: false,
+      normalizedHex: null,
+      error:
+        "透明度付き 8 桁 HEX は未対応です。#RRGGBB 形式の 6 桁 16 進数で入力してください（例: #42B883）。",
+    };
   }
   return {
     ok: false,
@@ -279,9 +365,47 @@ function chooseOnAccentRgb(accentRgb: RgbColor): { rgb: RgbColor; hex: string; c
   return { rgb: DARK_ON_ACCENT_RGB, hex: DARK_ON_ACCENT_HEX, contrast: darkContrast };
 }
 
+function evaluateAccentSurfaceContrasts(
+  candidateRgb: RgbColor,
+  isDark: boolean,
+): { minTextContrast: number; minNonTextContrast: number } {
+  const textSurfaces = isDark ? DARK_TEXT_SURFACES : LIGHT_TEXT_SURFACES;
+  const nonTextSurfaces = isDark ? DARK_NON_TEXT_SURFACES : LIGHT_NON_TEXT_SURFACES;
+  const softAlpha = isDark ? DARK_ACCENT_SOFT_ALPHA : LIGHT_ACCENT_SOFT_ALPHA;
+
+  let minTextContrast = Number.POSITIVE_INFINITY;
+  for (const surface of textSurfaces) {
+    const direct = contrastRatioRgb(candidateRgb, surface);
+    if (direct < minTextContrast) {
+      minTextContrast = direct;
+    }
+    const pressedSurface = compositeRgbOver(candidateRgb, softAlpha, surface);
+    const pressed = contrastRatioRgb(candidateRgb, pressedSurface);
+    if (pressed < minTextContrast) {
+      minTextContrast = pressed;
+    }
+  }
+
+  let minNonTextContrast = minTextContrast;
+  for (const surface of nonTextSurfaces) {
+    const ratio = contrastRatioRgb(candidateRgb, surface);
+    if (ratio < minNonTextContrast) {
+      minNonTextContrast = ratio;
+    }
+  }
+
+  return { minTextContrast, minNonTextContrast };
+}
+
 function meetsThemeAccentContrast(candidateRgb: RgbColor, isDark: boolean): boolean {
-  const referenceBg = isDark ? DARK_SURFACE_RGB : LIGHT_BG_RGB;
-  if (contrastRatioRgb(candidateRgb, referenceBg) < MIN_ACCENT_CONTRAST_RATIO) {
+  const { minTextContrast, minNonTextContrast } = evaluateAccentSurfaceContrasts(
+    candidateRgb,
+    isDark,
+  );
+  if (minTextContrast < MIN_ACCENT_CONTRAST_RATIO) {
+    return false;
+  }
+  if (minNonTextContrast < MIN_NON_TEXT_CONTRAST_RATIO) {
     return false;
   }
   const onAccent = chooseOnAccentRgb(candidateRgb);
@@ -290,7 +414,8 @@ function meetsThemeAccentContrast(candidateRgb: RgbColor, isDark: boolean): bool
 
 /**
  * 指定されたアクセントカラー（#RRGGBB）をテーマ（ライト／ダーク）向けに解決し、
- * WCAG 2.1 AA（4.5:1 以上）を満たす単一 --accent と --accent-soft / --accent-text を導出する。
+ * 通常背景・サーフェス背景・押下合成背景で 4.5:1 以上、非テキスト UI で 3:1 以上を満たす
+ * 単一 --accent と --accent-soft / --accent-text を導出する。
  * Android 側 SystemUiCore.resolveAccentPalette と同一の HSL 明度二分探索アルゴリズムを採用する。
  */
 export function resolveThemeAccent(rawSourceHex: string, isDark: boolean): ResolvedThemeAccent {
@@ -338,6 +463,7 @@ export function resolveThemeAccent(rawSourceHex: string, isDark: boolean): Resol
   const bgRgb = isDark ? DARK_BG_RGB : LIGHT_BG_RGB;
   const surfaceRgb = isDark ? DARK_SURFACE_RGB : LIGHT_SURFACE_RGB;
   const alpha = isDark ? DARK_ACCENT_SOFT_ALPHA : LIGHT_ACCENT_SOFT_ALPHA;
+  const surfaceStats = evaluateAccentSurfaceContrasts(appliedRgb, isDark);
 
   return {
     sourceHex,
@@ -348,6 +474,8 @@ export function resolveThemeAccent(rawSourceHex: string, isDark: boolean): Resol
     contrastWithBg: contrastRatioRgb(appliedRgb, bgRgb),
     contrastWithSurface: contrastRatioRgb(appliedRgb, surfaceRgb),
     contrastWithOnAccent: onAccent.contrast,
+    minTextContrast: surfaceStats.minTextContrast,
+    minNonTextContrast: surfaceStats.minNonTextContrast,
   };
 }
 
@@ -362,6 +490,46 @@ export function formatAppearanceSummary(appearance: AppearanceSettingsV2): strin
 export interface ApplyAppearanceResult {
   effectiveDark: boolean;
   accent: ResolvedThemeAccent;
+}
+
+interface VaunchBootAppearanceWindow extends Window {
+  __VAUNCH_NATIVE_BOOT_APPEARANCE__?: unknown;
+  __VAUNCH_APPEARANCE_HYDRATED__?: boolean;
+}
+
+/**
+ * Android ネイティブ (WebViewCompat DOCUMENT_START_SCRIPT) が起動時に注入した初期外観を読み取る。
+ * localStorage ミラーが欠損・破損・ズレている場合でも、正本ハイドレーション完了までネイティブと一致させる。
+ */
+export function readNativeBootAppearance(): NativeBootAppearance | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const raw = (window as VaunchBootAppearanceWindow).__VAUNCH_NATIVE_BOOT_APPEARANCE__;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate = raw as Record<string, unknown>;
+  const theme = candidate.theme;
+  if (theme !== "system" && theme !== "light" && theme !== "dark") {
+    return null;
+  }
+  const accentColor =
+    typeof candidate.accentColor === "string"
+      ? normalizeStoredHexColor(candidate.accentColor)
+      : null;
+  return { theme, accentColor };
+}
+
+/**
+ * JS/Vue 側で外観の正本ハイドレーションまたはユーザー操作が完了したことを記録し、
+ * DOCUMENT_START_SCRIPT 非対応 WebView の遅延フォールバック注入による上書きを抑止する。
+ */
+export function markAppearanceHydrated(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  (window as VaunchBootAppearanceWindow).__VAUNCH_APPEARANCE_HYDRATED__ = true;
 }
 
 export function getSystemDarkMediaQuery(): MediaQueryList | null {

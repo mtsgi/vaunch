@@ -18,8 +18,10 @@ enum class SystemUiThemeMode(val id: String) {
 
     companion object {
         fun fromIdOrNull(raw: String?): SystemUiThemeMode? {
-            val normalized = raw?.trim()?.lowercase(Locale.ROOT) ?: return null
-            return entries.firstOrNull { it.id == normalized }
+            if (raw == null) {
+                return null
+            }
+            return entries.firstOrNull { it.id == raw }
         }
 
         fun fromId(raw: String?): SystemUiThemeMode {
@@ -593,6 +595,53 @@ internal fun dispatchInsetsInjectionAttempt(
     }
 }
 
+/**
+ * ネイティブ外観反映を UI スレッド上で完了させてから resolve する純粋ディスパッチャ。
+ * Activity が利用不可・終了中・破棄済み、または適用時に例外が発生した場合は適切なコードで reject する。
+ */
+internal fun dispatchNativeAppearanceApply(
+    isActivityAvailable: () -> Boolean,
+    isOnMainThread: () -> Boolean,
+    postToMainThread: (Runnable) -> Unit,
+    applyOnMainThread: () -> Unit,
+    onResolve: () -> Unit,
+    onReject: (message: String, code: String, error: Throwable?) -> Unit,
+) {
+    if (!isActivityAvailable()) {
+        onReject("MainActivity is unavailable.", "ACTIVITY_UNAVAILABLE", null)
+        return
+    }
+    val task = Runnable {
+        if (!isActivityAvailable()) {
+            onReject("MainActivity is unavailable.", "ACTIVITY_UNAVAILABLE", null)
+            return@Runnable
+        }
+        try {
+            applyOnMainThread()
+            onResolve()
+        } catch (error: Throwable) {
+            onReject(
+                "Failed to apply native appearance (${error.javaClass.simpleName}).",
+                "APPEARANCE_APPLY_FAILED",
+                error,
+            )
+        }
+    }
+    if (isOnMainThread()) {
+        task.run()
+    } else {
+        try {
+            postToMainThread(task)
+        } catch (error: Throwable) {
+            onReject(
+                "Failed to dispatch native appearance update (${error.javaClass.simpleName}).",
+                "APPEARANCE_APPLY_FAILED",
+                error,
+            )
+        }
+    }
+}
+
 object SystemUiCore {
     const val LIGHT_BACKGROUND_COLOR: Int = 0xFFF8F9FA.toInt()
     const val DARK_BACKGROUND_COLOR: Int = 0xFF0F1115.toInt()
@@ -610,14 +659,45 @@ object SystemUiCore {
 
     const val CURRENT_SETTINGS_SCHEMA_VERSION: Int = 2
     const val DEFAULT_ACCENT_RGB: Int = 0x42B883
+
+    /** WCAG 2.1 AA 通常テキスト基準 */
     const val MIN_ACCENT_CONTRAST_RATIO: Double = 4.5
+
+    /** WCAG 2.1 AA 非テキスト UI 識別基準 */
+    const val MIN_NON_TEXT_CONTRAST_RATIO: Double = 3.0
+
+    const val LIGHT_ACCENT_SOFT_ALPHA: Double = 0.10
+    const val DARK_ACCENT_SOFT_ALPHA: Double = 0.14
 
     /** ダークモード操作シート背景スクリム（#000000 @ 56% -> #070709） */
     const val DARK_SHEET_SCRIM_COLOR: Int = 0x8F000000.toInt()
 
-    private const val LIGHT_SURFACE_COLOR: Int = 0xFFE9ECEF.toInt()
-    private const val DARK_SURFACE_COLOR: Int = 0xFF20242A.toInt()
+    const val LIGHT_SURFACE_COLOR: Int = 0xFFE9ECEF.toInt()
+    const val LIGHT_SURFACE_HOVER_COLOR: Int = 0xFFDEE2E6.toInt()
+    const val DARK_SURFACE_COLOR: Int = 0xFF20242A.toInt()
+    const val DARK_SURFACE_HOVER_COLOR: Int = 0xFF2A3038.toInt()
     private const val WHITE_COLOR: Int = 0xFFFFFFFF.toInt()
+
+    val LIGHT_ERROR_SURFACE_COLOR: Int = compositeOverAlpha(0xFFB91C1C.toInt(), 0.08, LIGHT_BACKGROUND_COLOR)
+    val LIGHT_WARNING_SURFACE_COLOR: Int = compositeOverAlpha(0xFFB45309.toInt(), 0.10, LIGHT_BACKGROUND_COLOR)
+    val DARK_ERROR_SURFACE_COLOR: Int = compositeOverAlpha(0xFFF87171.toInt(), 0.14, DARK_BACKGROUND_COLOR)
+    val DARK_WARNING_SURFACE_COLOR: Int = compositeOverAlpha(0xFFF59E0B.toInt(), 0.16, DARK_BACKGROUND_COLOR)
+
+    private val LIGHT_TEXT_SURFACES = intArrayOf(
+        LIGHT_BACKGROUND_COLOR,
+        LIGHT_SURFACE_COLOR,
+        LIGHT_ERROR_SURFACE_COLOR,
+        LIGHT_WARNING_SURFACE_COLOR,
+    )
+    private val LIGHT_NON_TEXT_SURFACES = intArrayOf(LIGHT_SURFACE_HOVER_COLOR)
+
+    private val DARK_TEXT_SURFACES = intArrayOf(
+        DARK_BACKGROUND_COLOR,
+        DARK_SURFACE_COLOR,
+        DARK_ERROR_SURFACE_COLOR,
+        DARK_WARNING_SURFACE_COLOR,
+    )
+    private val DARK_NON_TEXT_SURFACES = intArrayOf(DARK_SURFACE_HOVER_COLOR)
 
     private val LIGHT_PALETTE = SystemUiPalette(
         backgroundColor = LIGHT_BACKGROUND_COLOR,
@@ -625,7 +705,7 @@ object SystemUiCore {
         borderColor = 0x1F20242A,
         textColor = 0xFF20242A.toInt(),
         mutedTextColor = 0xFF656D76.toInt(),
-        accentColor = 0xFF237F60.toInt(),
+        accentColor = 0xFF276D4E.toInt(),
         accentTextColor = WHITE_COLOR,
     )
 
@@ -672,8 +752,72 @@ object SystemUiCore {
     }
 
     /**
+     * 24bit RGB 整数（0x00RRGGBB）を大文字の #RRGGBB 形式へ整形する。
+     */
+    fun formatHexColorRgb(rgb: Int): String {
+        return String.format(Locale.US, "#%06X", rgb and 0x00FFFFFF)
+    }
+
+    /**
+     * WebViewCompat.addDocumentStartJavaScript 向けの許可オリジン一覧を構築する。
+     * アプリローカルオリジンのみに限定し、外部 URL へは注入しない。
+     */
+    fun buildDocumentStartOriginRules(localUrl: String?): Set<String> {
+        val rules = linkedSetOf("https://localhost", "http://localhost")
+        val trimmed = localUrl?.trim()
+        if (!trimmed.isNullOrEmpty()) {
+            val schemeEnd = trimmed.indexOf("://")
+            if (schemeEnd > 0) {
+                val scheme = trimmed.substring(0, schemeEnd).lowercase(Locale.ROOT)
+                if (scheme == "https" || scheme == "http") {
+                    val rest = trimmed.substring(schemeEnd + 3)
+                    val slashIdx = rest.indexOf('/')
+                    val authority = (if (slashIdx >= 0) rest.substring(0, slashIdx) else rest).trim()
+                    if (authority.isNotEmpty()) {
+                        rules.add("$scheme://$authority")
+                    }
+                }
+            }
+        }
+        return rules
+    }
+
+    /**
+     * WebView の document-start で実行し、localStorage ミラーの欠損・破損・ズレ時でも
+     * index.html の初回描画テーマを SharedPreferences 正本と一致させる最小スクリプトを生成する。
+     */
+    fun buildDocumentStartAppearanceScript(pref: NativeAppearancePreference): String {
+        val accentJson = pref.accentColorRgb?.let { "\"${formatHexColorRgb(it)}\"" } ?: "null"
+        return "window.__VAUNCH_NATIVE_BOOT_APPEARANCE__={theme:\"${pref.themeMode.id}\",accentColor:$accentJson};"
+    }
+
+    /**
+     * DOCUMENT_START_SCRIPT 非対応の旧 WebView 向けフォールバック注入スクリプト。
+     * 既に JS/Vue がハイドレーションまたは更新済みの場合は上書きせずスキップする。
+     */
+    fun buildLegacyBootAppearanceScript(pref: NativeAppearancePreference): String {
+        val accentJson = pref.accentColorRgb?.let { "\"${formatHexColorRgb(it)}\"" } ?: "null"
+        return buildString(320) {
+            append("(function(){try{var p={theme:\"")
+            append(pref.themeMode.id)
+            append("\",accentColor:")
+            append(accentJson)
+            append("};window.__VAUNCH_NATIVE_BOOT_APPEARANCE__=p;")
+            append("if(window.__VAUNCH_APPEARANCE_HYDRATED__){return\"skipped\";}")
+            append("var d=document,r=d&&d.documentElement;if(!r||!r.style){return\"no_dom\";}")
+            append("if(p.theme===\"light\"||p.theme===\"dark\"){")
+            append("r.dataset.theme=p.theme;r.style.colorScheme=p.theme;")
+            append("var m=d.querySelector('meta[name=\"color-scheme\"]');if(m){m.setAttribute(\"content\",p.theme);}")
+            append("}else{delete r.dataset.theme;r.style.colorScheme=\"light dark\";")
+            append("var m2=d.querySelector('meta[name=\"color-scheme\"]');if(m2){m2.setAttribute(\"content\",\"light dark\");}}")
+            append("return\"applied\";}catch(_e){return\"error\";}})();")
+        }
+    }
+
+    /**
      * Web 側 appearance.ts の resolveThemeAccent と同一の HSL 明度二分探索により、
-     * 対象テーマで WCAG 2.1 AA（4.5:1 以上）を満たす (accentColorArgb, accentTextColorArgb) を返す。
+     * 対象テーマの通常背景・サーフェス背景・押下合成背景（4.5:1 以上）および非テキスト UI（3:1 以上）を
+     * 満たす (accentColorArgb, accentTextColorArgb) を返す。
      */
     fun resolveAccentPalette(sourceRgb: Int?, isDark: Boolean): Pair<Int, Int> {
         val baseRgb = (sourceRgb ?: DEFAULT_ACCENT_RGB) and 0x00FFFFFF
@@ -733,6 +877,7 @@ object SystemUiCore {
      * SharedPreferences 正本 JSON から起動時・フォールバック画面用の外観設定を安全に抽出する。
      * - 空・破損 JSON・不正 schemaVersion・未来バージョン (> CURRENT_SETTINGS_SCHEMA_VERSION) は
      *   安全に既定値（SYSTEM + 既定アクセント）へフォールバックする。
+     * - TypeScript (settings.ts) および index.html のスキーマ判定と整合させる（v1 は既定外観、v2 のみ抽出）。
      * - Android フレームワーク非依存の純粋パーサのため JVM 単体テストでもそのまま検証可能。
      */
     fun parseNativeAppearanceFromSettingsJson(raw: String?): NativeAppearancePreference {
@@ -740,7 +885,22 @@ object SystemUiCore {
             return NativeAppearancePreference()
         }
         val root = MinimalJsonParser(raw).parseRootObject() ?: return NativeAppearancePreference()
-        val versionNum = root["schemaVersion"] as? Long ?: return NativeAppearancePreference()
+        val versionNum = when (val rawVersion = root["schemaVersion"]) {
+            is Long -> rawVersion
+            is Double -> {
+                if (
+                    rawVersion.isFinite() &&
+                    rawVersion == kotlin.math.floor(rawVersion) &&
+                    rawVersion >= 1.0 &&
+                    rawVersion <= Int.MAX_VALUE.toDouble()
+                ) {
+                    rawVersion.toLong()
+                } else {
+                    return NativeAppearancePreference()
+                }
+            }
+            else -> return NativeAppearancePreference()
+        }
         if (versionNum < 1L || versionNum > CURRENT_SETTINGS_SCHEMA_VERSION.toLong()) {
             return NativeAppearancePreference()
         }
@@ -1038,10 +1198,11 @@ object SystemUiCore {
     }
 
     /**
-     * 前景色 (ARGB) を不透明背景色 (ARGB) へアルファ合成した不透明 ARGB を返す。
+     * 前景色 (ARGB) の RGB 成分を指定アルファ (0.0..1.0) で不透明背景色 (ARGB) へ合成した不透明 ARGB を返す。
+     * Web 側 appearance.ts の compositeRgbOver と同一の丸め規則を用いる。
      */
-    fun compositeOver(fgArgb: Int, bgArgb: Int): Int {
-        val alpha = ((fgArgb ushr 24) and 0xFF) / 255.0
+    fun compositeOverAlpha(fgArgb: Int, alpha: Double, bgArgb: Int): Int {
+        val a = alpha.coerceIn(0.0, 1.0)
         val fgR = (fgArgb ushr 16) and 0xFF
         val fgG = (fgArgb ushr 8) and 0xFF
         val fgB = fgArgb and 0xFF
@@ -1050,11 +1211,19 @@ object SystemUiCore {
         val bgG = (bgArgb ushr 8) and 0xFF
         val bgB = bgArgb and 0xFF
 
-        val outR = (fgR * alpha + bgR * (1.0 - alpha)).roundToInt().coerceIn(0, 255)
-        val outG = (fgG * alpha + bgG * (1.0 - alpha)).roundToInt().coerceIn(0, 255)
-        val outB = (fgB * alpha + bgB * (1.0 - alpha)).roundToInt().coerceIn(0, 255)
+        val outR = (fgR * a + bgR * (1.0 - a)).roundToInt().coerceIn(0, 255)
+        val outG = (fgG * a + bgG * (1.0 - a)).roundToInt().coerceIn(0, 255)
+        val outB = (fgB * a + bgB * (1.0 - a)).roundToInt().coerceIn(0, 255)
 
         return (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
+    }
+
+    /**
+     * 前景色 (ARGB) を不透明背景色 (ARGB) へアルファ合成した不透明 ARGB を返す。
+     */
+    fun compositeOver(fgArgb: Int, bgArgb: Int): Int {
+        val alpha = ((fgArgb ushr 24) and 0xFF) / 255.0
+        return compositeOverAlpha(fgArgb, alpha, bgArgb)
     }
 
     /**
@@ -1090,9 +1259,23 @@ object SystemUiCore {
     }
 
     private fun meetsAccentContrast(candidateArgb: Int, isDark: Boolean): Boolean {
-        val referenceBg = if (isDark) DARK_SURFACE_COLOR else LIGHT_BACKGROUND_COLOR
-        if (contrastRatio(candidateArgb, referenceBg) < MIN_ACCENT_CONTRAST_RATIO) {
-            return false
+        val textSurfaces = if (isDark) DARK_TEXT_SURFACES else LIGHT_TEXT_SURFACES
+        val nonTextSurfaces = if (isDark) DARK_NON_TEXT_SURFACES else LIGHT_NON_TEXT_SURFACES
+        val softAlpha = if (isDark) DARK_ACCENT_SOFT_ALPHA else LIGHT_ACCENT_SOFT_ALPHA
+
+        for (surface in textSurfaces) {
+            if (contrastRatio(candidateArgb, surface) < MIN_ACCENT_CONTRAST_RATIO) {
+                return false
+            }
+            val pressedSurface = compositeOverAlpha(candidateArgb, softAlpha, surface)
+            if (contrastRatio(candidateArgb, pressedSurface) < MIN_ACCENT_CONTRAST_RATIO) {
+                return false
+            }
+        }
+        for (surface in nonTextSurfaces) {
+            if (contrastRatio(candidateArgb, surface) < MIN_NON_TEXT_CONTRAST_RATIO) {
+                return false
+            }
         }
         val onAccent = chooseOnAccentColor(candidateArgb)
         return contrastRatio(onAccent, candidateArgb) >= MIN_ACCENT_CONTRAST_RATIO

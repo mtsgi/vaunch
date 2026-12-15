@@ -54,9 +54,9 @@ Vaunch は Vue 3.6 Pure Vapor + Pure CSS + Capacitor（Android）で構成した
    - `InsetsInjectionCoordinator` が `(webViewGen, pageGen, attemptId)` で注入を追跡するため、同一 Insets 値でも新ページ・WebView 復旧時は必ず再注入し、DOM 準備前（`"no_dom"`）や有効な WebView での一時的な `evaluateJavascript` 例外時は `inFlight` を解除して限定リトライ（破棄済み WebView への再試行は抑止）、古い非同期コールバックは破棄します。OS の `Type.systemGestures()` / `systemBars()` / `displayCutout()` 由来の動的端除外インセット（`--vaunch-gesture-*`）を `HomeScreen` へ連携し、`setSystemGestureExclusionRects` を使わずに OS 端ジェスチャーを尊重します。
    - ネイティブフォールバック UI も保存済みテーマ（システム連動／ライト／ダーク）および補正済みアクセントカラーと `onConfigurationChanged`・Edge-to-Edge Insets・最大カード幅（560dp）へ追従します。壁紙透過モードは `#10`、ジェスチャー割当・通知パネル連携は `#13` の責務とし、`SystemUiAppearanceSpec` / `SystemUiController.setSurfaceOverrides` / `getEdgeInsets` を拡張境界として維持しています。
 6. **外観カスタマイズ・コントラスト自動補正・非再生成テーマ同期（#9）**
-   - テーマ切替には `AppCompatDelegate.setDefaultNightMode` や `UiModeManager.setApplicationNightMode` を使用せず、`SystemUiController.setThemeMode`（`SYSTEM` / `LIGHT` / `DARK`）と CSS `data-theme` / カスタムプロパティ更新のみで即時反映することで、Activity・WebView・Vue の再生成とアプリ一覧再取得を完全に防いでいます。
-   - コールドスタート時は `MainActivity.onCreate()` / `load()` で `SettingsStore` 正本から保存済み外観設定を同期抽出し、ウィンドウ背景・WebView 背景・システムバー・フォールバック画面へ初回フレームから適用します。Web 側も `index.html` の極小同期スクリプトで `localStorage` ミラーから CSS 評価前に `data-theme` / `color-scheme` を確定させ、白／黒フラッシュを抑止します。なお Android の OS 仕様により、`Activity.onCreate()` より前に OS が描画するスプラッシュ画面（`windowSplashScreenBackground`）は OS テーマ連動となります。
-   - アクセントカラーはユーザーの指定色（`#RRGGBB`、既定 `#42B883`）を生値保存しつつ、Web（`src/launcher/appearance.ts`）および Android フォールバック UI（`SystemUiCore.resolveAccentPalette`）で同一の HSL 明度二分探索を行い、現在テーマに対して単一の `--accent` と `--accent-text` が常に WCAG 2.1 AA（4.5:1 以上）を満たすよう自動補正します。カラーピッカーはドラッグ中即時プレビューし確定時（`change`）のみ永続化、HEX 入力は有効 6 桁確定時のみ保存して不正値を保存しません。
+   - テーマ切替には `AppCompatDelegate.setDefaultNightMode` や `UiModeManager.setApplicationNightMode` を使用せず、`SystemUiController.setThemeMode`（`SYSTEM` / `LIGHT` / `DARK`）と CSS `data-theme` / カスタムプロパティ更新のみで即時反映することで、Activity・WebView・Vue の再生成とアプリ一覧再取得を完全に防いでいます。`applyNativeAppearance` は UI スレッド上での実適用完了後にのみ resolve し（Activity 利用不可時は `ACTIVITY_UNAVAILABLE` で reject）、JS 側の単一フライト制御（`nativeAppearanceSync.ts`）が成功後のみ同期済みキーを更新して高速切替・元に戻す操作・通常復帰時の再試行でも最新外観へ収束させます。
+   - コールドスタート時は `VaunchApplication.onCreate()` で `SharedPreferences` を事前ウォームアップし、`MainActivity.onCreate()` で `#2` のバックグラウンド先読みを先行開始した上で `SettingsStore` 正本から外観設定を同期抽出（`native.bootAppearance` で `readUs`/`parseUs`/`totalUs` を計測）します。抽出した正本外観をネイティブ起動背景・WebView 背景・システムバーへ適用すると同時に、`WebViewCompat.addDocumentStartJavaScript`（非対応 WebView は `onPageCommitVisible` フォールバック）経由で WebView へ連携するため、`localStorage` ミラーの欠損・破損・ズレ時でも初回描画テーマを一致させます。なお Android の OS 仕様により、`Activity.onCreate()` より前に OS が描画するスプラッシュ画面（`windowSplashScreenBackground`）のみ OS テーマ連動となり、それ以降の描画から保存済みテーマへ一致します。
+   - アクセントカラーはユーザーの指定色（`#RRGGBB`、既定 `#42B883`）を生値保存しつつ、Web（`src/launcher/appearance.ts`）および Android（`SystemUiCore.resolveAccentPalette`）で同一の HSL 明度二分探索を行い、通常背景・サーフェス背景・エラー/警告バナー背景および押下時の `--accent-soft` 合成背景とボタン文字（`--accent-text`）で 4.5:1 以上、非テキスト UI 識別（`--surface-hover` 等）で 3:1 以上を満たすよう自動補正します。カラーピッカーはドラッグ中即時プレビューし確定時（`change`）のみ永続化、HEX 入力は `maxlength` による暗黙の切り詰めを行わず 8 桁 HEX 等の不正値をエラー表示して保存しません。
 
 ## セットアップ
 
@@ -321,12 +321,11 @@ adb shell dumpsys window windows | grep -E "Window #|mAttrs|mFrame|insets"
 ### 確認済み（開発環境 / 自動チェック・単体テスト・APK/実ブラウザ統合検証）
 
 - `vp run check`（Vize Corsa 型チェック・Vize lint・Oxlint・Vize fmt・Oxfmt）
-- `vp test --run`（12 ファイル・122 テスト：検索順位・グループ分け・IME/Enter ガード・ナビゲーション/設定子画面/Back/HOME・ジェスチャーおよび動的 OS 端除外・`viewport.ts` の Native 優先 IME/残留余白防止/浮動 IME/ピンチズーム除外/検索状態維持・時計・キャッシュ/WebAPK 更新除外・同期・`AutoSyncRetryController`・Perf サニタイズ・共通設定スキーマ/移行/部分復旧/お気に入り操作・設定競合制御・`IconLoader`）
+- `vp test --run`（14 ファイル・146 テスト：検索順位・グループ分け・IME/Enter ガード・ナビゲーション/設定子画面/Back/HOME・ジェスチャーおよび動的 OS 端除外・`viewport.ts` の Native 優先 IME/残留余白防止/浮動 IME/ピンチズーム除外/検索状態維持・時計・キャッシュ/WebAPK 更新除外・同期・`AutoSyncRetryController`・Perf サニタイズ・共通設定スキーマ v1→v2 移行/部分復旧/お気に入り・外観操作・設定競合制御・`IconLoader`・`appearance.ts` の全サーフェス/押下合成コントラスト補正/TS↔Kotlin ゴールデン一致/8 桁 HEX 拒否/`index.html` ブートスクリプト検証・`nativeAppearanceSync.ts` の成功確定/高速切替収束/失敗復帰再試行/元に戻す整合）
 - `vp build`（Vue 3.6 Pure Vapor ローカルバンドル出力）
 - `npx cap sync android`（`SystemBars.insetsHandling: "disable"` を含む Android 同期）
-- `./gradlew testDebugUnitTest assembleDebug`（Android JUnit テスト全 53 件：`SystemUiCoreTest` 7 件の API 24〜36 バー配色/カットアウト/WCAG AA コントラスト/OS 事前リサイズ重複防止/浮動 IME/世代追跡 `InsetsInjectionCoordinator`・ログ無害化・クラッシュループ判定・HOME Intent 保留制御・夜間モード判定・`SettingsStore`・`PackageChangeCoreTest`・`IconCacheCoreTest`、および Debug APK 生成）
-- APK リソース統合検証（`aapt2 dump resources` により `app-debug.apk` 内の `bool/vaunch_light_system_bars`・`color/vaunch_background`・`color/vaunch_nav_bar_scrim` および `AppTheme.NoActionBar` / `AppTheme.NoActionBarLaunch` の v24〜v31 継承が `-night` シャドーイングなくコンパイル済みであることを確認）
-- 実 Chromium 統合検証（Playwright 上で `dist/` に対し、ライト/ダーク `--scrim` 配色、小数 CSS px 安全領域、横画面左カットアウト＋右 3 ボタンナビ、動的 OS 端ジェスチャー除外、ドック IME／浮動 IME／IME 終了後の残留余白ゼロ、検索欄クリア押下・Insets 更新時のフォーカス維持を確認）
+- `./gradlew testDebugUnitTest assembleDebug`（Android JUnit テスト全 63 件：`SystemUiCoreTest` 17 件の API 24〜36 バー配色/カットアウト/WCAG AA コントラスト/OS 事前リサイズ重複防止/浮動 IME/世代追跡 `InsetsInjectionCoordinator`・UI スレッド完了保証ディスパッチャ・ブートスクリプト/オリジン制限・全サーフェス/押下合成コントラスト＆TS ゴールデン一致・ログ無害化・クラッシュループ判定・HOME Intent 保留制御・夜間モード判定・`SettingsStore`・`PackageChangeCoreTest`・`IconCacheCoreTest`、および Debug APK 生成）
+- 本番ビルド（`dist/`）ブラウザモック統合検証（Web モードおよび Android ネイティブモックブリッジ双方で、テーマ切替・ホーム/一覧サイズ独立変更・アイコン形状・再読み込み復元・`maxlength` 非切り詰め 8 桁 HEX 拒否・貼り付け/Enter/適用/blur 確定・コントラスト自動補正案内・お気に入り保持 2 段階リセット・破損復旧・v3 未来バージョン保護・破損/ズレミラー時の起動テーマ整合・`applyNativeAppearance` 失敗後の通常復帰自動再試行・高速連続切替収束・保存失敗からの元に戻す・生メタデータ閲覧・アイコンキャッシュ統計を確認）
 
 ### 未検証（Android エミュレーター）
 
@@ -335,6 +334,7 @@ adb shell dumpsys window windows | grep -E "Window #|mAttrs|mFrame|insets"
 ### 未確認（Android 実機での検証待ち）
 
 - Pixel 10 Pro Fold / Pixel 6a 実機および API 24〜29・WebView < 140 等の実機検証項目:
+  - 外観カスタマイズ・テーマ設定（#9）の実機確認：OS テーマと異なる明示ライト／ダーク設定でのコールドスタート時挙動（`onCreate()` 前の OS スプラッシュ仕様制約 vs `onCreate()` 以降の起動背景・WebView 背景・システムバー・`DOCUMENT_START_SCRIPT` 初回描画の一致）、`native.bootAppearance` の実測 `readUs`/`parseUs`/`totalUs` と `#2` 先読みの非退行、テーマ切替時の非再生成、`AdaptiveIconDrawable` マスク形状（`system`/`rounded`/`circle`）の実機描画、ネイティブフォールバック画面のテーマ・補正アクセント適用、大画面・最大フォントサイズ・TalkBack での操作性
   - ライト／ダーク起動時のスプラッシュ〜WebView 点滅防止、全画面および操作シート表示時の実システムバー視認性、横画面カットアウト・3 ボタン／ジェスチャーナビ・Gboard ドック／フローティング IME・予測型 Back・OS 端スワイプ・折りたたみ開閉・表示/フォントサイズ変更・フォールバック画面テーマ追従・WebView 復旧後の Insets 同期（#6）
   - 通常アプリおよび Chrome WebAPK の実機インストール／更新／削除／無効化・有効化・一時停止における `LauncherApps.Callback` 自動検知と画面反映（グループ分け・検索順位・アイコン・WebAPK 概要・生メタデータ自動再取得・操作シート/詳細の自動閉じ・お気に入り利用不可と再インストール復活）
   - Play ストア連続更新やバックグラウンド変更後の HOME 復帰時 1 回同期、および変更なし通常 HOME 復帰 10 回で `getApps` / 自動同期回数が増えないことの実測確認

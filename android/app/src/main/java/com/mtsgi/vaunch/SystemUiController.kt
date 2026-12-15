@@ -255,11 +255,15 @@ class SystemUiController(
      * 外観設定 (#9) による明示テーマモード（SYSTEM / LIGHT / DARK）を即時適用する。
      * Activity や WebView を再生成せず、ウィンドウ背景・WebView 背景・システムバーのみ更新する。
      */
-    fun setThemeMode(mode: SystemUiThemeMode) {
-        if (this.themeMode == mode) {
+    fun setThemeMode(mode: SystemUiThemeMode, forceSync: Boolean = false) {
+        if (isDisposed) {
             return
         }
+        val changed = this.themeMode != mode
         this.themeMode = mode
+        if (!changed && !forceSync) {
+            return
+        }
         val config = lastConfig ?: activity?.resources?.configuration ?: return
         applyAppearance(config, force = true)
     }

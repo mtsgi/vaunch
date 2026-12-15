@@ -690,6 +690,80 @@ class SystemUiCoreTest {
     }
 
     @Test
+    fun dispatchNativeAppearanceApply_resolvesOnlyAfterMainThreadCompletionAndRejectsWhenUnavailableOrFailed() {
+        // 1. Off-main-thread: must NOT resolve until queued UI task executes applyOnMainThread
+        val events = mutableListOf<String>()
+        var queuedTask: Runnable? = null
+        dispatchNativeAppearanceApply(
+            isActivityAvailable = { true },
+            isOnMainThread = { false },
+            postToMainThread = { task ->
+                events.add("posted")
+                queuedTask = task
+            },
+            applyOnMainThread = { events.add("applied") },
+            onResolve = { events.add("resolved") },
+            onReject = { _, code, _ -> events.add("rejected:$code") },
+        )
+        assertEquals(listOf("posted"), events)
+        assertNotNull(queuedTask)
+        queuedTask!!.run()
+        assertEquals(listOf("posted", "applied", "resolved"), events)
+
+        // 2. Activity unavailable before dispatch -> rejects immediately without posting
+        val unavailableEvents = mutableListOf<String>()
+        dispatchNativeAppearanceApply(
+            isActivityAvailable = { false },
+            isOnMainThread = { false },
+            postToMainThread = { unavailableEvents.add("posted") },
+            applyOnMainThread = { unavailableEvents.add("applied") },
+            onResolve = { unavailableEvents.add("resolved") },
+            onReject = { _, code, _ -> unavailableEvents.add("rejected:$code") },
+        )
+        assertEquals(listOf("rejected:ACTIVITY_UNAVAILABLE"), unavailableEvents)
+
+        // 3. Activity becomes finishing/destroyed while queued on main thread -> rejects without apply/resolve
+        var available = true
+        var pendingTask: Runnable? = null
+        val raceEvents = mutableListOf<String>()
+        dispatchNativeAppearanceApply(
+            isActivityAvailable = { available },
+            isOnMainThread = { false },
+            postToMainThread = { pendingTask = it },
+            applyOnMainThread = { raceEvents.add("applied") },
+            onResolve = { raceEvents.add("resolved") },
+            onReject = { _, code, _ -> raceEvents.add("rejected:$code") },
+        )
+        available = false
+        pendingTask!!.run()
+        assertEquals(listOf("rejected:ACTIVITY_UNAVAILABLE"), raceEvents)
+
+        // 4. applyOnMainThread throws -> rejects APPEARANCE_APPLY_FAILED without resolving
+        val errorEvents = mutableListOf<String>()
+        dispatchNativeAppearanceApply(
+            isActivityAvailable = { true },
+            isOnMainThread = { true },
+            postToMainThread = { errorEvents.add("posted") },
+            applyOnMainThread = { throw IllegalStateException("window detached") },
+            onResolve = { errorEvents.add("resolved") },
+            onReject = { _, code, _ -> errorEvents.add("rejected:$code") },
+        )
+        assertEquals(listOf("rejected:APPEARANCE_APPLY_FAILED"), errorEvents)
+
+        // 5. Already on main thread -> applies synchronously then resolves
+        val mainEvents = mutableListOf<String>()
+        dispatchNativeAppearanceApply(
+            isActivityAvailable = { true },
+            isOnMainThread = { true },
+            postToMainThread = { mainEvents.add("posted") },
+            applyOnMainThread = { mainEvents.add("applied") },
+            onResolve = { mainEvents.add("resolved") },
+            onReject = { _, code, _ -> mainEvents.add("rejected:$code") },
+        )
+        assertEquals(listOf("applied", "resolved"), mainEvents)
+    }
+
+    @Test
     fun parseNativeAppearanceFromSettingsJson_handlesV1V2CorruptNestedStringsAndFutureVersions() {
         // Null / blank / corrupt JSON -> safe defaults
         assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson(null))
@@ -697,8 +771,8 @@ class SystemUiCoreTest {
         assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson("{corrupt"))
         assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson("[]"))
 
-        // v1 settings (even if an app label contains tricky JSON-like text) -> SYSTEM default
-        val v1Raw = """{"schemaVersion":1,"home":{"favorites":[{"componentName":"a/.B","label":"\"theme\":\"dark\""}],"favoritesAlign":"bottom"}}"""
+        // v1 settings (even with tricky label or bogus appearance object) -> SYSTEM default
+        val v1Raw = """{"schemaVersion":1,"home":{"favorites":[{"componentName":"a/.B","label":"\"theme\":\"dark\""}],"favoritesAlign":"bottom"},"appearance":{"theme":"dark","accentColor":"#3B82F6"}}"""
         assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson(v1Raw))
 
         // Valid v2 settings -> extracts explicit theme and accentColor
@@ -706,6 +780,14 @@ class SystemUiCoreTest {
         assertEquals(
             NativeAppearancePreference(themeMode = SystemUiThemeMode.DARK, accentColorRgb = 0x3B82F6),
             SystemUiCore.parseNativeAppearanceFromSettingsJson(v2Raw),
+        )
+
+        // Strict theme matching matches TypeScript settings.ts & index.html (uppercase / whitespace rejected)
+        assertNull(SystemUiThemeMode.fromIdOrNull("DARK"))
+        assertNull(SystemUiThemeMode.fromIdOrNull(" dark "))
+        assertEquals(
+            NativeAppearancePreference(themeMode = SystemUiThemeMode.SYSTEM, accentColorRgb = null),
+            SystemUiCore.parseNativeAppearanceFromSettingsJson("""{"schemaVersion":2,"appearance":{"theme":"DARK","accentColor":"#42B883FF"}}"""),
         )
 
         // v2 with invalid theme/accent -> safely falls back field-by-field
@@ -731,7 +813,41 @@ class SystemUiCoreTest {
     }
 
     @Test
-    fun resolveAccentPalette_andPaletteFor_meetWcagAaAcrossExtremeColors() {
+    fun buildDocumentStartBootScriptsAndOriginRules_restrictToAppOriginsAndEmitValidPayload() {
+        val defaultRules = SystemUiCore.buildDocumentStartOriginRules(null)
+        assertEquals(setOf("https://localhost", "http://localhost"), defaultRules)
+
+        val customRules = SystemUiCore.buildDocumentStartOriginRules("https://app.local:8443/index.html")
+        assertTrue(customRules.contains("https://localhost"))
+        assertTrue(customRules.contains("http://localhost"))
+        assertTrue(customRules.contains("https://app.local:8443"))
+        assertFalse(customRules.contains("*"))
+
+        val scriptDark = SystemUiCore.buildDocumentStartAppearanceScript(
+            NativeAppearancePreference(SystemUiThemeMode.DARK, 0x3B82F6),
+        )
+        assertEquals(
+            """window.__VAUNCH_NATIVE_BOOT_APPEARANCE__={theme:"dark",accentColor:"#3B82F6"};""",
+            scriptDark,
+        )
+
+        val scriptSystem = SystemUiCore.buildDocumentStartAppearanceScript(NativeAppearancePreference())
+        assertEquals(
+            """window.__VAUNCH_NATIVE_BOOT_APPEARANCE__={theme:"system",accentColor:null};""",
+            scriptSystem,
+        )
+
+        val legacyScript = SystemUiCore.buildLegacyBootAppearanceScript(
+            NativeAppearancePreference(SystemUiThemeMode.LIGHT, 0x42B883),
+        )
+        assertTrue(legacyScript.contains("window.__VAUNCH_NATIVE_BOOT_APPEARANCE__"))
+        assertTrue(legacyScript.contains("__VAUNCH_APPEARANCE_HYDRATED__"))
+        assertTrue(legacyScript.contains("""theme:"light""""))
+        assertTrue(legacyScript.contains("""accentColor:"#42B883""""))
+    }
+
+    @Test
+    fun resolveAccentPalette_andPaletteFor_meetWcagAaAcrossAllSurfacesPressedStatesAndExtremeColors() {
         val sampleColors = listOf(
             null,
             0x42B883,
@@ -742,48 +858,120 @@ class SystemUiCoreTest {
             0xE11D48,
             0xD97706,
             0x64748B,
+            // White & black
             0xFFFFFF,
             0x000000,
-            0xFFFF00,
+            // Midtones
+            0x808080,
+            0x777777,
+            0x999999,
+            0x6B7280,
+            0xA1A1AA,
+            // High-saturation colors
+            0xFF0000,
             0x00FF00,
             0x0000FF,
-            0x808080,
+            0xFFFF00,
+            0x00FFFF,
+            0xFF00FF,
+            0xFF6B00,
+            0xA3E635,
+            0xEC4899,
             0x1E3A8A,
+        )
+
+        val lightTextSurfaces = intArrayOf(
+            SystemUiCore.LIGHT_BACKGROUND_COLOR,
+            SystemUiCore.LIGHT_SURFACE_COLOR,
+            SystemUiCore.LIGHT_ERROR_SURFACE_COLOR,
+            SystemUiCore.LIGHT_WARNING_SURFACE_COLOR,
+        )
+        val darkTextSurfaces = intArrayOf(
+            SystemUiCore.DARK_BACKGROUND_COLOR,
+            SystemUiCore.DARK_SURFACE_COLOR,
+            SystemUiCore.DARK_ERROR_SURFACE_COLOR,
+            SystemUiCore.DARK_WARNING_SURFACE_COLOR,
         )
 
         for (rgb in sampleColors) {
             val lightPalette = SystemUiCore.paletteFor(isDark = false, accentColorRgb = rgb)
+            for (surface in lightTextSurfaces) {
+                assertTrue(
+                    "Light text surface contrast failed for ${rgb?.toString(16)}",
+                    SystemUiCore.contrastRatio(lightPalette.accentColor, surface) >= SystemUiCore.MIN_ACCENT_CONTRAST_RATIO,
+                )
+                val pressed = SystemUiCore.compositeOverAlpha(
+                    lightPalette.accentColor,
+                    SystemUiCore.LIGHT_ACCENT_SOFT_ALPHA,
+                    surface,
+                )
+                assertTrue(
+                    "Light pressed composite contrast failed for ${rgb?.toString(16)}",
+                    SystemUiCore.contrastRatio(lightPalette.accentColor, pressed) >= SystemUiCore.MIN_ACCENT_CONTRAST_RATIO,
+                )
+            }
             assertTrue(
-                "Light bg contrast failed for ${rgb?.toString(16)}",
-                SystemUiCore.contrastRatio(lightPalette.accentColor, lightPalette.backgroundColor) >= 4.5,
-            )
-            assertTrue(
-                "Light surface contrast failed for ${rgb?.toString(16)}",
-                SystemUiCore.contrastRatio(lightPalette.accentColor, lightPalette.surfaceColor) >= 3.0,
+                "Light hover non-text UI contrast failed for ${rgb?.toString(16)}",
+                SystemUiCore.contrastRatio(lightPalette.accentColor, SystemUiCore.LIGHT_SURFACE_HOVER_COLOR) >= SystemUiCore.MIN_NON_TEXT_CONTRAST_RATIO,
             )
             assertTrue(
                 "Light button text contrast failed for ${rgb?.toString(16)}",
-                SystemUiCore.contrastRatio(lightPalette.accentTextColor, lightPalette.accentColor) >= 4.5,
+                SystemUiCore.contrastRatio(lightPalette.accentTextColor, lightPalette.accentColor) >= SystemUiCore.MIN_ACCENT_CONTRAST_RATIO,
             )
 
             val darkPalette = SystemUiCore.paletteFor(isDark = true, accentColorRgb = rgb)
+            for (surface in darkTextSurfaces) {
+                assertTrue(
+                    "Dark text surface contrast failed for ${rgb?.toString(16)}",
+                    SystemUiCore.contrastRatio(darkPalette.accentColor, surface) >= SystemUiCore.MIN_ACCENT_CONTRAST_RATIO,
+                )
+                val pressed = SystemUiCore.compositeOverAlpha(
+                    darkPalette.accentColor,
+                    SystemUiCore.DARK_ACCENT_SOFT_ALPHA,
+                    surface,
+                )
+                assertTrue(
+                    "Dark pressed composite contrast failed for ${rgb?.toString(16)}",
+                    SystemUiCore.contrastRatio(darkPalette.accentColor, pressed) >= SystemUiCore.MIN_ACCENT_CONTRAST_RATIO,
+                )
+            }
             assertTrue(
-                "Dark bg contrast failed for ${rgb?.toString(16)}",
-                SystemUiCore.contrastRatio(darkPalette.accentColor, darkPalette.backgroundColor) >= 4.5,
-            )
-            assertTrue(
-                "Dark surface contrast failed for ${rgb?.toString(16)}",
-                SystemUiCore.contrastRatio(darkPalette.accentColor, darkPalette.surfaceColor) >= 4.5,
+                "Dark hover non-text UI contrast failed for ${rgb?.toString(16)}",
+                SystemUiCore.contrastRatio(darkPalette.accentColor, SystemUiCore.DARK_SURFACE_HOVER_COLOR) >= SystemUiCore.MIN_NON_TEXT_CONTRAST_RATIO,
             )
             assertTrue(
                 "Dark button text contrast failed for ${rgb?.toString(16)}",
-                SystemUiCore.contrastRatio(darkPalette.accentTextColor, darkPalette.accentColor) >= 4.5,
+                SystemUiCore.contrastRatio(darkPalette.accentTextColor, darkPalette.accentColor) >= SystemUiCore.MIN_ACCENT_CONTRAST_RATIO,
             )
         }
+    }
 
-        // Default #42B883 stays unchanged in dark mode (already >= 6.5:1 on dark surface)
-        val defaultDark = SystemUiCore.paletteFor(isDark = true, accentColorRgb = 0x42B883)
-        assertEquals(0xFF42B883.toInt(), defaultDark.accentColor)
-        assertEquals(SystemUiCore.DARK_BACKGROUND_COLOR, defaultDark.accentTextColor)
+    @Test
+    fun resolveAccentPalette_matchesTypeScriptGoldenTable() {
+        // Must stay strictly identical to src/launcher/appearance.test.ts golden table
+        val golden = listOf(
+            Triple(0x42B883, "#276D4E", "#42B883"),
+            Triple(0x0D9488, "#0A6C64", "#10B3A4"),
+            Triple(0x3B82F6, "#0A57D6", "#6EA3F8"),
+            Triple(0x6366F1, "#4346EE", "#999AF6"),
+            Triple(0x8B5CF6, "#6B2FF4", "#B192F9"),
+            Triple(0xE11D48, "#BA183C", "#EF839A"),
+            Triple(0xD97706, "#925004", "#F58707"),
+            Triple(0x64748B, "#556276", "#9AA5B6"),
+            Triple(0xFFFFFF, "#616161", "#FFFFFF"),
+            Triple(0x000000, "#000000", "#A4A4A4"),
+            Triple(0x808080, "#616161", "#A4A4A4"),
+            Triple(0xFF0000, "#BF0000", "#FF7A7A"),
+            Triple(0x00FF00, "#007000", "#00FF00"),
+            Triple(0x0000FF, "#0000FF", "#9999FF"),
+            Triple(0xFFFF00, "#646400", "#FFFF00"),
+        )
+
+        for ((sourceRgb, expectedLight, expectedDark) in golden) {
+            val (lightArgb, _) = SystemUiCore.resolveAccentPalette(sourceRgb, isDark = false)
+            val (darkArgb, _) = SystemUiCore.resolveAccentPalette(sourceRgb, isDark = true)
+            assertEquals("Light mismatch for ${SystemUiCore.formatHexColorRgb(sourceRgb)}", expectedLight, SystemUiCore.formatHexColorRgb(lightArgb))
+            assertEquals("Dark mismatch for ${SystemUiCore.formatHexColorRgb(sourceRgb)}", expectedDark, SystemUiCore.formatHexColorRgb(darkArgb))
+        }
     }
 }

@@ -8,6 +8,7 @@ import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
@@ -746,14 +747,30 @@ class LauncherPlugin : Plugin() {
         }
 
         val hostActivity = activity as? MainActivity
-        if (hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed) {
-            hostActivity.runOnUiThread {
-                if (!hostActivity.isFinishing && !hostActivity.isDestroyed) {
-                    hostActivity.applyAppearancePreference(themeMode, accentRgb)
-                }
-            }
-        }
-        call.resolve()
+        dispatchNativeAppearanceApply(
+            isActivityAvailable = {
+                hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed
+            },
+            isOnMainThread = { Looper.myLooper() == Looper.getMainLooper() },
+            postToMainThread = { task -> hostActivity!!.runOnUiThread(task) },
+            applyOnMainThread = {
+                hostActivity!!.applyAppearancePreference(themeMode, accentRgb)
+            },
+            onResolve = {
+                call.resolve()
+            },
+            onReject = { message, code, error ->
+                PerfTracker.log(
+                    "native.applyAppearanceFailed",
+                    fields = arrayOf(
+                        "code" to code,
+                        "themeMode" to themeMode.id,
+                        "error" to (error?.javaClass?.simpleName ?: "unavailable"),
+                    ),
+                )
+                call.reject(message, code)
+            },
+        )
     }
 
     @PluginMethod

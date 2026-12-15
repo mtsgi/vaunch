@@ -7,33 +7,58 @@
     <title>Vaunch</title>
     <script>
       (function () {
+        function applyBootTheme(theme) {
+          if (theme !== "light" && theme !== "dark") {
+            return;
+          }
+          var root = document.documentElement;
+          root.dataset.theme = theme;
+          root.style.colorScheme = theme;
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) {
+            meta.setAttribute("content", theme);
+          }
+        }
+
         try {
+          // 1. Android ネイティブ側 (WebViewCompat DOCUMENT_START_SCRIPT) が正本 SharedPreferences から
+          //    注入した初期外観を最優先する（localStorage ミラーの欠損・破損・ズレ時も初回描画を一致させる）
+          var nativeBoot = window.__VAUNCH_NATIVE_BOOT_APPEARANCE__;
+          if (nativeBoot && typeof nativeBoot === "object" && !Array.isArray(nativeBoot)) {
+            if (
+              nativeBoot.theme === "system" ||
+              nativeBoot.theme === "light" ||
+              nativeBoot.theme === "dark"
+            ) {
+              applyBootTheme(nativeBoot.theme);
+              return;
+            }
+          }
+
+          // 2. Web 環境または DOCUMENT_START_SCRIPT 非対応 WebView では localStorage から同期復元する
+          //    （settings.ts / SystemUiCore.kt と同一のスキーマ判定: 厳密な整数 schemaVersion === 2 のみ採用）
+          var mirrorRaw = window.localStorage.getItem("vaunch.settings.mirror.v1");
           var raw =
-            window.localStorage.getItem("vaunch.settings.mirror.v1") ||
-            window.localStorage.getItem("vaunch.settings.v1");
-          if (!raw) {
+            mirrorRaw !== null ? mirrorRaw : window.localStorage.getItem("vaunch.settings.v1");
+          if (!raw || !raw.trim()) {
             return;
           }
           var parsed = JSON.parse(raw);
           if (
             !parsed ||
             typeof parsed !== "object" ||
+            Array.isArray(parsed) ||
             typeof parsed.schemaVersion !== "number" ||
-            parsed.schemaVersion < 1 ||
-            parsed.schemaVersion > 2
+            !Number.isInteger(parsed.schemaVersion) ||
+            parsed.schemaVersion !== 2
           ) {
             return;
           }
-          var theme = parsed.appearance && parsed.appearance.theme;
-          if (theme === "light" || theme === "dark") {
-            var root = document.documentElement;
-            root.dataset.theme = theme;
-            root.style.colorScheme = theme;
-            var meta = document.querySelector('meta[name="color-scheme"]');
-            if (meta) {
-              meta.setAttribute("content", theme);
-            }
+          var appearance = parsed.appearance;
+          if (!appearance || typeof appearance !== "object" || Array.isArray(appearance)) {
+            return;
           }
+          applyBootTheme(appearance.theme);
         } catch (_e) {
           // ストレージ参照不可・破損時はシステム連動へフォールバック
         }

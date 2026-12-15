@@ -6,6 +6,7 @@ import {
   DARK_ON_ACCENT_HEX,
   DARK_ON_ACCENT_RGB,
   hexToRgb,
+  isHexInputOverlong,
   LIGHT_ON_ACCENT_HEX,
   parseAccentColorInput,
   resolveThemeAccent,
@@ -139,6 +140,8 @@ watch(
   (isActive) => {
     if (!isActive) {
       clearDraftPreview();
+      hexDraft.value = appearance.accentColor;
+      hexError.value = null;
     }
   },
 );
@@ -197,6 +200,11 @@ function handlePickerChange(event: Event): void {
 function handleHexInput(event: Event): void {
   const target = event.target as HTMLInputElement;
   hexDraft.value = target.value;
+  if (isHexInputOverlong(target.value)) {
+    const check = parseAccentColorInput(target.value);
+    hexError.value = check.error;
+    return;
+  }
   if (hexError.value !== null) {
     const check = parseAccentColorInput(target.value);
     if (check.ok) {
@@ -214,10 +222,13 @@ function commitHexInput(): void {
     hexError.value = validation.error;
     return;
   }
+  const hadPreview = pickerPreviewHex.value !== null;
   clearDraftPreview();
   hexError.value = null;
   hexDraft.value = validation.normalizedHex;
-  emit("updateAccentColor", validation.normalizedHex);
+  if (validation.normalizedHex !== appearance.accentColor || hadPreview) {
+    emit("updateAccentColor", validation.normalizedHex);
+  }
 }
 
 function handleHexKeyDown(event: KeyboardEvent): void {
@@ -314,7 +325,7 @@ function handleRevertSettings(): void {
             <div class="settings-row-main">
               <span class="settings-row-title">配色モード</span>
               <span class="settings-row-desc">
-                システム連動時は Android のダークテーマ設定に追従します。ライト／ダークを明示指定しても、コールドスタート直後の OS スプラッシュ画面はシステム設定に連動する場合があります。
+                システム連動時は Android のダークテーマ設定に追従します。起動直前の OS スプラッシュ画面は OS 仕様上システム設定に従いますが、それ以降の起動背景・システムバー・画面描画は選択した配色モードで一致します。
               </span>
             </div>
             <div aria-label="配色モード" class="segmented-control" role="radiogroup">
@@ -505,7 +516,6 @@ function handleRevertSettings(): void {
                   class="hex-input mono"
                   :disabled="isWriteBlocked"
                   inputmode="text"
-                  maxlength="7"
                   placeholder="#42B883"
                   spellcheck="false"
                   :value="hexDraft"

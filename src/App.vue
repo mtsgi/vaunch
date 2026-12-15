@@ -13,6 +13,8 @@ import SettingsScreen from "./components/SettingsScreen.vue";
 import {
   applyAppearanceToCurrentDocument,
   getSystemDarkMediaQuery,
+  markAppearanceHydrated,
+  readNativeBootAppearance,
   resolveEffectiveDark,
 } from "./launcher/appearance";
 import { AutoSyncRetryController } from "./launcher/autoSync";
@@ -35,6 +37,7 @@ import {
   sortApps,
   type FormattedMetadataEntry,
 } from "./launcher/logic";
+import { createNativeAppearanceSyncController } from "./launcher/nativeAppearanceSync";
 import {
   applyExplicitHomeIntent,
   applyLaunchSuccessReset,
@@ -60,6 +63,7 @@ import { emitPerf, nextVueMountId, scheduleAfterPaint } from "./launcher/perf";
 import {
   addFavorite,
   createFavoriteEntryFromApp,
+  DEFAULT_ACCENT_COLOR,
   isFavoriteComponent,
   moveFavoriteByComponent,
   removeFavorite,
@@ -186,7 +190,32 @@ const settingsSnapshot = ref<SettingsPersistenceSnapshot>(settingsController.get
 const systemDarkMediaQuery = getSystemDarkMediaQuery();
 const systemIsDark = ref<boolean>(systemDarkMediaQuery?.matches ?? false);
 const previewAccentColor = ref<string | null>(null);
-let lastSyncedNativeAppearanceKey = "";
+const initialNativeBootAppearance = readNativeBootAppearance();
+
+const nativeAppearanceSync = createNativeAppearanceSyncController({
+  apply: ({ theme, accentColor }) => Launcher.applyNativeAppearance({ theme, accentColor }),
+  onError: (error, target) => {
+    const code = getSafeErrorLogCode(error);
+    console.warn(`[Vaunch] applyNativeAppearance failed code=${code}`);
+    emitPerf(
+      "appearance.nativeSyncFailed",
+      {
+        code,
+        theme: target.theme,
+      },
+      vueMountId,
+    );
+  },
+  onRecovered: (target) => {
+    emitPerf(
+      "appearance.nativeSyncRecovered",
+      {
+        theme: target.theme,
+      },
+      vueMountId,
+    );
+  },
+});
 
 const iconLoader = new IconLoader({
   fetchBatch: (options) => Launcher.getAppIcons(options),
@@ -282,15 +311,31 @@ const favoritesAlign = computed<FavoritesAlign>(
   () => settingsSnapshot.value.settings.home.favoritesAlign,
 );
 
-const appearanceSettings = computed<AppearanceSettingsV2>(
-  () => settingsSnapshot.value.settings.appearance,
-);
+const appearanceSettings = computed<AppearanceSettingsV2>(() => {
+  const snapshot = settingsSnapshot.value;
+  const base = snapshot.settings.appearance;
+  // 初期正本読込完了前（hydrationPhase="pending" かつ早期操作なし）は、
+  // ネイティブが SharedPreferences 正本から直接注入したテーマ・アクセントを優先し、
+  // localStorage ミラーの欠損・破損・ズレによる初回描画のちらつきを防ぐ
+  if (
+    snapshot.hydrationPhase === "pending" &&
+    snapshot.pendingEarlyOpCount === 0 &&
+    initialNativeBootAppearance !== null
+  ) {
+    return {
+      ...base,
+      theme: initialNativeBootAppearance.theme,
+      accentColor: initialNativeBootAppearance.accentColor ?? DEFAULT_ACCENT_COLOR,
+    };
+  }
+  return base;
+});
 
 const effectiveDark = computed<boolean>(() =>
   resolveEffectiveDark(appearanceSettings.value.theme, systemIsDark.value),
 );
 
-// 初回ペイント前にミラー／既定設定のテーマ・サイズ・補正アクセントを同期適用する
+// 初回ペイント前にネイティブ初期外観／ミラー／既定設定のテーマ・サイズ・補正アクセントを同期適用する
 applyAppearanceToCurrentDocument(appearanceSettings.value, systemIsDark.value);
 
 const resolvedFavoriteItems = computed<ResolvedFavoriteItem[]>(() =>
@@ -1358,25 +1403,22 @@ function handleCloseSettingsSubpage(): void {
   nav.value = closeSettingsSubpageState(nav.value);
 }
 
-function syncNativeAppearanceIfNeeded(): void {
-  if (!androidPlatform || isUnmounted) {
-    return;
-  }
+function syncNativeAppearanceIfNeeded(retryOnSameTarget = false): void {
+  const snapshot = settingsSnapshot.value;
   // 初期正本読込完了前（hydrationPhase="pending" かつ早期操作なし）は、
   // MainActivity.onCreate() が正本から直接復元したテーマを古いミラーで上書きしない
-  const snapshot = settingsSnapshot.value;
   if (snapshot.hydrationPhase === "pending" && snapshot.pendingEarlyOpCount === 0) {
     return;
   }
-  const { theme, accentColor } = snapshot.settings.appearance;
-  const key = `${theme}|${accentColor}`;
-  if (key === lastSyncedNativeAppearanceKey) {
+  markAppearanceHydrated();
+  if (!androidPlatform || isUnmounted) {
     return;
   }
-  lastSyncedNativeAppearanceKey = key;
-  void Launcher.applyNativeAppearance({ theme, accentColor }).catch((error) => {
-    console.warn(`[Vaunch] applyNativeAppearance failed code=${getSafeErrorLogCode(error)}`);
-  });
+  const { theme, accentColor } = snapshot.settings.appearance;
+  void nativeAppearanceSync.requestSync({ theme, accentColor });
+  if (retryOnSameTarget) {
+    void nativeAppearanceSync.retryIfNeeded();
+  }
 }
 
 watch(
@@ -1388,8 +1430,6 @@ watch(
     appearanceSettings.value.accentColor,
     systemIsDark.value,
     previewAccentColor.value,
-    settingsSnapshot.value.hydrationPhase,
-    settingsSnapshot.value.pendingEarlyOpCount,
   ],
   () => {
     applyAppearanceToCurrentDocument(
@@ -1397,7 +1437,19 @@ watch(
       systemIsDark.value,
       previewAccentColor.value,
     );
-    syncNativeAppearanceIfNeeded();
+  },
+);
+
+watch(
+  () => [
+    settingsSnapshot.value.settings.appearance.theme,
+    settingsSnapshot.value.settings.appearance.accentColor,
+    settingsSnapshot.value.hydrationPhase,
+    settingsSnapshot.value.pendingEarlyOpCount,
+  ],
+  (_next, prev) => {
+    const phaseChanged = prev !== undefined && prev[2] !== settingsSnapshot.value.hydrationPhase;
+    syncNativeAppearanceIfNeeded(phaseChanged);
   },
 );
 
@@ -1551,11 +1603,18 @@ function handleRetrySettingsLoad(): void {
 
 function handleRetrySettingsSave(): void {
   void settingsController.retrySave();
+  if (androidPlatform && !isUnmounted) {
+    void nativeAppearanceSync.retryIfNeeded();
+  }
 }
 
 function handleRevertSettings(): void {
   previewAccentColor.value = null;
-  void settingsController.revertToPersisted();
+  void settingsController.revertToPersisted().then(() => {
+    if (androidPlatform && !isUnmounted) {
+      syncNativeAppearanceIfNeeded(true);
+    }
+  });
 }
 
 function handleResetUnsupportedSettings(): void {
@@ -1656,6 +1715,9 @@ let appsChangedListener: PluginListenerHandle | null = null;
 
 function handleNormalReturn(source: "appStateChange" | "visibilitychange"): void {
   syncClockNow();
+  if (androidPlatform && !isUnmounted) {
+    void nativeAppearanceSync.retryIfNeeded();
+  }
   const recovery = autoSyncController.onForegroundReturn();
   autoSyncHasPendingError.value = autoSyncController.hasPendingError();
   if (recovery.shouldRecover) {
@@ -1869,6 +1931,7 @@ onUnmounted(() => {
   isUnmounted = true;
   iconLoader.dispose();
   settingsController.dispose();
+  nativeAppearanceSync.dispose();
   autoSyncController.dispose();
   stopClockTimer();
   stopViewportRecheckTimer();
