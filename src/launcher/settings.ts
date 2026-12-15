@@ -1,9 +1,14 @@
-import type { LauncherApp } from "../plugins/launcher";
+import type { IconMaskShape, LauncherApp } from "../plugins/launcher";
 
-export const SETTINGS_SCHEMA_VERSION = 1;
+export const SETTINGS_SCHEMA_VERSION = 2;
 export const SETTINGS_MIRROR_STORAGE_KEY = "vaunch.settings.mirror.v1";
 
 export type FavoritesAlign = "top" | "center" | "bottom";
+export type ThemePreference = "system" | "light" | "dark";
+export type ItemSizePreset = "small" | "medium" | "large";
+export type { IconMaskShape };
+
+export const DEFAULT_ACCENT_COLOR = "#42B883";
 
 export interface FavoriteEntry {
   /** Android ComponentName (flattenToString 形式)。一意識別子。 */
@@ -19,12 +24,27 @@ export interface HomeSettingsV1 {
   favoritesAlign: FavoritesAlign;
 }
 
+export interface AppearanceSettingsV2 {
+  theme: ThemePreference;
+  homeItemSize: ItemSizePreset;
+  drawerItemSize: ItemSizePreset;
+  iconShape: IconMaskShape;
+  /** 正規化済み 6 桁 HEX（#RRGGBB・大文字）。描画時にテーマ別コントラスト補正を行う。 */
+  accentColor: string;
+}
+
 export interface VaunchSettingsV1 {
   schemaVersion: 1;
   home: HomeSettingsV1;
 }
 
-export type VaunchSettings = VaunchSettingsV1;
+export interface VaunchSettingsV2 {
+  schemaVersion: 2;
+  home: HomeSettingsV1;
+  appearance: AppearanceSettingsV2;
+}
+
+export type VaunchSettings = VaunchSettingsV2;
 
 export type SettingsParseStatus = "ok" | "empty" | "sanitized" | "corrupt" | "unsupported_version";
 
@@ -53,9 +73,37 @@ export interface ResolvedFavoriteItem {
 }
 
 const VALID_FAVORITES_ALIGNS = new Set<FavoritesAlign>(["top", "center", "bottom"]);
+const VALID_THEME_PREFERENCES = new Set<ThemePreference>(["system", "light", "dark"]);
+const VALID_ITEM_SIZE_PRESETS = new Set<ItemSizePreset>(["small", "medium", "large"]);
+const VALID_ICON_SHAPES = new Set<IconMaskShape>(["system", "rounded", "circle"]);
+const STRICT_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 永続化・内部表現向けの厳密な 6 桁 HEX（#RRGGBB）を検証・大文字正規化する。
+ */
+export function normalizeStoredHexColor(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!STRICT_HEX_COLOR_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed.toUpperCase();
+}
+
+export function createDefaultAppearanceSettings(): AppearanceSettingsV2 {
+  return {
+    theme: "system",
+    homeItemSize: "medium",
+    drawerItemSize: "medium",
+    iconShape: "system",
+    accentColor: DEFAULT_ACCENT_COLOR,
+  };
 }
 
 export function createDefaultSettings(): VaunchSettings {
@@ -65,6 +113,7 @@ export function createDefaultSettings(): VaunchSettings {
       favorites: [],
       favoritesAlign: "bottom",
     },
+    appearance: createDefaultAppearanceSettings(),
   };
 }
 
@@ -81,6 +130,16 @@ export function cloneFavoriteEntry(entry: FavoriteEntry): FavoriteEntry {
   return cloned;
 }
 
+export function cloneAppearanceSettings(appearance: AppearanceSettingsV2): AppearanceSettingsV2 {
+  return {
+    theme: appearance.theme,
+    homeItemSize: appearance.homeItemSize,
+    drawerItemSize: appearance.drawerItemSize,
+    iconShape: appearance.iconShape,
+    accentColor: appearance.accentColor,
+  };
+}
+
 export function cloneSettings(settings: VaunchSettings): VaunchSettings {
   return {
     schemaVersion: settings.schemaVersion,
@@ -88,7 +147,25 @@ export function cloneSettings(settings: VaunchSettings): VaunchSettings {
       favorites: settings.home.favorites.map(cloneFavoriteEntry),
       favoritesAlign: settings.home.favoritesAlign,
     },
+    appearance: cloneAppearanceSettings(settings.appearance),
   };
+}
+
+export function areAppearanceSettingsEquivalent(
+  a: AppearanceSettingsV2,
+  b: AppearanceSettingsV2,
+): boolean {
+  return (
+    a.theme === b.theme &&
+    a.homeItemSize === b.homeItemSize &&
+    a.drawerItemSize === b.drawerItemSize &&
+    a.iconShape === b.iconShape &&
+    a.accentColor === b.accentColor
+  );
+}
+
+export function isDefaultAppearanceSettings(appearance: AppearanceSettingsV2): boolean {
+  return areAppearanceSettingsEquivalent(appearance, createDefaultAppearanceSettings());
 }
 
 export function areSettingsEquivalent(a: VaunchSettings, b: VaunchSettings): boolean {
@@ -96,6 +173,9 @@ export function areSettingsEquivalent(a: VaunchSettings, b: VaunchSettings): boo
     return false;
   }
   if (a.home.favoritesAlign !== b.home.favoritesAlign) {
+    return false;
+  }
+  if (!areAppearanceSettingsEquivalent(a.appearance, b.appearance)) {
     return false;
   }
   const left = a.home.favorites;
@@ -127,7 +207,16 @@ function migrateRawObjectToCurrent(
   let current = rawObj;
   let version = sourceVersion;
   while (version < SETTINGS_SCHEMA_VERSION) {
-    // 現在は v1 のみ。v2 以降を追加する際はここで 1 段階ずつ移行する。
+    if (version === 1) {
+      // v1 -> v2: 外観設定セクションを初期値で補完し、既存の home 設定をそのまま引き継ぐ
+      current = {
+        ...current,
+        schemaVersion: 2,
+        appearance: createDefaultAppearanceSettings(),
+      };
+      version = 2;
+      continue;
+    }
     version += 1;
     current = {
       ...current,
@@ -250,6 +339,55 @@ export function parseAndMigrateSettings(raw: string | null): SettingsParseResult
     }
   }
 
+  const appearance: AppearanceSettingsV2 = createDefaultAppearanceSettings();
+  if (!isPlainObject(migrated.appearance)) {
+    sanitizedFields.add("appearance");
+  } else {
+    const rawAppearance = migrated.appearance;
+    if (
+      typeof rawAppearance.theme === "string" &&
+      VALID_THEME_PREFERENCES.has(rawAppearance.theme as ThemePreference)
+    ) {
+      appearance.theme = rawAppearance.theme as ThemePreference;
+    } else {
+      sanitizedFields.add("appearance.theme");
+    }
+
+    if (
+      typeof rawAppearance.homeItemSize === "string" &&
+      VALID_ITEM_SIZE_PRESETS.has(rawAppearance.homeItemSize as ItemSizePreset)
+    ) {
+      appearance.homeItemSize = rawAppearance.homeItemSize as ItemSizePreset;
+    } else {
+      sanitizedFields.add("appearance.homeItemSize");
+    }
+
+    if (
+      typeof rawAppearance.drawerItemSize === "string" &&
+      VALID_ITEM_SIZE_PRESETS.has(rawAppearance.drawerItemSize as ItemSizePreset)
+    ) {
+      appearance.drawerItemSize = rawAppearance.drawerItemSize as ItemSizePreset;
+    } else {
+      sanitizedFields.add("appearance.drawerItemSize");
+    }
+
+    if (
+      typeof rawAppearance.iconShape === "string" &&
+      VALID_ICON_SHAPES.has(rawAppearance.iconShape as IconMaskShape)
+    ) {
+      appearance.iconShape = rawAppearance.iconShape as IconMaskShape;
+    } else {
+      sanitizedFields.add("appearance.iconShape");
+    }
+
+    const normalizedAccent = normalizeStoredHexColor(rawAppearance.accentColor);
+    if (normalizedAccent !== null) {
+      appearance.accentColor = normalizedAccent;
+    } else {
+      sanitizedFields.add("appearance.accentColor");
+    }
+  }
+
   const fieldList = Array.from(sanitizedFields);
   return {
     status: fieldList.length > 0 ? "sanitized" : "ok",
@@ -259,6 +397,7 @@ export function parseAndMigrateSettings(raw: string | null): SettingsParseResult
         favorites,
         favoritesAlign,
       },
+      appearance,
     },
     detectedVersion: rawVersion,
     sanitizedFields: fieldList,
@@ -422,6 +561,91 @@ export function setFavoritesAlign(settings: VaunchSettings, align: FavoritesAlig
       ...settings.home,
       favoritesAlign: align,
     },
+  };
+}
+
+export function setThemePreference(
+  settings: VaunchSettings,
+  theme: ThemePreference,
+): VaunchSettings {
+  if (!VALID_THEME_PREFERENCES.has(theme) || settings.appearance.theme === theme) {
+    return settings;
+  }
+  return {
+    ...settings,
+    appearance: {
+      ...settings.appearance,
+      theme,
+    },
+  };
+}
+
+export function setHomeItemSize(settings: VaunchSettings, size: ItemSizePreset): VaunchSettings {
+  if (!VALID_ITEM_SIZE_PRESETS.has(size) || settings.appearance.homeItemSize === size) {
+    return settings;
+  }
+  return {
+    ...settings,
+    appearance: {
+      ...settings.appearance,
+      homeItemSize: size,
+    },
+  };
+}
+
+export function setDrawerItemSize(settings: VaunchSettings, size: ItemSizePreset): VaunchSettings {
+  if (!VALID_ITEM_SIZE_PRESETS.has(size) || settings.appearance.drawerItemSize === size) {
+    return settings;
+  }
+  return {
+    ...settings,
+    appearance: {
+      ...settings.appearance,
+      drawerItemSize: size,
+    },
+  };
+}
+
+export function setIconShape(settings: VaunchSettings, shape: IconMaskShape): VaunchSettings {
+  if (!VALID_ICON_SHAPES.has(shape) || settings.appearance.iconShape === shape) {
+    return settings;
+  }
+  return {
+    ...settings,
+    appearance: {
+      ...settings.appearance,
+      iconShape: shape,
+    },
+  };
+}
+
+/**
+ * 厳密な 6 桁 HEX（#RRGGBB）のみを受け付けて大文字正規化保存する。不正値は無操作とする。
+ */
+export function setAccentColor(settings: VaunchSettings, rawHex: string): VaunchSettings {
+  const normalized = normalizeStoredHexColor(rawHex);
+  if (normalized === null || settings.appearance.accentColor === normalized) {
+    return settings;
+  }
+  return {
+    ...settings,
+    appearance: {
+      ...settings.appearance,
+      accentColor: normalized,
+    },
+  };
+}
+
+/**
+ * お気に入り設定（home）を保持したまま、外観設定（appearance）のみを初期値へ戻す。
+ */
+export function resetAppearanceSettings(settings: VaunchSettings): VaunchSettings {
+  if (isDefaultAppearanceSettings(settings.appearance)) {
+    return settings;
+  }
+  return {
+    ...settings,
+    appearance: createDefaultAppearanceSettings(),
   };
 }
 

@@ -68,6 +68,7 @@ class SystemUiController(
     private var isInstalled: Boolean = false
     private var isDisposed: Boolean = false
 
+    private var themeMode: SystemUiThemeMode = SystemUiThemeMode.SYSTEM
     private var surfaceMode: SystemUiSurfaceMode = SystemUiSurfaceMode.SOLID
     private var lightStatusBarIconsOverride: Boolean? = null
     private var lightNavigationBarIconsOverride: Boolean? = null
@@ -251,6 +252,23 @@ class SystemUiController(
     }
 
     /**
+     * 外観設定 (#9) による明示テーマモード（SYSTEM / LIGHT / DARK）を即時適用する。
+     * Activity や WebView を再生成せず、ウィンドウ背景・WebView 背景・システムバーのみ更新する。
+     */
+    fun setThemeMode(mode: SystemUiThemeMode, forceSync: Boolean = false) {
+        if (isDisposed) {
+            return
+        }
+        val changed = this.themeMode != mode
+        this.themeMode = mode
+        if (!changed && !forceSync) {
+            return
+        }
+        val config = lastConfig ?: activity?.resources?.configuration ?: return
+        applyAppearance(config, force = true)
+    }
+
+    /**
      * 後続 Issue (#9 テーマ明示指定 / #10 壁紙モード / オーバーレイ個別バー制御) 向けの拡張ポイント。
      */
     fun setSurfaceOverrides(
@@ -290,7 +308,8 @@ class SystemUiController(
     }
 
     private fun resolveAppearanceFor(config: Configuration): ResolvedSystemUiAppearance {
-        val isDark = PerfDiagnostics.isNightModeUiMode(config.uiMode)
+        val systemIsDark = PerfDiagnostics.isNightModeUiMode(config.uiMode)
+        val isDark = SystemUiCore.resolveEffectiveDark(themeMode, systemIsDark)
         val spec = SystemUiAppearanceSpec(
             isDark = isDark,
             surfaceMode = surfaceMode,
@@ -341,6 +360,7 @@ class SystemUiController(
                 webViewId = webViewIdProvider(),
                 "api" to resolved.apiLevel,
                 "mode" to mode.name.lowercase(),
+                "themeMode" to themeMode.id,
                 "surface" to resolved.surfaceMode.name.lowercase(),
                 "dark" to resolved.isDark,
                 "lightStatus" to resolved.lightStatusBarIcons,

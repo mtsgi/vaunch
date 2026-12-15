@@ -143,6 +143,11 @@ export interface IconCacheStats {
   diskEntries: number;
 }
 
+export interface ApplyNativeAppearanceOptions {
+  theme: "system" | "light" | "dark";
+  accentColor?: string;
+}
+
 export interface LauncherPlugin {
   getApps(options?: GetAppsOptions): Promise<GetAppsResult>;
   getAppIcons(options: GetAppIconsOptions): Promise<GetAppIconsResult>;
@@ -160,6 +165,7 @@ export interface LauncherPlugin {
   ackAppsChanged(options: { seq: number }): Promise<AckAppsChangedResult>;
   loadSettings(): Promise<LoadSettingsResult>;
   saveSettings(options: { raw: string }): Promise<SaveSettingsResult>;
+  applyNativeAppearance(options: ApplyNativeAppearanceOptions): Promise<void>;
   isDefaultHome(): Promise<{ value: boolean }>;
   requestDefaultHome(): Promise<void>;
   logPerfEvent(options: PerfEventPayload): Promise<void>;

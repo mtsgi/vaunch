@@ -8,6 +8,7 @@ import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
@@ -722,6 +723,52 @@ class LauncherPlugin : Plugin() {
                     "Failed to save persisted settings (${e.javaClass.simpleName}).",
                     errorCode,
                 )
+            },
+        )
+    }
+
+    @PluginMethod
+    fun applyNativeAppearance(call: PluginCall) {
+        val themeMode = SystemUiThemeMode.fromIdOrNull(call.getString("theme"))
+        if (themeMode == null) {
+            call.reject("Invalid theme mode.", "INVALID_THEME")
+            return
+        }
+        val rawAccent = call.getString("accentColor")
+        val accentRgb = if (rawAccent != null) {
+            val parsed = SystemUiCore.parseHexColorRgb(rawAccent)
+            if (parsed == null) {
+                call.reject("Invalid accentColor format.", "INVALID_ACCENT_COLOR")
+                return
+            }
+            parsed
+        } else {
+            null
+        }
+
+        val hostActivity = activity as? MainActivity
+        dispatchNativeAppearanceApply(
+            isActivityAvailable = {
+                hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed
+            },
+            isOnMainThread = { Looper.myLooper() == Looper.getMainLooper() },
+            postToMainThread = { task -> hostActivity!!.runOnUiThread(task) },
+            applyOnMainThread = {
+                hostActivity!!.applyAppearancePreference(themeMode, accentRgb)
+            },
+            onResolve = {
+                call.resolve()
+            },
+            onReject = { message, code, error ->
+                PerfTracker.log(
+                    "native.applyAppearanceFailed",
+                    fields = arrayOf(
+                        "code" to code,
+                        "themeMode" to themeMode.id,
+                        "error" to (error?.javaClass?.simpleName ?: "unavailable"),
+                    ),
+                )
+                call.reject(message, code)
             },
         )
     }

@@ -1,8 +1,13 @@
 <script setup lang="ts" vapor>
 import { computed, nextTick, onMounted, ref } from "vue";
+import { formatAppearanceSummary } from "../launcher/appearance";
 import type { CacheLoadStatus } from "../launcher/cache";
 import { formatIconCacheSize } from "../launcher/iconLoader";
-import type { FavoritesAlign } from "../launcher/settings";
+import {
+  SETTINGS_SCHEMA_VERSION,
+  type AppearanceSettingsV2,
+  type FavoritesAlign,
+} from "../launcher/settings";
 import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
 import type { IconCacheStats } from "../plugins/launcher";
 import SettingsStatusBanner from "./SettingsStatusBanner.vue";
@@ -22,6 +27,7 @@ const {
   favoriteCount,
   unavailableFavoriteCount,
   favoritesAlign,
+  appearance,
   settingsSnapshot,
   lastFetchMs,
   cacheStatus,
@@ -46,6 +52,7 @@ const {
   favoriteCount: number;
   unavailableFavoriteCount: number;
   favoritesAlign: FavoritesAlign;
+  appearance: AppearanceSettingsV2;
   settingsSnapshot: SettingsPersistenceSnapshot;
   lastFetchMs: number | null;
   cacheStatus: CacheLoadStatus;
@@ -60,6 +67,7 @@ const {
 const emit = defineEmits<{
   back: [];
   openFavoritesManage: [];
+  openAppearanceSettings: [];
   updateFavoritesAlign: [align: FavoritesAlign];
   retrySettingsLoad: [];
   retrySettingsSave: [];
@@ -99,6 +107,8 @@ const favoritesManageSummary = computed(() => {
   return `${favoriteCount} 件登録済み・並べ替えや解除`;
 });
 
+const appearanceSummary = computed(() => formatAppearanceSummary(appearance));
+
 const homeStatusText = computed(() => {
   if (!androidPlatform) {
     return "Android 専用";
@@ -136,19 +146,23 @@ const cacheStatusText = computed(() => {
 
 const settingsStorageText = computed(() => {
   const backendLabel = androidPlatform ? "SharedPreferences" : "localStorage (Web)";
+  const detectedVersion = settingsSnapshot.detectedSchemaVersion ?? SETTINGS_SCHEMA_VERSION;
   let statusLabel: string;
   switch (settingsSnapshot.nativeLoadStatus) {
     case "pending":
       statusLabel = "読込中...";
       break;
     case "ok":
-      statusLabel = `正常 (v${settingsSnapshot.detectedSchemaVersion ?? 1})`;
+      statusLabel =
+        detectedVersion < SETTINGS_SCHEMA_VERSION
+          ? `正常 (v${detectedVersion} → v${SETTINGS_SCHEMA_VERSION})`
+          : `正常 (v${detectedVersion})`;
       break;
     case "empty":
       statusLabel = "初期状態（未保存）";
       break;
     case "sanitized":
-      statusLabel = `一部正規化して復旧 (v${settingsSnapshot.detectedSchemaVersion ?? 1})`;
+      statusLabel = `一部正規化して復旧 (v${detectedVersion})`;
       break;
     case "corrupt":
       statusLabel = "破損を検出し初期化";
@@ -289,7 +303,39 @@ const autoSyncStatusText = computed(() => {
           </button>
         </section>
 
-        <!-- 外観(#9)・壁紙(#10)・ジェスチャー(#13)は後続Issueでここへ追加 -->
+        <section aria-label="外観" class="settings-section">
+          <h2 class="section-label">外観</h2>
+
+          <button
+            type="button"
+            class="settings-action-row settings-nav-row"
+            @click="emit('openAppearanceSettings')"
+          >
+            <span class="settings-row-main">
+              <span class="settings-row-title">外観のカスタマイズ</span>
+              <span class="settings-row-desc">{{ appearanceSummary }}</span>
+            </span>
+            <span class="settings-appearance-row-right">
+              <span aria-hidden="true" class="settings-accent-dot" />
+              <svg
+                aria-hidden="true"
+                class="settings-nav-chevron"
+                fill="none"
+                height="18"
+                stroke="currentColor"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="1.8"
+                viewBox="0 0 24 24"
+                width="18"
+              >
+                <path d="m9 18 6-6-6-6" />
+              </svg>
+            </span>
+          </button>
+        </section>
+
+        <!-- 壁紙(#10)・ジェスチャー(#13)は後続Issueでここへ追加 -->
         <section aria-label="ランチャー" class="settings-section">
           <h2 class="section-label">ランチャー</h2>
 

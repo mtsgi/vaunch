@@ -271,4 +271,23 @@ describe("launcher navigation state machine", () => {
     expect(synced.reason).toBe("superseded_by_user_navigation");
     expect(getActiveLayer(synced.next)).toBe("settings_subpage");
   });
+
+  it("supports appearance settings subpage with Back to settings top and HOME Intent reset", () => {
+    let state = openSettingsState(createInitialNavigationState());
+    state = openSettingsSubpageState(state, "appearance");
+    expect(getActiveLayer(state)).toBe("settings_subpage");
+    expect(state.settingsSubpage).toBe("appearance");
+
+    const backToSettings = resolveBackAction(state);
+    expect(backToSettings.outcome).toBe("closed_settings_subpage");
+    expect(getActiveLayer(backToSettings.next)).toBe("settings");
+    expect(backToSettings.next.settingsSubpage).toBeNull();
+
+    const reopened = openSettingsSubpageState(backToSettings.next, "appearance");
+    const homeReset = applyExplicitHomeIntent(reopened, { seq: 15 });
+    expect(homeReset.applied).toBe(true);
+    expect(getActiveLayer(homeReset.next)).toBe("home");
+    expect(homeReset.next.settingsOpen).toBe(false);
+    expect(homeReset.next.settingsSubpage).toBeNull();
+  });
 });

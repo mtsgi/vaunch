@@ -26,6 +26,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.getcapacitor.BridgeActivity
 import com.getcapacitor.WebViewListener
 import java.util.concurrent.atomic.AtomicInteger
@@ -55,6 +58,11 @@ class MainActivity : BridgeActivity() {
     private var startInFallbackMode: Boolean = false
     private var isShowingFallbackUi: Boolean = false
     private var fallbackViewRefs: FallbackViewRefs? = null
+    private var appearancePreference: NativeAppearancePreference = NativeAppearancePreference()
+    private var appearanceLoadedFromStore: Boolean = false
+    private var bootAppearanceScriptHandler: ScriptHandler? = null
+    private var bootAppearanceScriptSupported: Boolean = false
+    private var bootAppearanceScriptOrigins: Set<String> = emptySet()
     private var pendingRendererRecovery: Boolean = false
     private var pendingRendererDidCrash: Boolean = false
     private var pendingFallbackUi: Boolean = false
@@ -100,9 +108,14 @@ class MainActivity : BridgeActivity() {
         PackageChangeMonitor.ensureRegistered(applicationContext, source = "activity_create")
 
         if (!startInFallbackMode) {
-            // WebView 初期化と並列でアプリ一覧を先読みし、初回描画までの待ち時間を短縮する
+            // #2 の起動最適化を維持するため、同期 SharedPreferences 読込より前にバックグラウンド先読みを開始する
             LauncherAppRepository.prefetchOnCreate(applicationContext)
         }
+
+        // OS スプラッシュ画面は onCreate() より前に XML テーマ (values / values-night) で描かれるため
+        // OS ダークモード連動となる。それ以降のネイティブ起動背景・WebView 背景・システムバー・
+        // WebView 初回描画は BridgeActivity.onCreate() -> load() より前に正本から同期復元して整合させる。
+        ensureInitialAppearanceLoaded()
 
         registerPlugin(LauncherPlugin::class.java)
         bridgeBuilder.addWebViewListener(createDiagnosticWebViewListener())
@@ -195,10 +208,12 @@ class MainActivity : BridgeActivity() {
             "wvVersion" to wvVersion,
             "rendererPriority" to rendererPriority,
             "waivedHidden" to waivedWhenHidden,
+            "docStartBootScript" to bootAppearanceScriptSupported,
         )
     }
 
     override fun load() {
+        ensureInitialAppearanceLoaded()
         ensureSystemUiInstalled()
         if (startInFallbackMode) {
             // 連続クラッシュ抑止中は Capacitor Bridge / WebView の読み込みをスキップし、
@@ -208,10 +223,18 @@ class MainActivity : BridgeActivity() {
         }
         findViewById<WebView>(com.getcapacitor.android.R.id.webview)?.let { initialWebView ->
             systemUiController.applyInitialWebViewBackground(initialWebView, resources.configuration)
+            installOrUpdateDocumentStartAppearanceScript(initialWebView, localUrl = null)
         }
         super.load()
         bridge?.let { currentBridge ->
             currentBridge.setWebViewClient(VaunchBridgeWebViewClient(currentBridge))
+            val desiredOrigins = SystemUiCore.buildDocumentStartOriginRules(currentBridge.localUrl)
+            if (bootAppearanceScriptSupported && desiredOrigins != bootAppearanceScriptOrigins) {
+                installOrUpdateDocumentStartAppearanceScript(
+                    currentBridge.webView,
+                    localUrl = currentBridge.localUrl,
+                )
+            }
         }
     }
 
@@ -408,6 +431,7 @@ class MainActivity : BridgeActivity() {
     override fun onDestroy() {
         val nowMs = SystemClock.elapsedRealtime()
         val lifetimeMs = (nowMs - createdAtElapsedMs).coerceAtLeast(0L)
+        removeDocumentStartAppearanceScript()
         systemUiController.dispose()
         fallbackViewRefs = null
         PackageChangeMonitor.onActivityDestroyed(activityId)
@@ -450,6 +474,16 @@ class MainActivity : BridgeActivity() {
                 val sinceActMs = (SystemClock.elapsedRealtime() - createdAtElapsedMs).coerceAtLeast(0L)
                 val appOrigin = bridge?.localUrl
                 val isAppOrigin = appOrigin != null && url.startsWith(appOrigin)
+                if (isAppOrigin && !bootAppearanceScriptSupported && !isFinishing && !isDestroyed) {
+                    try {
+                        view.evaluateJavascript(
+                            SystemUiCore.buildLegacyBootAppearanceScript(appearancePreference),
+                            null,
+                        )
+                    } catch (_: Throwable) {
+                        // 破棄中 WebView での例外は無視
+                    }
+                }
                 PerfTracker.log(
                     "webview.pageCommitVisible",
                     activityId = activityId,
@@ -573,6 +607,7 @@ class MainActivity : BridgeActivity() {
      */
     private fun teardownDeadBridgeAndWebView(deadWebView: WebView) {
         PackageChangeMonitor.onActivityBackground(activityId)
+        removeDocumentStartAppearanceScript()
         systemUiController.detachWebView()
         val decorView = window?.decorView
         if (decorView != null) {
@@ -632,12 +667,14 @@ class MainActivity : BridgeActivity() {
             return
         }
         isShowingFallbackUi = true
+        ensureInitialAppearanceLoaded()
         ensureSystemUiInstalled()
 
         val contentRoot = findViewById<ViewGroup>(android.R.id.content)
         destroyLingeringWebViews(contentRoot)
 
-        val palette = SystemUiCore.paletteFor(PerfDiagnostics.isNightModeUiMode(resources.configuration.uiMode))
+        val effectiveDark = resolveEffectiveDark(resources.configuration)
+        val palette = SystemUiCore.paletteFor(effectiveDark, appearancePreference.accentColorRgb)
 
         val scrollView = ScrollView(this).apply {
             isFillViewport = true
@@ -793,13 +830,15 @@ class MainActivity : BridgeActivity() {
             webViewId = "-",
             "trigger" to trigger,
             "recentCrashes" to PerfTracker.recentRendererCrashCount(SystemClock.elapsedRealtime()),
-            "dark" to PerfDiagnostics.isNightModeUiMode(resources.configuration.uiMode),
+            "dark" to effectiveDark,
+            "themeMode" to appearancePreference.themeMode.id,
         )
     }
 
     private fun applyFallbackTheme(config: Configuration) {
         val refs = fallbackViewRefs ?: return
-        val palette = SystemUiCore.paletteFor(PerfDiagnostics.isNightModeUiMode(config.uiMode))
+        val effectiveDark = resolveEffectiveDark(config)
+        val palette = SystemUiCore.paletteFor(effectiveDark, appearancePreference.accentColorRgb)
         refs.scrollView.setBackgroundColor(palette.backgroundColor)
         refs.container.setBackgroundColor(palette.backgroundColor)
         refs.card.background = createRoundedDrawable(palette.surfaceColor, palette.borderColor, dp(12).toFloat())
@@ -894,6 +933,109 @@ class MainActivity : BridgeActivity() {
                 recreate()
             }
         }
+    }
+
+    private fun ensureInitialAppearanceLoaded() {
+        if (appearanceLoadedFromStore) {
+            return
+        }
+        appearanceLoadedFromStore = true
+        val readStartNs = SystemClock.elapsedRealtimeNanos()
+        var readFailed = false
+        val raw = try {
+            SettingsRepository.getStore(applicationContext).loadRawSync()
+        } catch (_: Throwable) {
+            readFailed = true
+            null
+        }
+        val parseStartNs = SystemClock.elapsedRealtimeNanos()
+        appearancePreference = SystemUiCore.parseNativeAppearanceFromSettingsJson(raw)
+        val doneNs = SystemClock.elapsedRealtimeNanos()
+        systemUiController.setThemeMode(appearancePreference.themeMode)
+
+        val readUs = ((parseStartNs - readStartNs) / 1_000L).coerceAtLeast(0L)
+        val parseUs = ((doneNs - parseStartNs) / 1_000L).coerceAtLeast(0L)
+        val totalUs = ((doneNs - readStartNs) / 1_000L).coerceAtLeast(0L)
+        val rawBytes = raw?.toByteArray(Charsets.UTF_8)?.size ?: 0
+        PerfTracker.log(
+            "native.bootAppearance",
+            activityId = activityId,
+            webViewId = webViewId,
+            "hasData" to (raw != null),
+            "readFailed" to readFailed,
+            "bytes" to rawBytes,
+            "themeMode" to appearancePreference.themeMode.id,
+            "hasAccent" to (appearancePreference.accentColorRgb != null),
+            "readUs" to readUs,
+            "parseUs" to parseUs,
+            "totalUs" to totalUs,
+        )
+    }
+
+    private fun removeDocumentStartAppearanceScript() {
+        val handler = bootAppearanceScriptHandler
+        bootAppearanceScriptHandler = null
+        bootAppearanceScriptOrigins = emptySet()
+        if (handler != null) {
+            try {
+                handler.remove()
+            } catch (_: Throwable) {
+                // 破棄中 WebView での解除例外は無視
+            }
+        }
+    }
+
+    private fun installOrUpdateDocumentStartAppearanceScript(
+        targetWebView: WebView?,
+        localUrl: String?,
+    ) {
+        removeDocumentStartAppearanceScript()
+        if (targetWebView == null || isFinishing || isDestroyed) {
+            return
+        }
+        val supported = try {
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        } catch (_: Throwable) {
+            false
+        }
+        bootAppearanceScriptSupported = supported
+        if (!supported) {
+            return
+        }
+        val originRules = SystemUiCore.buildDocumentStartOriginRules(localUrl)
+        val script = SystemUiCore.buildDocumentStartAppearanceScript(appearancePreference)
+        try {
+            bootAppearanceScriptHandler = WebViewCompat.addDocumentStartJavaScript(
+                targetWebView,
+                script,
+                originRules,
+            )
+            bootAppearanceScriptOrigins = originRules
+        } catch (_: Throwable) {
+            bootAppearanceScriptHandler = null
+            bootAppearanceScriptOrigins = emptySet()
+            bootAppearanceScriptSupported = false
+        }
+    }
+
+    internal fun applyAppearancePreference(themeMode: SystemUiThemeMode, accentColorRgb: Int?) {
+        appearanceLoadedFromStore = true
+        appearancePreference = NativeAppearancePreference(
+            themeMode = themeMode,
+            accentColorRgb = accentColorRgb,
+        )
+        systemUiController.setThemeMode(themeMode, forceSync = true)
+        installOrUpdateDocumentStartAppearanceScript(bridge?.webView, localUrl = bridge?.localUrl)
+        if (isShowingFallbackUi) {
+            applyFallbackTheme(resources.configuration)
+        }
+    }
+
+    private fun resolveEffectiveDark(config: Configuration): Boolean {
+        return SystemUiCore.resolveEffectiveDark(
+            themeMode = appearancePreference.themeMode,
+            systemIsDark = PerfDiagnostics.isNightModeUiMode(config.uiMode),
+        )
     }
 
     private fun ensureSystemUiInstalled() {

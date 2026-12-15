@@ -2,13 +2,16 @@ import {
   areSettingsEquivalent,
   cloneSettings,
   createDefaultSettings,
+  DEFAULT_ACCENT_COLOR,
   loadSettingsMirror,
+  normalizeStoredHexColor,
   parseAndMigrateSettings,
   saveSettingsMirror,
   serializeSettings,
   SETTINGS_SCHEMA_VERSION,
   type MirrorLoadStatus,
   type SettingsParseStatus,
+  type ThemePreference,
   type VaunchSettings,
 } from "./settings";
 
@@ -17,6 +20,11 @@ export type SettingsMutationOp = (current: VaunchSettings) => VaunchSettings;
 export type SettingsHydrationPhase = "pending" | "ready" | "load_failed" | "unsupported_version";
 
 export type SettingsMirrorSyncState = "idle" | "synced" | "write_failed" | "unavailable";
+
+export interface InitialNativeAppearanceSeed {
+  theme: ThemePreference;
+  accentColor: string | null;
+}
 
 export interface SettingsPersistenceSnapshot {
   settings: VaunchSettings;
@@ -42,6 +50,12 @@ export interface SettingsPersistenceControllerOptions {
   saveRaw: (raw: string) => Promise<void>;
   /** Android ネイティブ時の初回描画用 localStorage ミラー。非 Android 等でミラー不要なら null。 */
   mirrorStorage: Storage | null;
+  /**
+   * Android ネイティブ (DOCUMENT_START_SCRIPT) が SharedPreferences 正本から直接注入した初期外観。
+   * localStorage ミラーの欠損・破損・不一致時でも、正本確定前（pending / load_failed や
+   * 外観以外の早期操作・元に戻す操作を含む）の初期表示状態でネイティブ側のテーマ・アクセントを保持する。
+   */
+  initialNativeAppearance?: InitialNativeAppearanceSeed | null;
   onStateChange: (snapshot: SettingsPersistenceSnapshot) => void;
   formatError?: (error: unknown) => string;
   onMirrorWriteFailed?: (error: unknown) => void;
@@ -78,6 +92,32 @@ function defaultFormatError(error: unknown): string {
   return "不明なエラーが発生しました。";
 }
 
+function applyInitialNativeAppearance(
+  base: VaunchSettings,
+  seed: InitialNativeAppearanceSeed | null | undefined,
+): VaunchSettings {
+  const cloned = cloneSettings(base);
+  if (!seed) {
+    return cloned;
+  }
+  const theme: ThemePreference =
+    seed.theme === "system" || seed.theme === "light" || seed.theme === "dark"
+      ? seed.theme
+      : "system";
+  const accentColor =
+    seed.accentColor !== null
+      ? (normalizeStoredHexColor(seed.accentColor) ?? DEFAULT_ACCENT_COLOR)
+      : DEFAULT_ACCENT_COLOR;
+  return {
+    ...cloned,
+    appearance: {
+      ...cloned.appearance,
+      theme,
+      accentColor,
+    },
+  };
+}
+
 /**
  * 共通設定のハイドレーション・直列書き込み・競合制御・エラー復旧を担うコントローラ。
  *
@@ -85,12 +125,15 @@ function defaultFormatError(error: unknown): string {
  * 1. 初期ネイティブ読込完了前（hydrationPhase !== "ready"）は、ミラーの hit/miss に関わらず
  *    ネイティブ正本へ一切書き込まない。早期変更は操作単位（SettingsMutationOp）で保持し、
  *    正本読込完了後に正本へ順番に再適用してから必要時のみ書き込む。
- * 2. 正本読込に失敗した場合（load_failed）も既存正本を自動上書きしない（再読込で復旧）。
- * 3. 未知の未来スキーマ（unsupported_version）では表示上初期値へフォールバックしつつ
+ * 2. ネイティブ初期外観（initialNativeAppearance）が渡された場合、正本確定前は
+ *    load_failed や外観以外の早期操作・元に戻す操作でも古い localStorage ミラーで
+ *    テーマ・アクセントを上書きせず、明示的な外観変更のみを反映する。
+ * 3. 正本読込に失敗した場合（load_failed）も既存正本を自動上書きしない（再読込で復旧）。
+ * 4. 未知の未来スキーマ（unsupported_version）では表示上初期値へフォールバックしつつ
  *    元の永続化データを保護し、通常変更では上書きしない。明示的なリセット操作のみで初期化する。
- * 4. ネイティブ書き込みは単一ループで直列化し、進行中の変更や revertToPersisted によって
+ * 5. ネイティブ書き込みは単一ループで直列化し、進行中の変更や revertToPersisted によって
  *    古い保存完了が最新状態や復元状態を巻き戻さないよう世代番号（desiredRevision）で収束させる。
- * 5. ネイティブ保存成功後の localStorage ミラー更新失敗は mirrorSyncState="write_failed" として
+ * 6. ネイティブ保存成功後の localStorage ミラー更新失敗は mirrorSyncState="write_failed" として
  *    正本の保存失敗（saveError）と明確に分離する。
  */
 export function createSettingsPersistenceController(
@@ -100,6 +143,7 @@ export function createSettingsPersistenceController(
     loadRaw,
     saveRaw,
     mirrorStorage,
+    initialNativeAppearance = null,
     onStateChange,
     formatError = defaultFormatError,
     onMirrorWriteFailed,
@@ -117,8 +161,14 @@ export function createSettingsPersistenceController(
           detectedVersion: null,
         };
 
-  let desiredSettings: VaunchSettings = cloneSettings(mirrorInit.settings);
-  let lastConfirmedSettings: VaunchSettings = cloneSettings(mirrorInit.settings);
+  let desiredSettings: VaunchSettings = applyInitialNativeAppearance(
+    mirrorInit.settings,
+    initialNativeAppearance,
+  );
+  let lastConfirmedSettings: VaunchSettings = applyInitialNativeAppearance(
+    mirrorInit.settings,
+    initialNativeAppearance,
+  );
   let hydrationPhase: SettingsHydrationPhase = "pending";
   let nativeLoadStatus: SettingsParseStatus | "pending" | "load_error" = "pending";
   let detectedSchemaVersion: number | null = mirrorInit.detectedVersion;
@@ -333,11 +383,12 @@ export function createSettingsPersistenceController(
         desiredSettings = replayed;
         desiredRevision += 1;
 
-        // ミラーがすでに正本と一致している場合は不要な localStorage 書き込みを省略し、
-        // 古いミラーや欠損・破損時のみ正本でミラーを同期する
+        // ミラーがすでに最新スキーマかつ正本と一致している場合は不要な localStorage 書き込みを省略し、
+        // 古いミラー・旧スキーマ版・欠損・破損時のみ正本でミラーを同期する
         if (
           mirrorStorage !== null &&
           mirrorInit.status === "ok" &&
+          mirrorInit.detectedVersion === SETTINGS_SCHEMA_VERSION &&
           areSettingsEquivalent(mirrorInit.settings, lastConfirmedSettings)
         ) {
           mirrorSyncState = "synced";

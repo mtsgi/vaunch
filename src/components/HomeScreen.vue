@@ -24,6 +24,7 @@ const {
   favoriteApps,
   iconMap = {},
   favoritesAlign = "bottom",
+  homeItemSize = "medium",
   active,
   errorMessage,
   settingsSnapshot,
@@ -34,6 +35,7 @@ const {
   favoriteApps: readonly LauncherApp[];
   iconMap?: IconDisplayMap;
   favoritesAlign?: "top" | "center" | "bottom";
+  homeItemSize?: "small" | "medium" | "large";
   active: boolean;
   errorMessage: string | null;
   settingsSnapshot: SettingsPersistenceSnapshot;
@@ -182,7 +184,7 @@ watch(
 );
 
 watch(
-  () => [favoriteApps.length, favoritesAlign] as const,
+  () => [favoriteApps.length, favoritesAlign, homeItemSize] as const,
   () => {
     void nextTick(updateFavoritesScrollable);
   },

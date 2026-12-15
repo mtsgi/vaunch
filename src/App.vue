@@ -4,11 +4,20 @@ import type { PluginListenerHandle } from "@capacitor/core";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import AppActionSheet from "./components/AppActionSheet.vue";
 import type { AppIconEventPayload } from "./components/AppIcon.vue";
+import AppearanceSettingsScreen from "./components/AppearanceSettingsScreen.vue";
 import AppMetadataScreen from "./components/AppMetadataScreen.vue";
 import AppsScreen from "./components/AppsScreen.vue";
 import FavoritesSettingsScreen from "./components/FavoritesSettingsScreen.vue";
 import HomeScreen from "./components/HomeScreen.vue";
 import SettingsScreen from "./components/SettingsScreen.vue";
+import {
+  applyAppearanceToCurrentDocument,
+  getSystemDarkMediaQuery,
+  markAppearanceHydrated,
+  readNativeBootAppearance,
+  resolveEffectiveDark,
+} from "./launcher/appearance";
+import { AutoSyncRetryController } from "./launcher/autoSync";
 import {
   applyAppMetadataDetailToApps,
   applyWebApkSummaryRevalidation,
@@ -28,6 +37,11 @@ import {
   sortApps,
   type FormattedMetadataEntry,
 } from "./launcher/logic";
+import {
+  createNativeAppearanceSyncController,
+  serializeNativeAppearanceKey,
+  shouldSyncNativeAppearance,
+} from "./launcher/nativeAppearanceSync";
 import {
   applyExplicitHomeIntent,
   applyLaunchSuccessReset,
@@ -56,16 +70,25 @@ import {
   isFavoriteComponent,
   moveFavoriteByComponent,
   removeFavorite,
+  resetAppearanceSettings,
   resolveFavoriteItems,
+  setAccentColor,
+  setDrawerItemSize,
   setFavoritesAlign,
+  setHomeItemSize,
+  setIconShape,
+  setThemePreference,
+  type AppearanceSettingsV2,
   type FavoritesAlign,
+  type IconMaskShape,
+  type ItemSizePreset,
   type ResolvedFavoriteItem,
+  type ThemePreference,
 } from "./launcher/settings";
 import {
   createSettingsPersistenceController,
   type SettingsPersistenceSnapshot,
 } from "./launcher/settingsSync";
-import { AutoSyncRetryController } from "./launcher/autoSync";
 import { AppsSyncCoordinator, createAppsFetchRunner } from "./launcher/sync";
 import {
   parseVaunchInsetsDetail,
@@ -121,11 +144,14 @@ let vueMountId = 0;
 let favoritesIconsReadyReported = false;
 let favoritesIconsStartedAt: number | null = null;
 
-// 共通設定ストア（Android は SharedPreferences 正本＋localStorage 同期ミラー、Web は localStorage）
+const initialNativeBootAppearance = readNativeBootAppearance();
+
+// 共通設定ストア（Android は SharedPreferences 正本＋localStorage 同期ミラー＋ネイティブ初期外観、Web は localStorage）
 const settingsController = createSettingsPersistenceController({
   loadRaw: () => Launcher.loadSettings().then((res) => res.raw),
   saveRaw: (raw) => Launcher.saveSettings({ raw }).then(() => undefined),
   mirrorStorage: androidPlatform ? storage : null,
+  initialNativeAppearance: initialNativeBootAppearance,
   formatError: getPluginErrorMessage,
   onStateChange: (snapshot) => {
     settingsSnapshot.value = snapshot;
@@ -166,9 +192,43 @@ const settingsController = createSettingsPersistenceController({
 });
 
 const settingsSnapshot = ref<SettingsPersistenceSnapshot>(settingsController.getSnapshot());
+const initialAppearanceKey = serializeNativeAppearanceKey({
+  theme: settingsSnapshot.value.settings.appearance.theme,
+  accentColor: settingsSnapshot.value.settings.appearance.accentColor,
+});
+
+const systemDarkMediaQuery = getSystemDarkMediaQuery();
+const systemIsDark = ref<boolean>(systemDarkMediaQuery?.matches ?? false);
+const previewAccentColor = ref<string | null>(null);
+
+const nativeAppearanceSync = createNativeAppearanceSyncController({
+  apply: ({ theme, accentColor }) => Launcher.applyNativeAppearance({ theme, accentColor }),
+  onError: (error, target) => {
+    const code = getSafeErrorLogCode(error);
+    console.warn(`[Vaunch] applyNativeAppearance failed code=${code}`);
+    emitPerf(
+      "appearance.nativeSyncFailed",
+      {
+        code,
+        theme: target.theme,
+      },
+      vueMountId,
+    );
+  },
+  onRecovered: (target) => {
+    emitPerf(
+      "appearance.nativeSyncRecovered",
+      {
+        theme: target.theme,
+      },
+      vueMountId,
+    );
+  },
+});
 
 const iconLoader = new IconLoader({
   fetchBatch: (options) => Launcher.getAppIcons(options),
+  maskShape: settingsSnapshot.value.settings.appearance.iconShape,
   onDisplayMapChange: (nextMap) => {
     iconMap.value = nextMap;
     reportFavoritesIconsReadyIfDone(nextMap);
@@ -259,6 +319,17 @@ const appByComponentMap = computed(() => {
 const favoritesAlign = computed<FavoritesAlign>(
   () => settingsSnapshot.value.settings.home.favoritesAlign,
 );
+
+const appearanceSettings = computed<AppearanceSettingsV2>(
+  () => settingsSnapshot.value.settings.appearance,
+);
+
+const effectiveDark = computed<boolean>(() =>
+  resolveEffectiveDark(appearanceSettings.value.theme, systemIsDark.value),
+);
+
+// 初回ペイント前にネイティブ初期外観／ミラー／既定設定のテーマ・サイズ・補正アクセントを同期適用する
+applyAppearanceToCurrentDocument(appearanceSettings.value, systemIsDark.value);
 
 const resolvedFavoriteItems = computed<ResolvedFavoriteItem[]>(() =>
   resolveFavoriteItems(settingsSnapshot.value.settings.home.favorites, appByComponentMap.value),
@@ -1316,9 +1387,74 @@ function handleOpenFavoritesManage(): void {
   nav.value = openSettingsSubpageState(nav.value, "favorites");
 }
 
+function handleOpenAppearanceSettings(): void {
+  nav.value = openSettingsSubpageState(nav.value, "appearance");
+}
+
 function handleCloseSettingsSubpage(): void {
+  previewAccentColor.value = null;
   nav.value = closeSettingsSubpageState(nav.value);
 }
+
+function syncNativeAppearanceIfNeeded(retryOnSameTarget = false): void {
+  const snapshot = settingsSnapshot.value;
+  const { theme, accentColor } = snapshot.settings.appearance;
+  const shouldSync = shouldSyncNativeAppearance({
+    hydrationPhase: snapshot.hydrationPhase,
+    currentTarget: { theme, accentColor },
+    initialTargetKey: initialAppearanceKey,
+    hasSyncedNativeBefore: nativeAppearanceSync.getSnapshot().desiredKey !== null,
+  });
+  if (!shouldSync) {
+    return;
+  }
+  markAppearanceHydrated();
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  void nativeAppearanceSync.requestSync({ theme, accentColor });
+  if (retryOnSameTarget) {
+    void nativeAppearanceSync.retryIfNeeded();
+  }
+}
+
+watch(
+  () => [
+    appearanceSettings.value.theme,
+    appearanceSettings.value.homeItemSize,
+    appearanceSettings.value.drawerItemSize,
+    appearanceSettings.value.iconShape,
+    appearanceSettings.value.accentColor,
+    systemIsDark.value,
+    previewAccentColor.value,
+  ],
+  () => {
+    applyAppearanceToCurrentDocument(
+      appearanceSettings.value,
+      systemIsDark.value,
+      previewAccentColor.value,
+    );
+  },
+);
+
+watch(
+  () => [
+    settingsSnapshot.value.settings.appearance.theme,
+    settingsSnapshot.value.settings.appearance.accentColor,
+    settingsSnapshot.value.hydrationPhase,
+  ],
+  (_next, prev) => {
+    const phaseChanged = prev !== undefined && prev[2] !== settingsSnapshot.value.hydrationPhase;
+    syncNativeAppearanceIfNeeded(phaseChanged);
+  },
+);
+
+watch(
+  () => appearanceSettings.value.iconShape,
+  (nextShape) => {
+    iconLoader.setMaskShape(nextShape);
+  },
+);
 
 watch(
   () => favoriteApps.value.map((app) => app.componentName).join("\n"),
@@ -1354,6 +1490,8 @@ watch(
   (isOpen) => {
     if (isOpen) {
       void refreshIconCacheStats();
+    } else {
+      previewAccentColor.value = null;
     }
   },
 );
@@ -1376,6 +1514,58 @@ function handleUpdateFavoritesAlign(align: FavoritesAlign): void {
     return;
   }
   void settingsController.mutate((current) => setFavoritesAlign(current, align));
+}
+
+function handleUpdateTheme(theme: ThemePreference): void {
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  void settingsController.mutate((current) => setThemePreference(current, theme));
+}
+
+function handleUpdateHomeItemSize(size: ItemSizePreset): void {
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  void settingsController.mutate((current) => setHomeItemSize(current, size));
+}
+
+function handleUpdateDrawerItemSize(size: ItemSizePreset): void {
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  void settingsController.mutate((current) => setDrawerItemSize(current, size));
+}
+
+function handleUpdateIconShape(shape: IconMaskShape): void {
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  void settingsController.mutate((current) => setIconShape(current, shape));
+}
+
+function handleUpdateAccentColor(hex: string): void {
+  previewAccentColor.value = null;
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  void settingsController.mutate((current) => setAccentColor(current, hex));
+}
+
+function handlePreviewAccentColor(hex: string | null): void {
+  if (isSettingsWriteBlocked.value) {
+    previewAccentColor.value = null;
+    return;
+  }
+  previewAccentColor.value = hex;
+}
+
+function handleResetAppearance(): void {
+  previewAccentColor.value = null;
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  void settingsController.mutate((current) => resetAppearanceSettings(current));
 }
 
 function handleMoveFavoriteUp(componentName: string): void {
@@ -1409,13 +1599,22 @@ function handleRetrySettingsLoad(): void {
 
 function handleRetrySettingsSave(): void {
   void settingsController.retrySave();
+  if (androidPlatform && !isUnmounted) {
+    void nativeAppearanceSync.retryIfNeeded();
+  }
 }
 
 function handleRevertSettings(): void {
-  void settingsController.revertToPersisted();
+  previewAccentColor.value = null;
+  void settingsController.revertToPersisted().then(() => {
+    if (androidPlatform && !isUnmounted) {
+      syncNativeAppearanceIfNeeded(true);
+    }
+  });
 }
 
 function handleResetUnsupportedSettings(): void {
+  previewAccentColor.value = null;
   void settingsController.resetUnsupportedVersionSettings();
 }
 
@@ -1512,6 +1711,9 @@ let appsChangedListener: PluginListenerHandle | null = null;
 
 function handleNormalReturn(source: "appStateChange" | "visibilitychange"): void {
   syncClockNow();
+  if (androidPlatform && !isUnmounted) {
+    void nativeAppearanceSync.retryIfNeeded();
+  }
   const recovery = autoSyncController.onForegroundReturn();
   autoSyncHasPendingError.value = autoSyncController.hasPendingError();
   if (recovery.shouldRecover) {
@@ -1561,6 +1763,10 @@ function handleVisibilityChange(): void {
   }
 }
 
+function handleSystemColorSchemeChange(event: MediaQueryListEvent): void {
+  systemIsDark.value = event.matches;
+}
+
 onMounted(() => {
   vueMountId = nextVueMountId();
   syncClockNow();
@@ -1569,6 +1775,15 @@ onMounted(() => {
     viewportImeTracker.onNativeInsets(hydratedInsets, performance.now());
   }
   syncViewportHeight();
+
+  if (systemDarkMediaQuery) {
+    systemIsDark.value = systemDarkMediaQuery.matches;
+    if (typeof systemDarkMediaQuery.addEventListener === "function") {
+      systemDarkMediaQuery.addEventListener("change", handleSystemColorSchemeChange);
+    } else if (typeof systemDarkMediaQuery.addListener === "function") {
+      systemDarkMediaQuery.addListener(handleSystemColorSchemeChange);
+    }
+  }
 
   if (typeof window !== "undefined") {
     window.addEventListener("keydown", handleGlobalKeyDown);
@@ -1712,6 +1927,7 @@ onUnmounted(() => {
   isUnmounted = true;
   iconLoader.dispose();
   settingsController.dispose();
+  nativeAppearanceSync.dispose();
   autoSyncController.dispose();
   stopClockTimer();
   stopViewportRecheckTimer();
@@ -1719,6 +1935,13 @@ onUnmounted(() => {
   cancelFirstPaint?.();
   cancelListPaint?.();
   cancelSummarySchedule?.();
+  if (systemDarkMediaQuery) {
+    if (typeof systemDarkMediaQuery.removeEventListener === "function") {
+      systemDarkMediaQuery.removeEventListener("change", handleSystemColorSchemeChange);
+    } else if (typeof systemDarkMediaQuery.removeListener === "function") {
+      systemDarkMediaQuery.removeListener(handleSystemColorSchemeChange);
+    }
+  }
   if (typeof window !== "undefined") {
     window.removeEventListener("keydown", handleGlobalKeyDown);
     window.removeEventListener("resize", syncViewportHeight);
@@ -1759,6 +1982,7 @@ onUnmounted(() => {
       :favorite-apps="favoriteApps"
       :icon-map="iconMap"
       :favorites-align="favoritesAlign"
+      :home-item-size="appearanceSettings.homeItemSize"
       :active="activeLayer === 'home'"
       :error-message="activeLayer === 'home' ? errorMessage : null"
       :settings-snapshot="settingsSnapshot"
@@ -1824,6 +2048,7 @@ onUnmounted(() => {
       :favorite-count="resolvedFavoriteItems.length"
       :unavailable-favorite-count="unavailableFavoriteCount"
       :favorites-align="favoritesAlign"
+      :appearance="appearanceSettings"
       :settings-snapshot="settingsSnapshot"
       :last-fetch-ms="lastFetchMs"
       :cache-status="initialCache.status"
@@ -1835,6 +2060,7 @@ onUnmounted(() => {
       :app-version="APP_VERSION"
       @back="handleCloseSettings"
       @open-favorites-manage="handleOpenFavoritesManage"
+      @open-appearance-settings="handleOpenAppearanceSettings"
       @update-favorites-align="handleUpdateFavoritesAlign"
       @retry-settings-load="handleRetrySettingsLoad"
       @retry-settings-save="handleRetrySettingsSave"
@@ -1862,6 +2088,26 @@ onUnmounted(() => {
       @reset-unsupported-settings="handleResetUnsupportedSettings"
       @icon-load="handleIconLoad"
       @icon-error="handleIconError"
+    />
+
+    <AppearanceSettingsScreen
+      v-if="nav.settingsOpen && nav.settingsSubpage === 'appearance'"
+      :active="activeLayer === 'settings_subpage'"
+      :appearance="appearanceSettings"
+      :effective-dark="effectiveDark"
+      :settings-snapshot="settingsSnapshot"
+      @back="handleCloseSettingsSubpage"
+      @update-theme="handleUpdateTheme"
+      @update-home-item-size="handleUpdateHomeItemSize"
+      @update-drawer-item-size="handleUpdateDrawerItemSize"
+      @update-icon-shape="handleUpdateIconShape"
+      @update-accent-color="handleUpdateAccentColor"
+      @preview-accent-color="handlePreviewAccentColor"
+      @reset-appearance="handleResetAppearance"
+      @retry-settings-load="handleRetrySettingsLoad"
+      @retry-settings-save="handleRetrySettingsSave"
+      @revert-settings="handleRevertSettings"
+      @reset-unsupported-settings="handleResetUnsupportedSettings"
     />
 
     <AppMetadataScreen

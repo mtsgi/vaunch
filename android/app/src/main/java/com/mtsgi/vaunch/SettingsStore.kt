@@ -125,4 +125,23 @@ object SettingsRepository {
             ).also { instance = it }
         }
     }
+
+    /**
+     * Application.onCreate() などの早い段階で SharedPreferences の非同期ディスク読込を開始し、
+     * MainActivity.onCreate() の同期読込待ちを最小化する。
+     */
+    fun warmup(context: Context) {
+        val appContext = context.applicationContext
+        try {
+            ioExecutor.execute {
+                try {
+                    getStore(appContext).loadRawSync()
+                } catch (_: Throwable) {
+                    // ウォームアップ失敗は起動を阻害しない
+                }
+            }
+        } catch (_: Throwable) {
+            // Executor 受付不可時も起動を阻害しない
+        }
+    }
 }

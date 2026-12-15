@@ -1,13 +1,21 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   addFavorite,
+  createDefaultAppearanceSettings,
   createDefaultSettings,
+  DEFAULT_ACCENT_COLOR,
   moveFavorite,
   moveFavoriteByComponent,
   removeFavorite,
+  resetAppearanceSettings,
   serializeSettings,
+  setAccentColor,
   setFavoritesAlign,
+  setHomeItemSize,
+  setIconShape,
+  setThemePreference,
   SETTINGS_MIRROR_STORAGE_KEY,
+  SETTINGS_SCHEMA_VERSION,
   type VaunchSettings,
 } from "./settings";
 import {
@@ -69,11 +77,12 @@ function makeSettings(
   align: "top" | "center" | "bottom" = "bottom",
 ): VaunchSettings {
   return {
-    schemaVersion: 1,
+    schemaVersion: SETTINGS_SCHEMA_VERSION,
     home: {
       favorites: favorites.map((componentName) => ({ componentName, label: componentName })),
       favoritesAlign: align,
     },
+    appearance: createDefaultAppearanceSettings(),
   };
 }
 
@@ -216,9 +225,10 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
   });
 
   it("protects unknown future schemaVersion from normal edits and only initializes on explicit reset", async () => {
+    const futureVersion = SETTINGS_SCHEMA_VERSION + 1;
     const futureRaw = JSON.stringify({
-      schemaVersion: 2,
-      home: { favorites: [{ componentName: "com.v2/.Main" }], favoritesAlign: "top" },
+      schemaVersion: futureVersion,
+      home: { favorites: [{ componentName: "com.v3/.Main" }], favoritesAlign: "top" },
       appearance: { theme: "dark" },
     });
     let nativeRaw = futureRaw;
@@ -252,13 +262,15 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
 
     const snap = protectedController.getSnapshot();
     expect(snap.hydrationPhase).toBe("unsupported_version");
-    expect(snap.detectedSchemaVersion).toBe(2);
+    expect(snap.detectedSchemaVersion).toBe(futureVersion);
     expect(snap.settings).toEqual(createDefaultSettings());
     expect(saveRaw).not.toHaveBeenCalled();
     expect(nativeRaw).toBe(futureRaw);
 
-    // 通常の変更を試みても未来スキーマデータを自動上書きしない
+    // 通常の変更（お気に入り・外観・外観リセット）を試みても未来スキーマデータを自動上書きしない
     await protectedController.mutate((s) => setFavoritesAlign(s, "top"));
+    await protectedController.mutate((s) => setThemePreference(s, "dark"));
+    await protectedController.mutate((s) => resetAppearanceSettings(s));
     await protectedController.mutate((s) =>
       addFavorite(s, { componentName: "com.normal/.Main", label: "Normal" }),
     );
@@ -271,7 +283,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     expect(saveRaw).toHaveBeenCalledTimes(1);
     expect(JSON.parse(nativeRaw)).toEqual(createDefaultSettings());
     expect(protectedController.getSnapshot().hydrationPhase).toBe("ready");
-    expect(protectedController.getSnapshot().detectedSchemaVersion).toBe(1);
+    expect(protectedController.getSnapshot().detectedSchemaVersion).toBe(SETTINGS_SCHEMA_VERSION);
 
     // リセット後は通常の保存が可能になる
     await protectedController.mutate((s) =>
@@ -286,7 +298,10 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
   });
 
   it("keeps unsupported_version protection if explicit reset write fails", async () => {
-    const futureRaw = JSON.stringify({ schemaVersion: 3, home: { favorites: [] } });
+    const futureRaw = JSON.stringify({
+      schemaVersion: SETTINGS_SCHEMA_VERSION + 2,
+      home: { favorites: [] },
+    });
     const saveRaw = vi.fn(async () => {
       throw new Error("DISK_FULL");
     });
@@ -895,11 +910,12 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     expect(controllerB.getSnapshot().settings).toEqual(nativeB);
     expect(JSON.parse(mockMirrorB.data.get(SETTINGS_MIRROR_STORAGE_KEY)!)).toEqual(nativeB);
 
-    // ケース C: 読込失敗中に早期編集を積んだ後、再読込で未来スキーマ (v2) を検出
+    // ケース C: 読込失敗中に早期編集を積んだ後、再読込で未来スキーマ (v3) を検出
     // → 早期操作はすべて破棄され、未来スキーマデータは一切上書きされない
+    const futureVersionC = SETTINGS_SCHEMA_VERSION + 1;
     const futureRawC = JSON.stringify({
-      schemaVersion: 2,
-      home: { favorites: [{ componentName: "com.v2/.Main" }], favoritesAlign: "top" },
+      schemaVersion: futureVersionC,
+      home: { favorites: [{ componentName: "com.v3/.Main" }], favoritesAlign: "top" },
     });
     let failLoadC = true;
     const saveRawC = vi.fn(async () => {});
@@ -931,8 +947,334 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
 
     expect(saveRawC).not.toHaveBeenCalled();
     expect(controllerC.getSnapshot().hydrationPhase).toBe("unsupported_version");
-    expect(controllerC.getSnapshot().detectedSchemaVersion).toBe(2);
+    expect(controllerC.getSnapshot().detectedSchemaVersion).toBe(futureVersionC);
     expect(controllerC.getSnapshot().pendingEarlyOpCount).toBe(0);
     expect(controllerC.getSnapshot().settings).toEqual(createDefaultSettings());
+  });
+
+  it("migrates v1 native/mirror settings to v2 without unnecessary native writes and reverts failed appearance saves", async () => {
+    const v1Raw = JSON.stringify({
+      schemaVersion: 1,
+      home: {
+        favorites: [{ componentName: "com.fav/.Main", label: "Fav" }],
+        favoritesAlign: "center",
+      },
+    });
+    const mockMirror = createMockStorage({
+      initial: { [SETTINGS_MIRROR_STORAGE_KEY]: v1Raw },
+    });
+
+    let failSave = false;
+    let persistedRaw = v1Raw;
+    const saveRaw = vi.fn(async (raw: string) => {
+      if (failSave) {
+        throw new Error("DISK_WRITE_FAILED");
+      }
+      persistedRaw = raw;
+    });
+
+    const controller = createSettingsPersistenceController({
+      loadRaw: async () => persistedRaw,
+      saveRaw,
+      mirrorStorage: mockMirror.storage,
+      onStateChange: () => {},
+    });
+
+    await controller.hydrate();
+    // 読込だけで不要なネイティブ書き込みはせず、ミラーは最新 v2 へ更新される
+    expect(saveRaw).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().detectedSchemaVersion).toBe(1);
+    expect(controller.getSnapshot().settings.schemaVersion).toBe(SETTINGS_SCHEMA_VERSION);
+    expect(controller.getSnapshot().settings.home.favoritesAlign).toBe("center");
+    expect(JSON.parse(mockMirror.data.get(SETTINGS_MIRROR_STORAGE_KEY)!).schemaVersion).toBe(
+      SETTINGS_SCHEMA_VERSION,
+    );
+
+    // 外観変更が保存失敗した場合、画面上は変更を保持しつつ revertToPersisted で確実に元へ戻せる
+    failSave = true;
+    await controller.mutate((s) => setThemePreference(s, "dark"));
+    await controller.mutate((s) => setAccentColor(s, "#3B82F6"));
+    await controller.mutate((s) => setIconShape(s, "circle"));
+    expect(controller.getSnapshot().saveError).toContain("DISK_WRITE_FAILED");
+    expect(controller.getSnapshot().settings.appearance.theme).toBe("dark");
+    expect(controller.getSnapshot().settings.appearance.accentColor).toBe("#3B82F6");
+    expect(controller.getSnapshot().settings.appearance.iconShape).toBe("circle");
+
+    failSave = false;
+    await controller.revertToPersisted();
+    expect(controller.getSnapshot().saveError).toBeNull();
+    expect(controller.getSnapshot().settings.appearance).toEqual(createDefaultAppearanceSettings());
+    expect(controller.getSnapshot().settings.home.favoritesAlign).toBe("center");
+    expect(JSON.parse(persistedRaw).schemaVersion).toBe(SETTINGS_SCHEMA_VERSION);
+  });
+
+  it("preserves initialNativeAppearance across load_failed and unrelated early ops when localStorage mirror disagrees, then replays onto native truth on retryLoad", async () => {
+    const staleMirror: VaunchSettings = {
+      schemaVersion: SETTINGS_SCHEMA_VERSION,
+      home: {
+        favorites: [{ componentName: "com.old/.Main", label: "Old" }],
+        favoritesAlign: "top",
+      },
+      appearance: {
+        theme: "light",
+        homeItemSize: "small",
+        drawerItemSize: "large",
+        iconShape: "circle",
+        accentColor: "#E11D48",
+      },
+    };
+    const nativeTruth: VaunchSettings = {
+      schemaVersion: SETTINGS_SCHEMA_VERSION,
+      home: {
+        favorites: [{ componentName: "com.native/.Main", label: "Native" }],
+        favoritesAlign: "center",
+      },
+      appearance: {
+        theme: "dark",
+        homeItemSize: "large",
+        drawerItemSize: "small",
+        iconShape: "rounded",
+        accentColor: "#3B82F6",
+      },
+    };
+
+    const mockMirror = createMockStorage({
+      initial: { [SETTINGS_MIRROR_STORAGE_KEY]: serializeSettings(staleMirror) },
+    });
+
+    let failLoad = true;
+    const savedPayloads: string[] = [];
+    const saveRaw = vi.fn(async (raw: string) => {
+      savedPayloads.push(raw);
+    });
+
+    const controller = createSettingsPersistenceController({
+      loadRaw: async () => {
+        if (failLoad) {
+          throw new Error("NATIVE_READ_FAILED");
+        }
+        return serializeSettings(nativeTruth);
+      },
+      saveRaw,
+      mirrorStorage: mockMirror.storage,
+      initialNativeAppearance: {
+        theme: "dark",
+        accentColor: "#3B82F6",
+      },
+      onStateChange: () => {},
+    });
+
+    // 初期表示状態は古いミラーの light/#E11D48 ではなくネイティブ初期外観 dark/#3B82F6 を保持する
+    expect(controller.getSnapshot().hydrationPhase).toBe("pending");
+    expect(controller.getSnapshot().settings.appearance.theme).toBe("dark");
+    expect(controller.getSnapshot().settings.appearance.accentColor).toBe("#3B82F6");
+    expect(controller.getSnapshot().lastConfirmedSettings.appearance.theme).toBe("dark");
+    expect(controller.getSnapshot().lastConfirmedSettings.appearance.accentColor).toBe("#3B82F6");
+
+    // ハイドレーション失敗（load_failed）後も古いミラーで上書きされない
+    await controller.hydrate();
+    expect(controller.getSnapshot().hydrationPhase).toBe("load_failed");
+    expect(controller.getSnapshot().settings.appearance.theme).toBe("dark");
+    expect(controller.getSnapshot().settings.appearance.accentColor).toBe("#3B82F6");
+    expect(saveRaw).not.toHaveBeenCalled();
+
+    // 外観テーマ・アクセントと無関係な早期操作（お気に入り追加・配置変更・ホームサイズ変更）でも
+    // ネイティブ初期外観 dark/#3B82F6 が古いミラーへ巻き戻らない
+    await controller.mutate((s) =>
+      addFavorite(s, { componentName: "com.early/.Main", label: "Early" }),
+    );
+    await controller.mutate((s) => setFavoritesAlign(s, "bottom"));
+    await controller.mutate((s) => setHomeItemSize(s, "medium"));
+
+    expect(saveRaw).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().pendingEarlyOpCount).toBe(3);
+    expect(controller.getSnapshot().settings.appearance.theme).toBe("dark");
+    expect(controller.getSnapshot().settings.appearance.accentColor).toBe("#3B82F6");
+    expect(controller.getSnapshot().settings.appearance.homeItemSize).toBe("medium");
+
+    // 再読込が成功すると正本へ早期操作が順番に再適用され、ミラーも正本で修復される
+    failLoad = false;
+    await controller.retryLoad();
+
+    expect(controller.getSnapshot().hydrationPhase).toBe("ready");
+    expect(controller.getSnapshot().pendingEarlyOpCount).toBe(0);
+    expect(saveRaw).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(savedPayloads[0]) as VaunchSettings;
+    expect(saved.home.favorites.map((f) => f.componentName)).toEqual([
+      "com.native/.Main",
+      "com.early/.Main",
+    ]);
+    expect(saved.home.favoritesAlign).toBe("bottom");
+    expect(saved.appearance).toEqual({
+      theme: "dark",
+      homeItemSize: "medium",
+      drawerItemSize: "small",
+      iconShape: "rounded",
+      accentColor: "#3B82F6",
+    });
+    expect(mockMirror.data.get(SETTINGS_MIRROR_STORAGE_KEY)).toBe(savedPayloads[0]);
+  });
+
+  it("applies only explicit early appearance changes over initialNativeAppearance, reverts to initialNativeAppearance, and replays onto native truth on retryLoad", async () => {
+    const staleMirror: VaunchSettings = {
+      schemaVersion: SETTINGS_SCHEMA_VERSION,
+      home: { favorites: [], favoritesAlign: "bottom" },
+      appearance: {
+        theme: "light",
+        homeItemSize: "small",
+        drawerItemSize: "small",
+        iconShape: "system",
+        accentColor: "#E11D48",
+      },
+    };
+    const nativeTruth: VaunchSettings = {
+      schemaVersion: SETTINGS_SCHEMA_VERSION,
+      home: {
+        favorites: [{ componentName: "com.native/.Main", label: "Native" }],
+        favoritesAlign: "top",
+      },
+      appearance: {
+        theme: "dark",
+        homeItemSize: "large",
+        drawerItemSize: "medium",
+        iconShape: "rounded",
+        accentColor: "#3B82F6",
+      },
+    };
+
+    const mockMirror = createMockStorage({
+      initial: { [SETTINGS_MIRROR_STORAGE_KEY]: serializeSettings(staleMirror) },
+    });
+
+    let failLoad = true;
+    const savedPayloads: string[] = [];
+    const saveRaw = vi.fn(async (raw: string) => {
+      savedPayloads.push(raw);
+    });
+
+    const controller = createSettingsPersistenceController({
+      loadRaw: async () => {
+        if (failLoad) {
+          throw new Error("TEMP_IO_FAIL");
+        }
+        return serializeSettings(nativeTruth);
+      },
+      saveRaw,
+      mirrorStorage: mockMirror.storage,
+      initialNativeAppearance: {
+        theme: "dark",
+        accentColor: "#3b82f6",
+      },
+      onStateChange: () => {},
+    });
+
+    await controller.hydrate();
+    expect(controller.getSnapshot().hydrationPhase).toBe("load_failed");
+
+    // 明示的にアクセントカラーのみ変更すると、ネイティブ初期テーマ dark を保ったまま #0D9488 が反映される
+    await controller.mutate((s) => setAccentColor(s, "#0D9488"));
+    expect(controller.getSnapshot().settings.appearance.theme).toBe("dark");
+    expect(controller.getSnapshot().settings.appearance.accentColor).toBe("#0D9488");
+    expect(saveRaw).not.toHaveBeenCalled();
+
+    // 正本未確定中に元に戻すと古いミラー (#E11D48) ではなくネイティブ初期外観 (#3B82F6) へ戻る
+    await controller.revertToPersisted();
+    expect(controller.getSnapshot().pendingEarlyOpCount).toBe(0);
+    expect(controller.getSnapshot().settings.appearance.theme).toBe("dark");
+    expect(controller.getSnapshot().settings.appearance.accentColor).toBe("#3B82F6");
+
+    // 明示的にテーマのみ light へ変更（＋お気に入り追加）した状態で再読込が成功する
+    await controller.mutate((s) => setThemePreference(s, "light"));
+    await controller.mutate((s) =>
+      addFavorite(s, { componentName: "com.early/.Main", label: "Early" }),
+    );
+    expect(controller.getSnapshot().settings.appearance.theme).toBe("light");
+    expect(controller.getSnapshot().settings.appearance.accentColor).toBe("#3B82F6");
+
+    failLoad = false;
+    await controller.retryLoad();
+
+    expect(controller.getSnapshot().hydrationPhase).toBe("ready");
+    expect(saveRaw).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(savedPayloads[0]) as VaunchSettings;
+    expect(saved.home.favorites.map((f) => f.componentName)).toEqual([
+      "com.native/.Main",
+      "com.early/.Main",
+    ]);
+    expect(saved.home.favoritesAlign).toBe("top");
+    expect(saved.appearance).toEqual({
+      theme: "light",
+      homeItemSize: "large",
+      drawerItemSize: "medium",
+      iconShape: "rounded",
+      accentColor: "#3B82F6",
+    });
+  });
+
+  it("keeps native system/default boot appearance over stale dark mirror during load_failed and preserves future schema v3 protection on retryLoad", async () => {
+    const staleDarkMirror: VaunchSettings = {
+      schemaVersion: SETTINGS_SCHEMA_VERSION,
+      home: { favorites: [], favoritesAlign: "bottom" },
+      appearance: {
+        theme: "dark",
+        homeItemSize: "medium",
+        drawerItemSize: "medium",
+        iconShape: "system",
+        accentColor: "#E11D48",
+      },
+    };
+    const futureV3Raw = JSON.stringify({
+      schemaVersion: SETTINGS_SCHEMA_VERSION + 1,
+      home: { favorites: [{ componentName: "com.v3/.Main" }], favoritesAlign: "top" },
+      appearance: { theme: "dark", accentColor: "#3B82F6" },
+    });
+
+    const mockMirror = createMockStorage({
+      initial: { [SETTINGS_MIRROR_STORAGE_KEY]: serializeSettings(staleDarkMirror) },
+    });
+
+    let failLoad = true;
+    const saveRaw = vi.fn(async () => {});
+
+    const controller = createSettingsPersistenceController({
+      loadRaw: async () => {
+        if (failLoad) {
+          throw new Error("TEMP_IO_FAIL");
+        }
+        return futureV3Raw;
+      },
+      saveRaw,
+      mirrorStorage: mockMirror.storage,
+      initialNativeAppearance: {
+        theme: "system",
+        accentColor: null,
+      },
+      onStateChange: () => {},
+    });
+
+    // ネイティブ初期外観 system / null（既定色）が古いダークミラーより優先される
+    expect(controller.getSnapshot().settings.appearance.theme).toBe("system");
+    expect(controller.getSnapshot().settings.appearance.accentColor).toBe(DEFAULT_ACCENT_COLOR);
+
+    await controller.hydrate();
+    expect(controller.getSnapshot().hydrationPhase).toBe("load_failed");
+    expect(controller.getSnapshot().settings.appearance.theme).toBe("system");
+    expect(controller.getSnapshot().settings.appearance.accentColor).toBe(DEFAULT_ACCENT_COLOR);
+
+    // 外観以外の早期操作でも古いダークミラーへ戻らない
+    await controller.mutate((s) =>
+      addFavorite(s, { componentName: "com.early/.Main", label: "Early" }),
+    );
+    expect(controller.getSnapshot().settings.appearance.theme).toBe("system");
+    expect(controller.getSnapshot().settings.appearance.accentColor).toBe(DEFAULT_ACCENT_COLOR);
+
+    // 再読込で未来スキーマ v3 を検知した場合は早期操作を破棄して保護する
+    failLoad = false;
+    await controller.retryLoad();
+    expect(controller.getSnapshot().hydrationPhase).toBe("unsupported_version");
+    expect(controller.getSnapshot().detectedSchemaVersion).toBe(SETTINGS_SCHEMA_VERSION + 1);
+    expect(controller.getSnapshot().pendingEarlyOpCount).toBe(0);
+    expect(controller.getSnapshot().settings).toEqual(createDefaultSettings());
+    expect(saveRaw).not.toHaveBeenCalled();
   });
 });
