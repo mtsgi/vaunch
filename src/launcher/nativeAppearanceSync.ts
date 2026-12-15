@@ -1,8 +1,16 @@
 import type { ThemePreference } from "./settings";
+import type { SettingsHydrationPhase } from "./settingsSync";
 
 export interface NativeAppearanceTarget {
   theme: ThemePreference;
   accentColor: string;
+}
+
+export interface NativeAppearanceSyncGateInput {
+  hydrationPhase: SettingsHydrationPhase;
+  currentTarget: NativeAppearanceTarget;
+  initialTargetKey: string;
+  hasSyncedNativeBefore: boolean;
 }
 
 export interface NativeAppearanceSyncSnapshot {
@@ -29,6 +37,21 @@ export interface NativeAppearanceSyncController {
 
 export function serializeNativeAppearanceKey(target: NativeAppearanceTarget): string {
   return `${target.theme}|${target.accentColor}`;
+}
+
+/**
+ * 現在の設定スナップショットで Android ネイティブ側へ外観同期を実行すべきか判定する。
+ * - 正本確定後（ready / unsupported_version）は常に同期する。
+ * - 正本未確定（pending / load_failed）の間は、読込失敗や外観以外の早期操作で
+ *   ネイティブ起動背景を上書きしないよう、明示的なテーマ・アクセント変更（またはその取消）が
+ *   発生した場合にのみ同期する。
+ */
+export function shouldSyncNativeAppearance(input: NativeAppearanceSyncGateInput): boolean {
+  if (input.hydrationPhase === "ready" || input.hydrationPhase === "unsupported_version") {
+    return true;
+  }
+  const currentKey = serializeNativeAppearanceKey(input.currentTarget);
+  return currentKey !== input.initialTargetKey || input.hasSyncedNativeBefore;
 }
 
 /**

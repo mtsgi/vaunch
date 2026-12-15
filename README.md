@@ -321,11 +321,11 @@ adb shell dumpsys window windows | grep -E "Window #|mAttrs|mFrame|insets"
 ### 確認済み（開発環境 / 自動チェック・単体テスト・APK/実ブラウザ統合検証）
 
 - `vp run check`（Vize Corsa 型チェック・Vize lint・Oxlint・Vize fmt・Oxfmt）
-- `vp test --run`（14 ファイル・146 テスト：検索順位・グループ分け・IME/Enter ガード・ナビゲーション/設定子画面/Back/HOME・ジェスチャーおよび動的 OS 端除外・`viewport.ts` の Native 優先 IME/残留余白防止/浮動 IME/ピンチズーム除外/検索状態維持・時計・キャッシュ/WebAPK 更新除外・同期・`AutoSyncRetryController`・Perf サニタイズ・共通設定スキーマ v1→v2 移行/部分復旧/お気に入り・外観操作・設定競合制御・`IconLoader`・`appearance.ts` の全サーフェス/押下合成コントラスト補正/TS↔Kotlin ゴールデン一致/8 桁 HEX 拒否/`index.html` ブートスクリプト検証・`nativeAppearanceSync.ts` の成功確定/高速切替収束/失敗復帰再試行/元に戻す整合）
+- `vp test --run`（14 ファイル・150 テスト：検索順位・グループ分け・IME/Enter ガード・ナビゲーション/設定子画面/Back/HOME・ジェスチャーおよび動的 OS 端除外・`viewport.ts` の Native 優先 IME/残留余白防止/浮動 IME/ピンチズーム除外/検索状態維持・時計・キャッシュ/WebAPK 更新除外・同期・`AutoSyncRetryController`・Perf サニタイズ・共通設定スキーマ v1→v2 移行/部分復旧/お気に入り・外観操作・設定競合制御/ネイティブ初期外観の `load_failed`・無関係早期操作保持・`IconLoader`・`appearance.ts` の全サーフェス/押下合成コントラスト補正/TS↔Kotlin ゴールデン一致/8 桁 HEX 拒否/`index.html` ブートスクリプト検証・`nativeAppearanceSync.ts` の成功確定/正本未確定時ゲート/高速切替収束/失敗復帰再試行/元に戻す整合）
 - `vp build`（Vue 3.6 Pure Vapor ローカルバンドル出力）
 - `npx cap sync android`（`SystemBars.insetsHandling: "disable"` を含む Android 同期）
 - `./gradlew testDebugUnitTest assembleDebug`（Android JUnit テスト全 63 件：`SystemUiCoreTest` 17 件の API 24〜36 バー配色/カットアウト/WCAG AA コントラスト/OS 事前リサイズ重複防止/浮動 IME/世代追跡 `InsetsInjectionCoordinator`・UI スレッド完了保証ディスパッチャ・ブートスクリプト/オリジン制限・全サーフェス/押下合成コントラスト＆TS ゴールデン一致・ログ無害化・クラッシュループ判定・HOME Intent 保留制御・夜間モード判定・`SettingsStore`・`PackageChangeCoreTest`・`IconCacheCoreTest`、および Debug APK 生成）
-- 本番ビルド（`dist/`）ブラウザモック統合検証（Web モードおよび Android ネイティブモックブリッジ双方で、テーマ切替・ホーム/一覧サイズ独立変更・アイコン形状・再読み込み復元・`maxlength` 非切り詰め 8 桁 HEX 拒否・貼り付け/Enter/適用/blur 確定・コントラスト自動補正案内・お気に入り保持 2 段階リセット・破損復旧・v3 未来バージョン保護・破損/ズレミラー時の起動テーマ整合・`applyNativeAppearance` 失敗後の通常復帰自動再試行・高速連続切替収束・保存失敗からの元に戻す・生メタデータ閲覧・アイコンキャッシュ統計を確認）
+- 本番ビルド（`dist/`）ブラウザモック統合検証（Web モードおよび Android ネイティブモックブリッジ双方で、テーマ切替・ホーム/一覧サイズ独立変更・アイコン形状・再読み込み復元・`maxlength` 非切り詰め 8 桁 HEX 拒否・貼り付け/Enter/適用/blur 確定・コントラスト自動補正案内・お気に入り保持 2 段階リセット・破損復旧・v3 未来バージョン保護・破損/ズレミラー時の起動テーマ整合・ミラー不一致＋`load_failed`＋無関係早期操作＋明示的早期変更＋再読み込み成功・`applyNativeAppearance` 失敗後の通常復帰自動再試行・高速連続切替収束・保存失敗からの元に戻す・生メタデータ閲覧・アイコンキャッシュ統計を確認）
 
 ### 未検証（Android エミュレーター）
 

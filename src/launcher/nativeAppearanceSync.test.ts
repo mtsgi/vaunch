@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   createNativeAppearanceSyncController,
   serializeNativeAppearanceKey,
+  shouldSyncNativeAppearance,
   type NativeAppearanceTarget,
 } from "./nativeAppearanceSync";
 
@@ -297,5 +298,74 @@ describe("createNativeAppearanceSyncController", () => {
     expect(disposedCalls).toEqual([{ theme: "dark", accentColor: "#42B883" }]);
     expect(ctrl2.getSnapshot().confirmedKey).toBeNull();
     expect(onError2).not.toHaveBeenCalled();
+  });
+
+  it("gates native appearance sync before authoritative hydration unless theme or accent explicitly changed or reverted", () => {
+    const initial: NativeAppearanceTarget = { theme: "dark", accentColor: "#3B82F6" };
+    const initialKey = serializeNativeAppearanceKey(initial);
+
+    // pending / load_failed with unchanged appearance (e.g. initial load failure or unrelated early op) -> do NOT sync
+    expect(
+      shouldSyncNativeAppearance({
+        hydrationPhase: "pending",
+        currentTarget: initial,
+        initialTargetKey: initialKey,
+        hasSyncedNativeBefore: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldSyncNativeAppearance({
+        hydrationPhase: "load_failed",
+        currentTarget: initial,
+        initialTargetKey: initialKey,
+        hasSyncedNativeBefore: false,
+      }),
+    ).toBe(false);
+
+    // Explicit early theme or accent change during pending / load_failed -> MUST sync
+    expect(
+      shouldSyncNativeAppearance({
+        hydrationPhase: "load_failed",
+        currentTarget: { theme: "light", accentColor: "#3B82F6" },
+        initialTargetKey: initialKey,
+        hasSyncedNativeBefore: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldSyncNativeAppearance({
+        hydrationPhase: "pending",
+        currentTarget: { theme: "dark", accentColor: "#0D9488" },
+        initialTargetKey: initialKey,
+        hasSyncedNativeBefore: false,
+      }),
+    ).toBe(true);
+
+    // Reverting back to initialTargetKey after an explicit early appearance change -> MUST sync back
+    expect(
+      shouldSyncNativeAppearance({
+        hydrationPhase: "load_failed",
+        currentTarget: initial,
+        initialTargetKey: initialKey,
+        hasSyncedNativeBefore: true,
+      }),
+    ).toBe(true);
+
+    // Authoritative phases (ready / unsupported_version) -> always sync
+    expect(
+      shouldSyncNativeAppearance({
+        hydrationPhase: "ready",
+        currentTarget: initial,
+        initialTargetKey: initialKey,
+        hasSyncedNativeBefore: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldSyncNativeAppearance({
+        hydrationPhase: "unsupported_version",
+        currentTarget: { theme: "system", accentColor: "#42B883" },
+        initialTargetKey: serializeNativeAppearanceKey({ theme: "system", accentColor: "#42B883" }),
+        hasSyncedNativeBefore: false,
+      }),
+    ).toBe(true);
   });
 });

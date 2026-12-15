@@ -37,7 +37,11 @@ import {
   sortApps,
   type FormattedMetadataEntry,
 } from "./launcher/logic";
-import { createNativeAppearanceSyncController } from "./launcher/nativeAppearanceSync";
+import {
+  createNativeAppearanceSyncController,
+  serializeNativeAppearanceKey,
+  shouldSyncNativeAppearance,
+} from "./launcher/nativeAppearanceSync";
 import {
   applyExplicitHomeIntent,
   applyLaunchSuccessReset,
@@ -63,7 +67,6 @@ import { emitPerf, nextVueMountId, scheduleAfterPaint } from "./launcher/perf";
 import {
   addFavorite,
   createFavoriteEntryFromApp,
-  DEFAULT_ACCENT_COLOR,
   isFavoriteComponent,
   moveFavoriteByComponent,
   removeFavorite,
@@ -141,11 +144,14 @@ let vueMountId = 0;
 let favoritesIconsReadyReported = false;
 let favoritesIconsStartedAt: number | null = null;
 
-// 共通設定ストア（Android は SharedPreferences 正本＋localStorage 同期ミラー、Web は localStorage）
+const initialNativeBootAppearance = readNativeBootAppearance();
+
+// 共通設定ストア（Android は SharedPreferences 正本＋localStorage 同期ミラー＋ネイティブ初期外観、Web は localStorage）
 const settingsController = createSettingsPersistenceController({
   loadRaw: () => Launcher.loadSettings().then((res) => res.raw),
   saveRaw: (raw) => Launcher.saveSettings({ raw }).then(() => undefined),
   mirrorStorage: androidPlatform ? storage : null,
+  initialNativeAppearance: initialNativeBootAppearance,
   formatError: getPluginErrorMessage,
   onStateChange: (snapshot) => {
     settingsSnapshot.value = snapshot;
@@ -186,11 +192,14 @@ const settingsController = createSettingsPersistenceController({
 });
 
 const settingsSnapshot = ref<SettingsPersistenceSnapshot>(settingsController.getSnapshot());
+const initialAppearanceKey = serializeNativeAppearanceKey({
+  theme: settingsSnapshot.value.settings.appearance.theme,
+  accentColor: settingsSnapshot.value.settings.appearance.accentColor,
+});
 
 const systemDarkMediaQuery = getSystemDarkMediaQuery();
 const systemIsDark = ref<boolean>(systemDarkMediaQuery?.matches ?? false);
 const previewAccentColor = ref<string | null>(null);
-const initialNativeBootAppearance = readNativeBootAppearance();
 
 const nativeAppearanceSync = createNativeAppearanceSyncController({
   apply: ({ theme, accentColor }) => Launcher.applyNativeAppearance({ theme, accentColor }),
@@ -311,25 +320,9 @@ const favoritesAlign = computed<FavoritesAlign>(
   () => settingsSnapshot.value.settings.home.favoritesAlign,
 );
 
-const appearanceSettings = computed<AppearanceSettingsV2>(() => {
-  const snapshot = settingsSnapshot.value;
-  const base = snapshot.settings.appearance;
-  // 初期正本読込完了前（hydrationPhase="pending" かつ早期操作なし）は、
-  // ネイティブが SharedPreferences 正本から直接注入したテーマ・アクセントを優先し、
-  // localStorage ミラーの欠損・破損・ズレによる初回描画のちらつきを防ぐ
-  if (
-    snapshot.hydrationPhase === "pending" &&
-    snapshot.pendingEarlyOpCount === 0 &&
-    initialNativeBootAppearance !== null
-  ) {
-    return {
-      ...base,
-      theme: initialNativeBootAppearance.theme,
-      accentColor: initialNativeBootAppearance.accentColor ?? DEFAULT_ACCENT_COLOR,
-    };
-  }
-  return base;
-});
+const appearanceSettings = computed<AppearanceSettingsV2>(
+  () => settingsSnapshot.value.settings.appearance,
+);
 
 const effectiveDark = computed<boolean>(() =>
   resolveEffectiveDark(appearanceSettings.value.theme, systemIsDark.value),
@@ -1405,16 +1398,20 @@ function handleCloseSettingsSubpage(): void {
 
 function syncNativeAppearanceIfNeeded(retryOnSameTarget = false): void {
   const snapshot = settingsSnapshot.value;
-  // 初期正本読込完了前（hydrationPhase="pending" かつ早期操作なし）は、
-  // MainActivity.onCreate() が正本から直接復元したテーマを古いミラーで上書きしない
-  if (snapshot.hydrationPhase === "pending" && snapshot.pendingEarlyOpCount === 0) {
+  const { theme, accentColor } = snapshot.settings.appearance;
+  const shouldSync = shouldSyncNativeAppearance({
+    hydrationPhase: snapshot.hydrationPhase,
+    currentTarget: { theme, accentColor },
+    initialTargetKey: initialAppearanceKey,
+    hasSyncedNativeBefore: nativeAppearanceSync.getSnapshot().desiredKey !== null,
+  });
+  if (!shouldSync) {
     return;
   }
   markAppearanceHydrated();
   if (!androidPlatform || isUnmounted) {
     return;
   }
-  const { theme, accentColor } = snapshot.settings.appearance;
   void nativeAppearanceSync.requestSync({ theme, accentColor });
   if (retryOnSameTarget) {
     void nativeAppearanceSync.retryIfNeeded();
@@ -1445,7 +1442,6 @@ watch(
     settingsSnapshot.value.settings.appearance.theme,
     settingsSnapshot.value.settings.appearance.accentColor,
     settingsSnapshot.value.hydrationPhase,
-    settingsSnapshot.value.pendingEarlyOpCount,
   ],
   (_next, prev) => {
     const phaseChanged = prev !== undefined && prev[2] !== settingsSnapshot.value.hydrationPhase;
