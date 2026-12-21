@@ -1,5 +1,6 @@
 import {
   areSettingsEquivalent,
+  cloneBackgroundSettings,
   cloneSettings,
   createDefaultSettings,
   DEFAULT_ACCENT_COLOR,
@@ -9,6 +10,7 @@ import {
   saveSettingsMirror,
   serializeSettings,
   SETTINGS_SCHEMA_VERSION,
+  type BackgroundSettingsV3,
   type MirrorLoadStatus,
   type SettingsParseStatus,
   type ThemePreference,
@@ -24,6 +26,7 @@ export type SettingsMirrorSyncState = "idle" | "synced" | "write_failed" | "unav
 export interface InitialNativeAppearanceSeed {
   theme: ThemePreference;
   accentColor: string | null;
+  background?: BackgroundSettingsV3 | null;
 }
 
 export interface SettingsPersistenceSnapshot {
@@ -53,7 +56,7 @@ export interface SettingsPersistenceControllerOptions {
   /**
    * Android ネイティブ (DOCUMENT_START_SCRIPT) が SharedPreferences 正本から直接注入した初期外観。
    * localStorage ミラーの欠損・破損・不一致時でも、正本確定前（pending / load_failed や
-   * 外観以外の早期操作・元に戻す操作を含む）の初期表示状態でネイティブ側のテーマ・アクセントを保持する。
+   * 外観以外の早期操作・元に戻す操作を含む）の初期表示状態でネイティブ側のテーマ・アクセント・背景を保持する。
    */
   initialNativeAppearance?: InitialNativeAppearanceSeed | null;
   onStateChange: (snapshot: SettingsPersistenceSnapshot) => void;
@@ -108,6 +111,7 @@ function applyInitialNativeAppearance(
     seed.accentColor !== null
       ? (normalizeStoredHexColor(seed.accentColor) ?? DEFAULT_ACCENT_COLOR)
       : DEFAULT_ACCENT_COLOR;
+  const background = seed.background ? cloneBackgroundSettings(seed.background) : cloned.background;
   return {
     ...cloned,
     appearance: {
@@ -115,6 +119,7 @@ function applyInitialNativeAppearance(
       theme,
       accentColor,
     },
+    background,
   };
 }
 

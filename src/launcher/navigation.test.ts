@@ -290,4 +290,49 @@ describe("launcher navigation state machine", () => {
     expect(homeReset.next.settingsOpen).toBe(false);
     expect(homeReset.next.settingsSubpage).toBeNull();
   });
+
+  it("supports background settings and real-wallpaper preview with Back stepping (preview -> background -> settings -> home) and HOME reset", () => {
+    let state = openSettingsState(createInitialNavigationState());
+    state = openSettingsSubpageState(state, "background");
+    expect(getActiveLayer(state)).toBe("settings_subpage");
+    expect(state.settingsSubpage).toBe("background");
+
+    state = openSettingsSubpageState(state, "background_preview");
+    expect(getActiveLayer(state)).toBe("wallpaper_preview");
+    expect(state.settingsSubpage).toBe("background_preview");
+
+    // 1st Back returns from preview to background settings
+    const back1 = resolveBackAction(state);
+    expect(back1.outcome).toBe("closed_wallpaper_preview");
+    expect(getActiveLayer(back1.next)).toBe("settings_subpage");
+    expect(back1.next.settingsSubpage).toBe("background");
+
+    // 2nd Back returns from background settings to settings top
+    const back2 = resolveBackAction(back1.next);
+    expect(back2.outcome).toBe("closed_settings_subpage");
+    expect(getActiveLayer(back2.next)).toBe("settings");
+    expect(back2.next.settingsSubpage).toBeNull();
+
+    // 3rd Back returns from settings top to home
+    const back3 = resolveBackAction(back2.next);
+    expect(back3.outcome).toBe("closed_settings");
+    expect(getActiveLayer(back3.next)).toBe("home");
+
+    // Explicit HOME Intent from wallpaper preview jumps directly to home
+    const inPreviewAgain = openSettingsSubpageState(
+      openSettingsSubpageState(openSettingsState(back3.next), "background"),
+      "background_preview",
+    );
+    const homeReset = applyExplicitHomeIntent(inPreviewAgain, { seq: 20 });
+    expect(homeReset.applied).toBe(true);
+    expect(getActiveLayer(homeReset.next)).toBe("home");
+    expect(homeReset.next.settingsOpen).toBe(false);
+    expect(homeReset.next.settingsSubpage).toBeNull();
+
+    // closeSettingsSubpageState steps background_preview -> background -> null
+    const closedPreview = closeSettingsSubpageState(inPreviewAgain);
+    expect(closedPreview.settingsSubpage).toBe("background");
+    const closedBg = closeSettingsSubpageState(closedPreview);
+    expect(closedBg.settingsSubpage).toBeNull();
+  });
 });

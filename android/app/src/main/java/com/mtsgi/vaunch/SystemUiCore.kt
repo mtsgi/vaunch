@@ -33,6 +33,7 @@ enum class SystemUiThemeMode(val id: String) {
 data class NativeAppearancePreference(
     val themeMode: SystemUiThemeMode = SystemUiThemeMode.SYSTEM,
     val accentColorRgb: Int? = null,
+    val background: NativeBackgroundPreference = NativeBackgroundPreference(),
 )
 
 enum class DisplayCutoutPolicy {
@@ -84,12 +85,14 @@ data class SystemUiPalette(
 
 /**
  * システムバー・ウィンドウ背景の要求仕様。
- * #6 ではシステム連動の SOLID のみ使用するが、#9（明示的ライト/ダーク）および
- * #10（壁紙透過・バー個別明暗・ナビバーコントラスト強制）へそのまま拡張できる境界を持つ。
+ * #9（明示的ライト/ダーク）および #10（壁紙透過・FLAG_SHOW_WALLPAPER/PixelFormat 分離・
+ * バー個別明暗・ナビバーコントラスト強制）を一元表現する。
  */
 data class SystemUiAppearanceSpec(
     val isDark: Boolean,
     val surfaceMode: SystemUiSurfaceMode = SystemUiSurfaceMode.SOLID,
+    val showWallpaperFlagOverride: Boolean? = null,
+    val windowFormatTranslucentOverride: Boolean? = null,
     val lightStatusBarIconsOverride: Boolean? = null,
     val lightNavigationBarIconsOverride: Boolean? = null,
     val enforceNavigationBarContrastOverride: Boolean? = null,
@@ -99,6 +102,9 @@ data class ResolvedSystemUiAppearance(
     val apiLevel: Int,
     val isDark: Boolean,
     val surfaceMode: SystemUiSurfaceMode,
+    val showWallpaperFlag: Boolean,
+    val windowFormatTranslucent: Boolean,
+    val disableWallpaperTouchEvents: Boolean,
     val decorBackgroundColor: Int,
     val webViewBackgroundColor: Int,
     val statusBarColor: Int,
@@ -599,12 +605,12 @@ internal fun dispatchInsetsInjectionAttempt(
  * ネイティブ外観反映を UI スレッド上で完了させてから resolve する純粋ディスパッチャ。
  * Activity が利用不可・終了中・破棄済み、または適用時に例外が発生した場合は適切なコードで reject する。
  */
-internal fun dispatchNativeAppearanceApply(
+internal fun <T> dispatchNativeAppearanceApply(
     isActivityAvailable: () -> Boolean,
     isOnMainThread: () -> Boolean,
     postToMainThread: (Runnable) -> Unit,
-    applyOnMainThread: () -> Unit,
-    onResolve: () -> Unit,
+    applyOnMainThread: () -> T,
+    onResolve: (T) -> Unit,
     onReject: (message: String, code: String, error: Throwable?) -> Unit,
 ) {
     if (!isActivityAvailable()) {
@@ -617,8 +623,8 @@ internal fun dispatchNativeAppearanceApply(
             return@Runnable
         }
         try {
-            applyOnMainThread()
-            onResolve()
+            val result = applyOnMainThread()
+            onResolve(result)
         } catch (error: Throwable) {
             onReject(
                 "Failed to apply native appearance (${error.javaClass.simpleName}).",
@@ -657,7 +663,7 @@ object SystemUiCore {
     /** ライトモード操作シート背景スクリム（#0F1115 @ 25% -> #BEBFC1、60% 黒アイコンで 4.64:1） */
     const val LIGHT_SHEET_SCRIM_COLOR: Int = 0x400F1115
 
-    const val CURRENT_SETTINGS_SCHEMA_VERSION: Int = 2
+    const val CURRENT_SETTINGS_SCHEMA_VERSION: Int = 3
     const val DEFAULT_ACCENT_RGB: Int = 0x42B883
 
     /** WCAG 2.1 AA 通常テキスト基準 */
@@ -784,27 +790,34 @@ object SystemUiCore {
 
     /**
      * WebView の document-start で実行し、localStorage ミラーの欠損・破損・ズレ時でも
-     * index.html の初回描画テーマを SharedPreferences 正本と一致させる最小スクリプトを生成する。
+     * index.html の初回描画テーマ・壁紙サーフェスを SharedPreferences 正本と一致させる最小スクリプトを生成する。
      */
-    fun buildDocumentStartAppearanceScript(pref: NativeAppearancePreference): String {
-        val accentJson = pref.accentColorRgb?.let { "\"${formatHexColorRgb(it)}\"" } ?: "null"
-        return "window.__VAUNCH_NATIVE_BOOT_APPEARANCE__={theme:\"${pref.themeMode.id}\",accentColor:$accentJson};"
+    fun buildDocumentStartAppearanceScript(
+        pref: NativeAppearancePreference,
+        surfaceMode: SystemUiSurfaceMode = SystemUiSurfaceMode.SOLID,
+        wallpaperSupported: Boolean? = null,
+    ): String {
+        val payload = buildBootAppearanceJsObject(pref, surfaceMode, wallpaperSupported)
+        return "window.__VAUNCH_NATIVE_BOOT_APPEARANCE__=$payload;"
     }
 
     /**
      * DOCUMENT_START_SCRIPT 非対応の旧 WebView 向けフォールバック注入スクリプト。
      * 既に JS/Vue がハイドレーションまたは更新済みの場合は上書きせずスキップする。
      */
-    fun buildLegacyBootAppearanceScript(pref: NativeAppearancePreference): String {
-        val accentJson = pref.accentColorRgb?.let { "\"${formatHexColorRgb(it)}\"" } ?: "null"
-        return buildString(320) {
-            append("(function(){try{var p={theme:\"")
-            append(pref.themeMode.id)
-            append("\",accentColor:")
-            append(accentJson)
-            append("};window.__VAUNCH_NATIVE_BOOT_APPEARANCE__=p;")
+    fun buildLegacyBootAppearanceScript(
+        pref: NativeAppearancePreference,
+        surfaceMode: SystemUiSurfaceMode = SystemUiSurfaceMode.SOLID,
+        wallpaperSupported: Boolean? = null,
+    ): String {
+        val payload = buildBootAppearanceJsObject(pref, surfaceMode, wallpaperSupported)
+        return buildString(480) {
+            append("(function(){try{var p=")
+            append(payload)
+            append(";window.__VAUNCH_NATIVE_BOOT_APPEARANCE__=p;")
             append("if(window.__VAUNCH_APPEARANCE_HYDRATED__){return\"skipped\";}")
             append("var d=document,r=d&&d.documentElement;if(!r||!r.style){return\"no_dom\";}")
+            append("if(p.surface===\"wallpaper\"){r.dataset.surface=\"wallpaper\";}else{delete r.dataset.surface;}")
             append("if(p.theme===\"light\"||p.theme===\"dark\"){")
             append("r.dataset.theme=p.theme;r.style.colorScheme=p.theme;")
             append("var m=d.querySelector('meta[name=\"color-scheme\"]');if(m){m.setAttribute(\"content\",p.theme);}")
@@ -812,6 +825,19 @@ object SystemUiCore {
             append("var m2=d.querySelector('meta[name=\"color-scheme\"]');if(m2){m2.setAttribute(\"content\",\"light dark\");}}")
             append("return\"applied\";}catch(_e){return\"error\";}})();")
         }
+    }
+
+    private fun buildBootAppearanceJsObject(
+        pref: NativeAppearancePreference,
+        surfaceMode: SystemUiSurfaceMode,
+        wallpaperSupported: Boolean?,
+    ): String {
+        val accentJson = pref.accentColorRgb?.let { "\"${formatHexColorRgb(it)}\"" } ?: "null"
+        val surfaceId = if (surfaceMode == SystemUiSurfaceMode.WALLPAPER) "wallpaper" else "solid"
+        val supportedJson = wallpaperSupported?.toString() ?: "null"
+        val bg = pref.background
+        val safeOpacity = bg.wallpaperOverlayOpacity.coerceIn(0, 100)
+        return "{theme:\"${pref.themeMode.id}\",accentColor:$accentJson,surface:\"$surfaceId\",wallpaperSupported:$supportedJson,background:{mode:\"${bg.mode.id}\",wallpaperTextColor:\"${bg.wallpaperTextColor.id}\",wallpaperOverlayMode:\"${bg.wallpaperOverlayMode.id}\",wallpaperOverlayOpacity:$safeOpacity}}"
     }
 
     /**
@@ -874,10 +900,11 @@ object SystemUiCore {
     }
 
     /**
-     * SharedPreferences 正本 JSON から起動時・フォールバック画面用の外観設定を安全に抽出する。
+     * SharedPreferences 正本 JSON から起動時・フォールバック画面用の外観・背景設定を安全に抽出する。
      * - 空・破損 JSON・不正 schemaVersion・未来バージョン (> CURRENT_SETTINGS_SCHEMA_VERSION) は
-     *   安全に既定値（SYSTEM + 既定アクセント）へフォールバックする。
-     * - TypeScript (settings.ts) および index.html のスキーマ判定と整合させる（v1 は既定外観、v2 のみ抽出）。
+     *   安全に既定値（SYSTEM + 既定アクセント + 単色背景）へフォールバックする。
+     * - TypeScript (settings.ts) および index.html のスキーマ判定と整合させる
+     *   （v1 は既定外観、v2 は appearance のみ、v3 は appearance と background をフィールド単位でサニタイズ抽出）。
      * - Android フレームワーク非依存の純粋パーサのため JVM 単体テストでもそのまま検証可能。
      */
     fun parseNativeAppearanceFromSettingsJson(raw: String?): NativeAppearancePreference {
@@ -885,40 +912,142 @@ object SystemUiCore {
             return NativeAppearancePreference()
         }
         val root = MinimalJsonParser(raw).parseRootObject() ?: return NativeAppearancePreference()
-        val versionNum = when (val rawVersion = root["schemaVersion"]) {
-            is Long -> rawVersion
-            is Double -> {
-                if (
-                    rawVersion.isFinite() &&
-                    rawVersion == kotlin.math.floor(rawVersion) &&
-                    rawVersion >= 1.0 &&
-                    rawVersion <= Int.MAX_VALUE.toDouble()
-                ) {
-                    rawVersion.toLong()
-                } else {
-                    return NativeAppearancePreference()
-                }
-            }
-            else -> return NativeAppearancePreference()
-        }
+        val versionNum = parsePositiveIntLong(root["schemaVersion"]) ?: return NativeAppearancePreference()
         if (versionNum < 1L || versionNum > CURRENT_SETTINGS_SCHEMA_VERSION.toLong()) {
             return NativeAppearancePreference()
         }
         if (versionNum == 1L) {
             return NativeAppearancePreference()
         }
+
         @Suppress("UNCHECKED_CAST")
-        val appearance = root["appearance"] as? Map<String, Any?> ?: return NativeAppearancePreference()
-        val themeMode = SystemUiThemeMode.fromId(appearance["theme"] as? String)
-        val accentColorRgb = parseHexColorRgb(appearance["accentColor"] as? String)
+        val appearance = root["appearance"] as? Map<String, Any?>
+        val themeMode = SystemUiThemeMode.fromId(appearance?.get("theme") as? String)
+        val accentColorRgb = parseHexColorRgb(appearance?.get("accentColor") as? String)
+
+        val background = if (versionNum >= 3L) {
+            @Suppress("UNCHECKED_CAST")
+            val bg = root["background"] as? Map<String, Any?>
+            if (bg != null) {
+                NativeBackgroundPreference(
+                    mode = HomeBackgroundMode.fromId(bg["mode"] as? String),
+                    wallpaperTextColor = WallpaperTextColorMode.fromId(bg["wallpaperTextColor"] as? String),
+                    wallpaperOverlayMode = WallpaperOverlayMode.fromId(bg["wallpaperOverlayMode"] as? String),
+                    wallpaperOverlayOpacity = WallpaperCore.sanitizeOverlayOpacity(
+                        parseNonNegativeIntLong(bg["wallpaperOverlayOpacity"]),
+                    ),
+                )
+            } else {
+                NativeBackgroundPreference()
+            }
+        } else {
+            NativeBackgroundPreference()
+        }
+
         return NativeAppearancePreference(
             themeMode = themeMode,
             accentColorRgb = accentColorRgb,
+            background = background,
         )
     }
 
     /**
-     * API 24〜36 および単色／将来の壁紙モードに応じたシステムバー・ウィンドウ外観を決定する。
+     * applyNativeAppearance の bootBackground 引数を厳密検証して NativeBackgroundPreference へ変換する。
+     * 1 項目でも不正な型・値・範囲外（0..100 外）があれば null を返す。
+     */
+    fun parseBootBackgroundFields(
+        rawMode: String?,
+        rawTextColor: String?,
+        rawOverlayMode: String?,
+        rawOverlayOpacity: Any?,
+    ): NativeBackgroundPreference? {
+        val mode = HomeBackgroundMode.fromIdOrNull(rawMode) ?: return null
+        val textColor = WallpaperTextColorMode.fromIdOrNull(rawTextColor) ?: return null
+        val overlayMode = WallpaperOverlayMode.fromIdOrNull(rawOverlayMode) ?: return null
+        val opacityLong = when (rawOverlayOpacity) {
+            is Int -> rawOverlayOpacity.toLong()
+            is Long -> rawOverlayOpacity
+            is Double -> {
+                if (
+                    rawOverlayOpacity.isFinite() &&
+                    rawOverlayOpacity == kotlin.math.floor(rawOverlayOpacity)
+                ) {
+                    rawOverlayOpacity.toLong()
+                } else {
+                    null
+                }
+            }
+            else -> null
+        } ?: return null
+        if (opacityLong < 0L || opacityLong > 100L) {
+            return null
+        }
+        return NativeBackgroundPreference(
+            mode = mode,
+            wallpaperTextColor = textColor,
+            wallpaperOverlayMode = overlayMode,
+            wallpaperOverlayOpacity = opacityLong.toInt(),
+        )
+    }
+
+    /**
+     * applyNativeAppearance から渡された保存済み背景設定を NativeAppearancePreference へ反映する。
+     * - bootBackground が明示された場合は background 全 4 項目を更新する。
+     * - bootBackground が null（初期読込前・読込失敗・未確定状態・未来スキーマ保護中等）の場合は、
+     *   既存の background を維持してプレビュードラフトや未確定状態で上書きしない。
+     * - 後方互換として bootBackground == null かつ bootBackgroundMode != null の場合のみ mode を更新する。
+     */
+    fun mergeBootAppearancePreference(
+        current: NativeAppearancePreference,
+        themeMode: SystemUiThemeMode,
+        accentColorRgb: Int?,
+        bootBackground: NativeBackgroundPreference? = null,
+        bootBackgroundMode: HomeBackgroundMode? = null,
+    ): NativeAppearancePreference {
+        val nextBackground = when {
+            bootBackground != null -> bootBackground.copy(
+                wallpaperOverlayOpacity = bootBackground.wallpaperOverlayOpacity.coerceIn(0, 100),
+            )
+            bootBackgroundMode != null -> current.background.copy(mode = bootBackgroundMode)
+            else -> current.background
+        }
+        return NativeAppearancePreference(
+            themeMode = themeMode,
+            accentColorRgb = accentColorRgb,
+            background = nextBackground,
+        )
+    }
+
+    private fun parsePositiveIntLong(raw: Any?): Long? {
+        val parsed = parseNonNegativeIntLong(raw) ?: return null
+        return if (parsed >= 1L) parsed else null
+    }
+
+    private fun parseNonNegativeIntLong(raw: Any?): Long? {
+        return when (raw) {
+            is Long -> if (raw >= 0L) raw else null
+            is Double -> {
+                if (
+                    raw.isFinite() &&
+                    raw == kotlin.math.floor(raw) &&
+                    raw >= 0.0 &&
+                    raw <= Int.MAX_VALUE.toDouble()
+                ) {
+                    raw.toLong()
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * API 24〜36 および単色／壁紙モードに応じたシステムバー・ウィンドウ外観・透過フラグを決定する。
+     * - API 24〜33 では公開 API でライブ壁紙へのタッチ転送を無効化できないため、
+     *   プライバシー優先で SOLID（不透明画面）時には FLAG_SHOW_WALLPAPER を必ず解除する。
+     * - API 34+ では setWallpaperTouchEventsEnabled(false) が使えるため、
+     *   showWallpaperFlagOverride=true の指定を尊重して遷移時の点滅を防ぎつつタッチ転送を遮断する。
      */
     fun resolveAppearance(
         apiLevel: Int,
@@ -926,6 +1055,21 @@ object SystemUiCore {
     ): ResolvedSystemUiAppearance {
         val palette = paletteFor(spec.isDark)
         val isWallpaper = spec.surfaceMode == SystemUiSurfaceMode.WALLPAPER
+
+        val requestedShowWallpaper = spec.showWallpaperFlagOverride ?: isWallpaper
+        val showWallpaperFlag = if (isWallpaper) {
+            true
+        } else if (apiLevel >= 34) {
+            requestedShowWallpaper
+        } else {
+            false
+        }
+        val windowFormatTranslucent = if (isWallpaper) {
+            true
+        } else {
+            spec.windowFormatTranslucentOverride ?: false
+        }
+        val disableWallpaperTouchEvents = apiLevel >= 34 && showWallpaperFlag
 
         val decorBg = if (isWallpaper) TRANSPARENT_COLOR else palette.backgroundColor
         val webViewBg = if (isWallpaper) TRANSPARENT_COLOR else palette.backgroundColor
@@ -953,6 +1097,9 @@ object SystemUiCore {
             apiLevel = apiLevel,
             isDark = spec.isDark,
             surfaceMode = spec.surfaceMode,
+            showWallpaperFlag = showWallpaperFlag,
+            windowFormatTranslucent = windowFormatTranslucent,
+            disableWallpaperTouchEvents = disableWallpaperTouchEvents,
             decorBackgroundColor = decorBg,
             webViewBackgroundColor = webViewBg,
             statusBarColor = TRANSPARENT_COLOR,

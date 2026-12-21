@@ -143,9 +143,55 @@ export interface IconCacheStats {
   diskEntries: number;
 }
 
+export type WallpaperKind = "static" | "live" | "unknown";
+
+export type WallpaperColorSource = "hints" | "palette" | "unavailable";
+
+export type WallpaperUnavailableReason =
+  | "web_environment"
+  | "not_supported"
+  | "service_unavailable"
+  | "window_error"
+  | null;
+
+export interface WallpaperStateSnapshot {
+  supported: boolean;
+  unavailableReason: WallpaperUnavailableReason;
+  wallpaperKind: WallpaperKind;
+  canOpenWallpaperPicker: boolean;
+  setWallpaperAllowed: boolean;
+  touchEventsControlSupported: boolean;
+  colorSource: WallpaperColorSource;
+  supportsDarkText: boolean | null;
+  primaryLuminance: number | null;
+  luminanceSpread: number | null;
+  seq: number;
+}
+
+export interface ApplyNativeAppearanceBootBackground {
+  mode: "solid" | "wallpaper";
+  wallpaperTextColor: "auto" | "white" | "black";
+  wallpaperOverlayMode: "auto" | "manual";
+  wallpaperOverlayOpacity: number;
+}
+
 export interface ApplyNativeAppearanceOptions {
   theme: "system" | "light" | "dark";
   accentColor?: string;
+  surfaceMode?: "solid" | "wallpaper";
+  showWallpaperFlag?: boolean;
+  windowFormatTranslucent?: boolean;
+  lightStatusBarIcons?: boolean | null;
+  lightNavigationBarIcons?: boolean | null;
+  enforceNavigationBarContrast?: boolean | null;
+  bootBackground?: ApplyNativeAppearanceBootBackground | null;
+  bootBackgroundMode?: "solid" | "wallpaper";
+}
+
+export interface ApplyNativeAppearanceResult {
+  effectiveSurfaceMode: "solid" | "wallpaper";
+  wallpaperSupported: boolean;
+  unavailableReason: WallpaperUnavailableReason;
 }
 
 export interface LauncherPlugin {
@@ -165,7 +211,13 @@ export interface LauncherPlugin {
   ackAppsChanged(options: { seq: number }): Promise<AckAppsChangedResult>;
   loadSettings(): Promise<LoadSettingsResult>;
   saveSettings(options: { raw: string }): Promise<SaveSettingsResult>;
-  applyNativeAppearance(options: ApplyNativeAppearanceOptions): Promise<void>;
+  applyNativeAppearance(
+    options: ApplyNativeAppearanceOptions,
+  ): Promise<ApplyNativeAppearanceResult>;
+  getWallpaperState(options?: { refresh?: boolean }): Promise<WallpaperStateSnapshot>;
+  retryWallpaperDisplay(): Promise<WallpaperStateSnapshot>;
+  setWallpaperMonitoring(options: { enabled: boolean }): Promise<void>;
+  openWallpaperPicker(): Promise<void>;
   isDefaultHome(): Promise<{ value: boolean }>;
   requestDefaultHome(): Promise<void>;
   logPerfEvent(options: PerfEventPayload): Promise<void>;
@@ -177,6 +229,10 @@ export interface LauncherPlugin {
   addListener(
     eventName: "appsChanged",
     listenerFunc: (payload: AppsChangedPayload) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "wallpaperChanged",
+    listenerFunc: (payload: WallpaperStateSnapshot) => void,
   ): Promise<PluginListenerHandle>;
 }
 

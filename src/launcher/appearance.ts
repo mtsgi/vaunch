@@ -1,10 +1,16 @@
 import {
+  createDefaultBackgroundSettings,
   DEFAULT_ACCENT_COLOR,
   normalizeStoredHexColor,
+  normalizeStoredOverlayOpacity,
   type AppearanceSettingsV2,
+  type BackgroundSettingsV3,
+  type HomeBackgroundMode,
   type IconMaskShape,
   type ItemSizePreset,
   type ThemePreference,
+  type WallpaperOverlayMode,
+  type WallpaperTextColorMode,
 } from "./settings";
 
 export interface RgbColor {
@@ -41,6 +47,9 @@ export interface ResolvedThemeAccent {
 export interface NativeBootAppearance {
   theme: ThemePreference;
   accentColor: string | null;
+  surface?: "solid" | "wallpaper";
+  wallpaperSupported?: boolean | null;
+  background?: BackgroundSettingsV3 | null;
 }
 
 export interface AccentColorInputValidation {
@@ -497,6 +506,35 @@ interface VaunchBootAppearanceWindow extends Window {
   __VAUNCH_APPEARANCE_HYDRATED__?: boolean;
 }
 
+function parseBootBackgroundSeed(raw: unknown): BackgroundSettingsV3 | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate = raw as Record<string, unknown>;
+  const defaults = createDefaultBackgroundSettings();
+  const mode: HomeBackgroundMode =
+    candidate.mode === "solid" || candidate.mode === "wallpaper" ? candidate.mode : defaults.mode;
+  const wallpaperTextColor: WallpaperTextColorMode =
+    candidate.wallpaperTextColor === "auto" ||
+    candidate.wallpaperTextColor === "white" ||
+    candidate.wallpaperTextColor === "black"
+      ? candidate.wallpaperTextColor
+      : defaults.wallpaperTextColor;
+  const wallpaperOverlayMode: WallpaperOverlayMode =
+    candidate.wallpaperOverlayMode === "auto" || candidate.wallpaperOverlayMode === "manual"
+      ? candidate.wallpaperOverlayMode
+      : defaults.wallpaperOverlayMode;
+  const wallpaperOverlayOpacity =
+    normalizeStoredOverlayOpacity(candidate.wallpaperOverlayOpacity) ??
+    defaults.wallpaperOverlayOpacity;
+  return {
+    mode,
+    wallpaperTextColor,
+    wallpaperOverlayMode,
+    wallpaperOverlayOpacity,
+  };
+}
+
 /**
  * Android ネイティブ (WebViewCompat DOCUMENT_START_SCRIPT) が起動時に注入した初期外観を読み取る。
  * localStorage ミラーが欠損・破損・ズレている場合でも、正本ハイドレーション完了までネイティブと一致させる。
@@ -518,7 +556,20 @@ export function readNativeBootAppearance(): NativeBootAppearance | null {
     typeof candidate.accentColor === "string"
       ? normalizeStoredHexColor(candidate.accentColor)
       : null;
-  return { theme, accentColor };
+  const surface =
+    candidate.surface === "solid" || candidate.surface === "wallpaper"
+      ? candidate.surface
+      : undefined;
+  const wallpaperSupported =
+    typeof candidate.wallpaperSupported === "boolean" ? candidate.wallpaperSupported : null;
+  const background = parseBootBackgroundSeed(candidate.background);
+  return {
+    theme,
+    accentColor,
+    ...(surface !== undefined ? { surface } : {}),
+    ...(wallpaperSupported !== null ? { wallpaperSupported } : {}),
+    ...(background !== null ? { background } : {}),
+  };
 }
 
 /**

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   addFavorite,
   createDefaultAppearanceSettings,
+  createDefaultBackgroundSettings,
   createDefaultSettings,
   DEFAULT_ACCENT_COLOR,
   moveFavorite,
@@ -11,9 +12,11 @@ import {
   serializeSettings,
   setAccentColor,
   setFavoritesAlign,
+  setHomeBackgroundMode,
   setHomeItemSize,
   setIconShape,
   setThemePreference,
+  setWallpaperDisplaySettings,
   SETTINGS_MIRROR_STORAGE_KEY,
   SETTINGS_SCHEMA_VERSION,
   type VaunchSettings,
@@ -83,6 +86,7 @@ function makeSettings(
       favoritesAlign: align,
     },
     appearance: createDefaultAppearanceSettings(),
+    background: createDefaultBackgroundSettings(),
   };
 }
 
@@ -1022,6 +1026,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
         iconShape: "circle",
         accentColor: "#E11D48",
       },
+      background: createDefaultBackgroundSettings(),
     };
     const nativeTruth: VaunchSettings = {
       schemaVersion: SETTINGS_SCHEMA_VERSION,
@@ -1035,6 +1040,12 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
         drawerItemSize: "small",
         iconShape: "rounded",
         accentColor: "#3B82F6",
+      },
+      background: {
+        mode: "wallpaper",
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 40,
       },
     };
 
@@ -1060,26 +1071,36 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
       initialNativeAppearance: {
         theme: "dark",
         accentColor: "#3B82F6",
+        background: {
+          mode: "wallpaper",
+          wallpaperTextColor: "black",
+          wallpaperOverlayMode: "manual",
+          wallpaperOverlayOpacity: 40,
+        },
       },
       onStateChange: () => {},
     });
 
-    // 初期表示状態は古いミラーの light/#E11D48 ではなくネイティブ初期外観 dark/#3B82F6 を保持する
+    // 初期表示状態は古いミラーの light/#E11D48/solid ではなくネイティブ初期外観・背景を保持する
     expect(controller.getSnapshot().hydrationPhase).toBe("pending");
     expect(controller.getSnapshot().settings.appearance.theme).toBe("dark");
     expect(controller.getSnapshot().settings.appearance.accentColor).toBe("#3B82F6");
+    expect(controller.getSnapshot().settings.background).toEqual(nativeTruth.background);
     expect(controller.getSnapshot().lastConfirmedSettings.appearance.theme).toBe("dark");
     expect(controller.getSnapshot().lastConfirmedSettings.appearance.accentColor).toBe("#3B82F6");
+    expect(controller.getSnapshot().lastConfirmedSettings.background).toEqual(
+      nativeTruth.background,
+    );
 
     // ハイドレーション失敗（load_failed）後も古いミラーで上書きされない
     await controller.hydrate();
     expect(controller.getSnapshot().hydrationPhase).toBe("load_failed");
     expect(controller.getSnapshot().settings.appearance.theme).toBe("dark");
     expect(controller.getSnapshot().settings.appearance.accentColor).toBe("#3B82F6");
+    expect(controller.getSnapshot().settings.background).toEqual(nativeTruth.background);
     expect(saveRaw).not.toHaveBeenCalled();
 
-    // 外観テーマ・アクセントと無関係な早期操作（お気に入り追加・配置変更・ホームサイズ変更）でも
-    // ネイティブ初期外観 dark/#3B82F6 が古いミラーへ巻き戻らない
+    // 外観テーマ・アクセント・背景と無関係な早期操作でもネイティブ初期状態が古いミラーへ巻き戻らない
     await controller.mutate((s) =>
       addFavorite(s, { componentName: "com.early/.Main", label: "Early" }),
     );
@@ -1091,6 +1112,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     expect(controller.getSnapshot().settings.appearance.theme).toBe("dark");
     expect(controller.getSnapshot().settings.appearance.accentColor).toBe("#3B82F6");
     expect(controller.getSnapshot().settings.appearance.homeItemSize).toBe("medium");
+    expect(controller.getSnapshot().settings.background).toEqual(nativeTruth.background);
 
     // 再読込が成功すると正本へ早期操作が順番に再適用され、ミラーも正本で修復される
     failLoad = false;
@@ -1112,6 +1134,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
       iconShape: "rounded",
       accentColor: "#3B82F6",
     });
+    expect(saved.background).toEqual(nativeTruth.background);
     expect(mockMirror.data.get(SETTINGS_MIRROR_STORAGE_KEY)).toBe(savedPayloads[0]);
   });
 
@@ -1126,6 +1149,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
         iconShape: "system",
         accentColor: "#E11D48",
       },
+      background: createDefaultBackgroundSettings(),
     };
     const nativeTruth: VaunchSettings = {
       schemaVersion: SETTINGS_SCHEMA_VERSION,
@@ -1140,6 +1164,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
         iconShape: "rounded",
         accentColor: "#3B82F6",
       },
+      background: createDefaultBackgroundSettings(),
     };
 
     const mockMirror = createMockStorage({
@@ -1211,7 +1236,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     });
   });
 
-  it("keeps native system/default boot appearance over stale dark mirror during load_failed and preserves future schema v3 protection on retryLoad", async () => {
+  it("keeps native system/default boot appearance over stale dark mirror during load_failed and preserves future schema v4 protection on retryLoad", async () => {
     const staleDarkMirror: VaunchSettings = {
       schemaVersion: SETTINGS_SCHEMA_VERSION,
       home: { favorites: [], favoritesAlign: "bottom" },
@@ -1222,11 +1247,13 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
         iconShape: "system",
         accentColor: "#E11D48",
       },
+      background: createDefaultBackgroundSettings(),
     };
-    const futureV3Raw = JSON.stringify({
+    const futureV4Raw = JSON.stringify({
       schemaVersion: SETTINGS_SCHEMA_VERSION + 1,
-      home: { favorites: [{ componentName: "com.v3/.Main" }], favoritesAlign: "top" },
+      home: { favorites: [{ componentName: "com.v4/.Main" }], favoritesAlign: "top" },
       appearance: { theme: "dark", accentColor: "#3B82F6" },
+      background: { mode: "wallpaper" },
     });
 
     const mockMirror = createMockStorage({
@@ -1241,7 +1268,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
         if (failLoad) {
           throw new Error("TEMP_IO_FAIL");
         }
-        return futureV3Raw;
+        return futureV4Raw;
       },
       saveRaw,
       mirrorStorage: mockMirror.storage,
@@ -1268,7 +1295,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     expect(controller.getSnapshot().settings.appearance.theme).toBe("system");
     expect(controller.getSnapshot().settings.appearance.accentColor).toBe(DEFAULT_ACCENT_COLOR);
 
-    // 再読込で未来スキーマ v3 を検知した場合は早期操作を破棄して保護する
+    // 再読込で未来スキーマ v4 を検知した場合は早期操作を破棄して保護する
     failLoad = false;
     await controller.retryLoad();
     expect(controller.getSnapshot().hydrationPhase).toBe("unsupported_version");
@@ -1276,5 +1303,180 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     expect(controller.getSnapshot().pendingEarlyOpCount).toBe(0);
     expect(controller.getSnapshot().settings).toEqual(createDefaultSettings());
     expect(saveRaw).not.toHaveBeenCalled();
+  });
+
+  it("persists background-only changes reliably and recovers via retry/revert when save fails", async () => {
+    const initial = createDefaultSettings();
+    let storedRaw = serializeSettings(initial);
+    let failSave = false;
+    const saveRaw = vi.fn(async (raw: string) => {
+      if (failSave) {
+        throw new Error("SETTINGS_WRITE_FAILED");
+      }
+      storedRaw = raw;
+    });
+    const mockMirror = createMockStorage();
+
+    const controller = createSettingsPersistenceController({
+      loadRaw: async () => storedRaw,
+      saveRaw,
+      mirrorStorage: mockMirror.storage,
+      onStateChange: () => {},
+    });
+
+    await controller.hydrate();
+    expect(saveRaw).not.toHaveBeenCalled();
+
+    // 1. Background mode change only -> MUST trigger persistence and mirror update
+    await controller.mutate((s) => setHomeBackgroundMode(s, "wallpaper"));
+    expect(saveRaw).toHaveBeenCalledTimes(1);
+    const afterMode = JSON.parse(storedRaw) as VaunchSettings;
+    expect(afterMode.schemaVersion).toBe(3);
+    expect(afterMode.background.mode).toBe("wallpaper");
+    expect(mockMirror.data.get(SETTINGS_MIRROR_STORAGE_KEY)).toBe(storedRaw);
+
+    // 2. Wallpaper display settings only -> MUST persist without changing mode or appearance
+    await controller.mutate((s) =>
+      setWallpaperDisplaySettings(s, {
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 64,
+      }),
+    );
+    expect(saveRaw).toHaveBeenCalledTimes(2);
+    const afterDisplay = JSON.parse(storedRaw) as VaunchSettings;
+    expect(afterDisplay.background).toEqual({
+      mode: "wallpaper",
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 64,
+    });
+    expect(afterDisplay.appearance).toEqual(initial.appearance);
+
+    // 3. Save failure on background-only change -> supports revertToPersisted (re-syncs confirmed state) and retrySave
+    failSave = true;
+    await controller.mutate((s) =>
+      setWallpaperDisplaySettings(s, {
+        wallpaperTextColor: "white",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 15,
+      }),
+    );
+    expect(controller.getSnapshot().saveError).toContain("SETTINGS_WRITE_FAILED");
+    expect(controller.getSnapshot().hasUnsavedChanges).toBe(true);
+    expect(controller.getSnapshot().settings.background.wallpaperOverlayOpacity).toBe(15);
+
+    // Revert returns to last confirmed background state (black / manual 64%) and re-persists cleanly once storage recovers
+    failSave = false;
+    await controller.revertToPersisted();
+    expect(controller.getSnapshot().saveError).toBeNull();
+    expect(controller.getSnapshot().hasUnsavedChanges).toBe(false);
+    expect(controller.getSnapshot().settings.background).toEqual(afterDisplay.background);
+
+    // Retry path succeeds once storage recovers
+    failSave = true;
+    await controller.mutate((s) => setHomeBackgroundMode(s, "solid"));
+    expect(controller.getSnapshot().saveError).toContain("SETTINGS_WRITE_FAILED");
+    failSave = false;
+    await controller.retrySave();
+    expect(controller.getSnapshot().saveError).toBeNull();
+    expect(controller.getSnapshot().hasUnsavedChanges).toBe(false);
+    const afterRetry = JSON.parse(storedRaw) as VaunchSettings;
+    expect(afterRetry.background).toEqual({
+      mode: "solid",
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 64,
+    });
+  });
+
+  it("keeps lastConfirmedSettings.background separate from failed saves and restores full updated boot background across same-Activity reload even when loadSettings fails", async () => {
+    const mirror = createMockStorage().storage;
+    let storedRaw = serializeSettings(createDefaultSettings());
+    let failSave = false;
+
+    const firstController = createSettingsPersistenceController({
+      loadRaw: async () => storedRaw,
+      saveRaw: async (raw) => {
+        if (failSave) {
+          throw new Error("SETTINGS_WRITE_FAILED");
+        }
+        storedRaw = raw;
+      },
+      mirrorStorage: mirror,
+      onStateChange: () => {},
+    });
+
+    await firstController.hydrate();
+    await firstController.mutate((s) =>
+      setWallpaperDisplaySettings(setHomeBackgroundMode(s, "wallpaper"), {
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 68,
+      }),
+    );
+
+    const confirmedAfterSave = firstController.getSnapshot().lastConfirmedSettings.background;
+    expect(confirmedAfterSave).toEqual({
+      mode: "wallpaper",
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 68,
+    });
+
+    // A subsequent failed save MUST NOT mutate lastConfirmedSettings.background
+    failSave = true;
+    await firstController.mutate((s) =>
+      setWallpaperDisplaySettings(s, {
+        wallpaperTextColor: "white",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 12,
+      }),
+    );
+    expect(firstController.getSnapshot().saveError).toContain("SETTINGS_WRITE_FAILED");
+    expect(firstController.getSnapshot().settings.background.wallpaperOverlayOpacity).toBe(12);
+    expect(firstController.getSnapshot().lastConfirmedSettings.background).toEqual(
+      confirmedAfterSave,
+    );
+
+    // Reverting after failed save restores settings.background back to confirmedAfterSave
+    failSave = false;
+    await firstController.revertToPersisted();
+    expect(firstController.getSnapshot().settings.background).toEqual(confirmedAfterSave);
+    expect(firstController.getSnapshot().lastConfirmedSettings.background).toEqual(
+      confirmedAfterSave,
+    );
+
+    // Simulate same-Activity WebView reload where DOCUMENT_START_SCRIPT injects the updated persisted
+    // background (black/manual/68%) while mirror is wiped AND initial loadSettings() fails!
+    const emptyMirror = createMockStorage().storage;
+    const reloadedController = createSettingsPersistenceController({
+      loadRaw: async () => {
+        throw new Error("SETTINGS_LOAD_FAILED");
+      },
+      saveRaw: async (raw) => {
+        storedRaw = raw;
+      },
+      mirrorStorage: emptyMirror,
+      initialNativeAppearance: {
+        theme: "system",
+        accentColor: "#42B883",
+        background: confirmedAfterSave,
+      },
+      onStateChange: () => {},
+    });
+
+    await reloadedController.hydrate();
+    expect(reloadedController.getSnapshot().hydrationPhase).toBe("load_failed");
+    expect(reloadedController.getSnapshot().settings.background).toEqual(confirmedAfterSave);
+    expect(reloadedController.getSnapshot().lastConfirmedSettings.background).toEqual(
+      confirmedAfterSave,
+    );
+
+    // Early edit during load_failed followed by revert MUST still restore confirmedAfterSave (not stale auto/30)
+    await reloadedController.mutate((s) => setHomeBackgroundMode(s, "solid"));
+    expect(reloadedController.getSnapshot().settings.background.mode).toBe("solid");
+    await reloadedController.revertToPersisted();
+    expect(reloadedController.getSnapshot().settings.background).toEqual(confirmedAfterSave);
   });
 });

@@ -55,6 +55,7 @@ const emit = defineEmits<{
   revertSettings: [];
   resetUnsupportedSettings: [];
   visibleComponentsChange: [componentNames: string[]];
+  drawerTransitionEnd: [propertyName: string];
   iconLoad: [payload: AppIconEventPayload];
   iconError: [payload: AppIconEventPayload];
 }>();
@@ -249,6 +250,13 @@ watch(
 onUnmounted(() => {
   teardownIconObserver();
 });
+
+function handleDrawerTransitionEnd(event: TransitionEvent): void {
+  if (event.target !== drawerRef.value) {
+    return;
+  }
+  emit("drawerTransitionEnd", event.propertyName);
+}
 </script>
 
 <template>
@@ -260,6 +268,7 @@ onUnmounted(() => {
     :aria-hidden="!active"
     aria-label="アプリ一覧"
     tabindex="-1"
+    @transitionend="handleDrawerTransitionEnd"
   >
     <div class="drawer-inner">
       <header class="drawer-header">

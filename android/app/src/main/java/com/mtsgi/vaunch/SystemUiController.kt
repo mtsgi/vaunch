@@ -1,6 +1,7 @@
 package com.mtsgi.vaunch
 
 import android.content.res.Configuration
+import android.graphics.PixelFormat
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Handler
@@ -24,7 +25,7 @@ data class FallbackInsetsSnapshot(
 )
 
 /**
- * Vaunch の Edge-to-Edge・WindowInsets・システムバー配色・WebView CSS 安全領域注入を一元管理するコントローラ。
+ * Vaunch の Edge-to-Edge・WindowInsets・システムバー配色・壁紙透過ウィンドウ・WebView CSS 安全領域注入を一元管理するコントローラ。
  *
  * - Capacitor 8.6.2 SystemBars は insetsHandling="disable" とし、DecorView パディングや
  *   WebView バージョン依存の分岐を排除する。
@@ -70,9 +71,15 @@ class SystemUiController(
 
     private var themeMode: SystemUiThemeMode = SystemUiThemeMode.SYSTEM
     private var surfaceMode: SystemUiSurfaceMode = SystemUiSurfaceMode.SOLID
+    private var showWallpaperFlagOverride: Boolean? = null
+    private var windowFormatTranslucentOverride: Boolean? = null
     private var lightStatusBarIconsOverride: Boolean? = null
     private var lightNavigationBarIconsOverride: Boolean? = null
     private var enforceNavigationBarContrastOverride: Boolean? = null
+
+    private var appliedWindowFormatTranslucent: Boolean = false
+    private var lastEffectiveSurfaceMode: SystemUiSurfaceMode = SystemUiSurfaceMode.SOLID
+    private var wallpaperRuntimeErrorCallback: ((WallpaperUnavailableReason) -> Unit)? = null
 
     private var lastConfig: Configuration? = null
     private var lastRawInsets: CachedRawInsets? = null
@@ -129,7 +136,8 @@ class SystemUiController(
     }
 
     /**
-     * Bridge.loadWebView() より前段で WebView 背景色を同期し、ダーク起動時の白フラッシュを防ぐ。
+     * Bridge.loadWebView() より前段で WebView 背景色を同期し、ダーク起動時の白フラッシュや
+     * 壁紙起動時の不透明中間レイヤによる遮蔽を防ぐ。
      */
     fun applyInitialWebViewBackground(webView: WebView, config: Configuration) {
         if (isDisposed) {
@@ -137,6 +145,10 @@ class SystemUiController(
         }
         val resolved = resolveAppearanceFor(config)
         webView.setBackgroundColor(resolved.webViewBackgroundColor)
+        if (resolved.surfaceMode == SystemUiSurfaceMode.WALLPAPER) {
+            val decorView = activity?.window?.decorView
+            clearIntermediateBackgrounds(decorView, contentRoot, webView)
+        }
     }
 
     fun attachWebView(webView: WebView, config: Configuration) {
@@ -251,6 +263,12 @@ class SystemUiController(
         }
     }
 
+    fun setWallpaperRuntimeErrorCallback(callback: ((WallpaperUnavailableReason) -> Unit)?) {
+        wallpaperRuntimeErrorCallback = callback
+    }
+
+    fun currentEffectiveSurfaceMode(): SystemUiSurfaceMode = lastEffectiveSurfaceMode
+
     /**
      * 外観設定 (#9) による明示テーマモード（SYSTEM / LIGHT / DARK）を即時適用する。
      * Activity や WebView を再生成せず、ウィンドウ背景・WebView 背景・システムバーのみ更新する。
@@ -269,20 +287,54 @@ class SystemUiController(
     }
 
     /**
-     * 後続 Issue (#9 テーマ明示指定 / #10 壁紙モード / オーバーレイ個別バー制御) 向けの拡張ポイント。
+     * テーマ・壁紙サーフェス・システムバー制御を 1 回の applyAppearance で原子的に適用し、
+     * 実際に適用された実効サーフェスモード（SOLID / WALLPAPER）を返す。
+     */
+    fun setAppearanceAndSurface(
+        themeMode: SystemUiThemeMode,
+        surfaceMode: SystemUiSurfaceMode,
+        showWallpaperFlagOverride: Boolean?,
+        windowFormatTranslucentOverride: Boolean?,
+        lightStatusBarIconsOverride: Boolean?,
+        lightNavigationBarIconsOverride: Boolean?,
+        enforceNavigationBarContrastOverride: Boolean?,
+    ): SystemUiSurfaceMode {
+        if (isDisposed) {
+            return SystemUiSurfaceMode.SOLID
+        }
+        this.themeMode = themeMode
+        this.surfaceMode = surfaceMode
+        this.showWallpaperFlagOverride = showWallpaperFlagOverride
+        this.windowFormatTranslucentOverride = windowFormatTranslucentOverride
+        this.lightStatusBarIconsOverride = lightStatusBarIconsOverride
+        this.lightNavigationBarIconsOverride = lightNavigationBarIconsOverride
+        this.enforceNavigationBarContrastOverride = enforceNavigationBarContrastOverride
+        val config = lastConfig ?: activity?.resources?.configuration ?: return lastEffectiveSurfaceMode
+        return applyAppearance(config, force = true)
+    }
+
+    /**
+     * 壁紙モード・システムバー個別明暗・透過フラグのオーバーライドを更新する。
      */
     fun setSurfaceOverrides(
         surfaceMode: SystemUiSurfaceMode = this.surfaceMode,
         lightStatusBarIconsOverride: Boolean? = this.lightStatusBarIconsOverride,
         lightNavigationBarIconsOverride: Boolean? = this.lightNavigationBarIconsOverride,
         enforceNavigationBarContrastOverride: Boolean? = this.enforceNavigationBarContrastOverride,
-    ) {
+        showWallpaperFlagOverride: Boolean? = this.showWallpaperFlagOverride,
+        windowFormatTranslucentOverride: Boolean? = this.windowFormatTranslucentOverride,
+    ): SystemUiSurfaceMode {
+        if (isDisposed) {
+            return SystemUiSurfaceMode.SOLID
+        }
         this.surfaceMode = surfaceMode
+        this.showWallpaperFlagOverride = showWallpaperFlagOverride
+        this.windowFormatTranslucentOverride = windowFormatTranslucentOverride
         this.lightStatusBarIconsOverride = lightStatusBarIconsOverride
         this.lightNavigationBarIconsOverride = lightNavigationBarIconsOverride
         this.enforceNavigationBarContrastOverride = enforceNavigationBarContrastOverride
-        val config = lastConfig ?: activity?.resources?.configuration ?: return
-        applyAppearance(config, force = true)
+        val config = lastConfig ?: activity?.resources?.configuration ?: return lastEffectiveSurfaceMode
+        return applyAppearance(config, force = true)
     }
 
     fun dispose() {
@@ -290,6 +342,7 @@ class SystemUiController(
         cancelPendingRetry()
         attachedWebView = null
         fallbackInsetsCallback = null
+        wallpaperRuntimeErrorCallback = null
         injectionCoordinator.onWebViewDetached()
         contentRoot?.let { root ->
             ViewCompat.setOnApplyWindowInsetsListener(root, null)
@@ -310,23 +363,80 @@ class SystemUiController(
     private fun resolveAppearanceFor(config: Configuration): ResolvedSystemUiAppearance {
         val systemIsDark = PerfDiagnostics.isNightModeUiMode(config.uiMode)
         val isDark = SystemUiCore.resolveEffectiveDark(themeMode, systemIsDark)
-        val spec = SystemUiAppearanceSpec(
-            isDark = isDark,
-            surfaceMode = surfaceMode,
-            lightStatusBarIconsOverride = lightStatusBarIconsOverride,
-            lightNavigationBarIconsOverride = lightNavigationBarIconsOverride,
-            enforceNavigationBarContrastOverride = enforceNavigationBarContrastOverride,
-        )
+        val spec = if (mode == Mode.FALLBACK) {
+            // ネイティブフォールバック UI は常に不透明な単色テーマ背景で描画し、壁紙透過・フラグをすべて解除する
+            SystemUiAppearanceSpec(
+                isDark = isDark,
+                surfaceMode = SystemUiSurfaceMode.SOLID,
+                showWallpaperFlagOverride = false,
+                windowFormatTranslucentOverride = false,
+                lightStatusBarIconsOverride = null,
+                lightNavigationBarIconsOverride = null,
+                enforceNavigationBarContrastOverride = null,
+            )
+        } else {
+            SystemUiAppearanceSpec(
+                isDark = isDark,
+                surfaceMode = surfaceMode,
+                showWallpaperFlagOverride = showWallpaperFlagOverride,
+                windowFormatTranslucentOverride = windowFormatTranslucentOverride,
+                lightStatusBarIconsOverride = lightStatusBarIconsOverride,
+                lightNavigationBarIconsOverride = lightNavigationBarIconsOverride,
+                enforceNavigationBarContrastOverride = enforceNavigationBarContrastOverride,
+            )
+        }
         return SystemUiCore.resolveAppearance(Build.VERSION.SDK_INT, spec)
     }
 
-    private fun applyAppearance(config: Configuration, force: Boolean) {
-        val hostActivity = activity ?: return
-        val window = hostActivity.window ?: return
-        val resolved = resolveAppearanceFor(config)
+    private fun applyAppearance(config: Configuration, force: Boolean): SystemUiSurfaceMode {
+        val hostActivity = activity ?: return lastEffectiveSurfaceMode
+        val window = hostActivity.window ?: return lastEffectiveSurfaceMode
+        var resolved = resolveAppearanceFor(config)
 
         if (!force && resolved == lastLoggedAppearance) {
-            return
+            return lastEffectiveSurfaceMode
+        }
+
+        val attemptedWallpaperWindow =
+            resolved.surfaceMode == SystemUiSurfaceMode.WALLPAPER ||
+                resolved.showWallpaperFlag ||
+                resolved.windowFormatTranslucent
+
+        var wallpaperWindowFailed = false
+        try {
+            applyWallpaperWindowState(window, resolved)
+        } catch (error: Throwable) {
+            wallpaperWindowFailed = true
+            PerfTracker.log(
+                "systemui.wallpaperError",
+                activityId = activityIdProvider(),
+                webViewId = webViewIdProvider(),
+                "api" to resolved.apiLevel,
+                "error" to error.javaClass.simpleName,
+            )
+        }
+
+        if (wallpaperWindowFailed && attemptedWallpaperWindow) {
+            // ウィンドウ透過の適用に失敗した場合は即座に不透明な単色背景へロールバックし、Web 側へ同期する
+            surfaceMode = SystemUiSurfaceMode.SOLID
+            showWallpaperFlagOverride = false
+            windowFormatTranslucentOverride = false
+            lightStatusBarIconsOverride = null
+            lightNavigationBarIconsOverride = null
+            enforceNavigationBarContrastOverride = null
+            resolved = resolveAppearanceFor(config)
+            try {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+            } catch (_: Throwable) {
+                // ロールバック時の副次例外は無視
+            }
+            try {
+                window.setFormat(PixelFormat.OPAQUE)
+            } catch (_: Throwable) {
+                // ロールバック時の副次例外は無視
+            }
+            appliedWindowFormatTranslucent = false
+            wallpaperRuntimeErrorCallback?.invoke(WallpaperUnavailableReason.WINDOW_ERROR)
         }
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -349,8 +459,13 @@ class SystemUiController(
         }
 
         if (mode == Mode.WEBVIEW) {
+            if (resolved.surfaceMode == SystemUiSurfaceMode.WALLPAPER) {
+                clearIntermediateBackgrounds(decorView, contentRoot, attachedWebView)
+            }
             attachedWebView?.setBackgroundColor(resolved.webViewBackgroundColor)
         }
+
+        lastEffectiveSurfaceMode = resolved.surfaceMode
 
         if (resolved != lastLoggedAppearance) {
             lastLoggedAppearance = resolved
@@ -362,12 +477,62 @@ class SystemUiController(
                 "mode" to mode.name.lowercase(),
                 "themeMode" to themeMode.id,
                 "surface" to resolved.surfaceMode.name.lowercase(),
+                "showWp" to resolved.showWallpaperFlag,
+                "translucent" to resolved.windowFormatTranslucent,
+                "wpTouchOff" to resolved.disableWallpaperTouchEvents,
                 "dark" to resolved.isDark,
                 "lightStatus" to resolved.lightStatusBarIcons,
                 "lightNav" to resolved.lightNavigationBarIcons,
                 "navContrast" to resolved.enforceNavigationBarContrast,
                 "cutout" to resolved.cutoutPolicy.name.lowercase(),
             )
+        }
+        return resolved.surfaceMode
+    }
+
+    private fun applyWallpaperWindowState(window: Window, resolved: ResolvedSystemUiAppearance) {
+        val currentFormat = window.attributes.format
+        if (resolved.windowFormatTranslucent) {
+            if (currentFormat != PixelFormat.TRANSLUCENT) {
+                window.setFormat(PixelFormat.TRANSLUCENT)
+            }
+            appliedWindowFormatTranslucent = true
+        } else if (appliedWindowFormatTranslucent || currentFormat == PixelFormat.TRANSLUCENT) {
+            window.setFormat(PixelFormat.OPAQUE)
+            appliedWindowFormatTranslucent = false
+        }
+
+        val currentHasWallpaperFlag =
+            (window.attributes.flags and WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER) != 0
+        if (resolved.showWallpaperFlag && !currentHasWallpaperFlag) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+        } else if (!resolved.showWallpaperFlag && currentHasWallpaperFlag) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && resolved.disableWallpaperTouchEvents) {
+            val attrs = window.attributes
+            if (attrs.areWallpaperTouchEventsEnabled()) {
+                attrs.setWallpaperTouchEventsEnabled(false)
+                window.attributes = attrs
+            }
+        }
+    }
+
+    /**
+     * 壁紙透過表示時に DecorView 〜 contentRoot 〜 WebView 間のコンテナ背景（Capacitor CoordinatorLayout 等）が
+     * OS 壁紙を覆い隠さないよう透過（background = null）に揃える。
+     */
+    private fun clearIntermediateBackgrounds(decorView: View?, root: View?, webView: WebView?) {
+        if (root != null && root !== decorView && root.background != null) {
+            root.background = null
+        }
+        var parent = webView?.parent
+        while (parent is View && parent !== decorView) {
+            if (parent.background != null) {
+                parent.background = null
+            }
+            parent = parent.parent
         }
     }
 

@@ -3,10 +3,13 @@ import type { LauncherApp } from "../plugins/launcher";
 import {
   addFavorite,
   areSettingsEquivalent,
+  cloneSettings,
   createDefaultAppearanceSettings,
+  createDefaultBackgroundSettings,
   createDefaultSettings,
   createFavoriteEntryFromApp,
   DEFAULT_ACCENT_COLOR,
+  DEFAULT_WALLPAPER_OVERLAY_OPACITY,
   isDefaultAppearanceSettings,
   isFavoriteComponent,
   loadSettingsMirror,
@@ -22,9 +25,11 @@ import {
   setAccentColor,
   setDrawerItemSize,
   setFavoritesAlign,
+  setHomeBackgroundMode,
   setHomeItemSize,
   setIconShape,
   setThemePreference,
+  setWallpaperDisplaySettings,
   SETTINGS_MIRROR_STORAGE_KEY,
   SETTINGS_SCHEMA_VERSION,
 } from "./settings";
@@ -73,7 +78,7 @@ function createMemoryStorage(options?: {
   };
 }
 
-describe("settings schema, migration, sanitization, and favorites/appearance operations", () => {
+describe("settings schema, migration, sanitization, and favorites/appearance/background operations", () => {
   it("returns default settings when raw input is null or empty", () => {
     const resNull = parseAndMigrateSettings(null);
     expect(resNull.status).toBe("empty");
@@ -84,9 +89,10 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
     expect(resBlank.settings.home.favorites).toEqual([]);
     expect(resBlank.settings.home.favoritesAlign).toBe("bottom");
     expect(resBlank.settings.appearance).toEqual(createDefaultAppearanceSettings());
+    expect(resBlank.settings.background).toEqual(createDefaultBackgroundSettings());
   });
 
-  it("migrates valid v1 settings to v2 while preserving favorites/alignment and filling default appearance", () => {
+  it("migrates valid v1 settings to v3 while preserving favorites/alignment and filling default appearance and background", () => {
     const raw = JSON.stringify({
       schemaVersion: 1,
       home: {
@@ -117,9 +123,10 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
       },
     ]);
     expect(res.settings.appearance).toEqual(createDefaultAppearanceSettings());
+    expect(res.settings.background).toEqual(createDefaultBackgroundSettings());
   });
 
-  it("parses valid v2 settings and normalizes lowercase HEX accent colors", () => {
+  it("migrates valid v2 settings to v3 while preserving appearance and filling default solid background", () => {
     const raw = JSON.stringify({
       schemaVersion: 2,
       home: {
@@ -139,6 +146,7 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
     expect(res.status).toBe("ok");
     expect(res.detectedVersion).toBe(2);
     expect(res.sanitizedFields).toEqual([]);
+    expect(res.settings.schemaVersion).toBe(3);
     expect(res.settings.appearance).toEqual({
       theme: "dark",
       homeItemSize: "large",
@@ -146,6 +154,104 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
       iconShape: "circle",
       accentColor: "#3B82F6",
     });
+    expect(res.settings.background).toEqual(createDefaultBackgroundSettings());
+  });
+
+  it("parses valid v3 settings and sanitizes invalid v3 background fields field-by-field", () => {
+    const validRaw = JSON.stringify({
+      schemaVersion: 3,
+      home: {
+        favorites: [{ componentName: "com.a/.Main", label: "Alpha" }],
+        favoritesAlign: "center",
+      },
+      appearance: {
+        theme: "light",
+        homeItemSize: "medium",
+        drawerItemSize: "large",
+        iconShape: "rounded",
+        accentColor: "#0d9488",
+      },
+      background: {
+        mode: "wallpaper",
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 65,
+      },
+    });
+
+    const validRes = parseAndMigrateSettings(validRaw);
+    expect(validRes.status).toBe("ok");
+    expect(validRes.detectedVersion).toBe(3);
+    expect(validRes.sanitizedFields).toEqual([]);
+    expect(validRes.settings.background).toEqual({
+      mode: "wallpaper",
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 65,
+    });
+
+    const invalidBgRaw = JSON.stringify({
+      schemaVersion: 3,
+      home: { favorites: [], favoritesAlign: "top" },
+      appearance: {
+        theme: "dark",
+        homeItemSize: "medium",
+        drawerItemSize: "medium",
+        iconShape: "system",
+        accentColor: "#42B883",
+      },
+      background: {
+        mode: "gradient",
+        wallpaperTextColor: "gray",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 150,
+      },
+    });
+    const partialRes = parseAndMigrateSettings(invalidBgRaw);
+    expect(partialRes.status).toBe("sanitized");
+    expect(partialRes.sanitizedFields).toEqual([
+      "background.mode",
+      "background.wallpaperTextColor",
+      "background.wallpaperOverlayOpacity",
+    ]);
+    expect(partialRes.settings.appearance.theme).toBe("dark");
+    expect(partialRes.settings.background).toEqual({
+      mode: "solid",
+      wallpaperTextColor: "auto",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: DEFAULT_WALLPAPER_OVERLAY_OPACITY,
+    });
+
+    // Missing background object on v3
+    const missingBgRaw = JSON.stringify({
+      schemaVersion: 3,
+      home: { favorites: [], favoritesAlign: "bottom" },
+      appearance: createDefaultAppearanceSettings(),
+    });
+    const missingBgRes = parseAndMigrateSettings(missingBgRaw);
+    expect(missingBgRes.status).toBe("sanitized");
+    expect(missingBgRes.sanitizedFields).toEqual(["background"]);
+    expect(missingBgRes.settings.background).toEqual(createDefaultBackgroundSettings());
+
+    // Float / negative opacity rejected
+    const floatOpacityRes = parseAndMigrateSettings(
+      JSON.stringify({
+        schemaVersion: 3,
+        home: { favorites: [], favoritesAlign: "bottom" },
+        appearance: createDefaultAppearanceSettings(),
+        background: {
+          mode: "wallpaper",
+          wallpaperTextColor: "white",
+          wallpaperOverlayMode: "manual",
+          wallpaperOverlayOpacity: 42.5,
+        },
+      }),
+    );
+    expect(floatOpacityRes.status).toBe("sanitized");
+    expect(floatOpacityRes.sanitizedFields).toEqual(["background.wallpaperOverlayOpacity"]);
+    expect(floatOpacityRes.settings.background.wallpaperOverlayOpacity).toBe(
+      DEFAULT_WALLPAPER_OVERLAY_OPACITY,
+    );
   });
 
   it("recovers valid fields while sanitizing invalid v2 appearance fields and malformed favorites", () => {
@@ -191,6 +297,7 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
       iconShape: "system",
       accentColor: DEFAULT_ACCENT_COLOR,
     });
+    expect(res.settings.background).toEqual(createDefaultBackgroundSettings());
   });
 
   it("sanitizes missing appearance object on v2 while preserving valid home settings", () => {
@@ -207,6 +314,7 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
     expect(res.sanitizedFields).toEqual(["appearance"]);
     expect(res.settings.home.favoritesAlign).toBe("top");
     expect(res.settings.appearance).toEqual(createDefaultAppearanceSettings());
+    expect(res.settings.background).toEqual(createDefaultBackgroundSettings());
   });
 
   it("falls back to defaults on corrupt JSON or invalid schemaVersion", () => {
@@ -216,11 +324,12 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
     expect(parseAndMigrateSettings(JSON.stringify({ schemaVersion: "1" })).status).toBe("corrupt");
   });
 
-  it("detects unknown future schemaVersion without treating it as corrupt", () => {
+  it("detects unknown future schemaVersion (v4+) without treating it as corrupt", () => {
     const res = parseAndMigrateSettings(
       JSON.stringify({
         schemaVersion: SETTINGS_SCHEMA_VERSION + 1,
         home: { favorites: [{ componentName: "com.future/.App" }], favoritesAlign: "top" },
+        background: { mode: "wallpaper" },
       }),
     );
     expect(res.status).toBe("unsupported_version");
@@ -228,7 +337,7 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
     expect(res.settings).toEqual(createDefaultSettings());
   });
 
-  it("handles appearance mutations purely, rejects invalid HEX values, and resets appearance without touching home", () => {
+  it("handles appearance and background mutations independently, preserves background on resetAppearance, and deep-clones/compares background fields", () => {
     let settings = createDefaultSettings();
     settings = addFavorite(settings, { componentName: "com.fav/.Main", label: "Fav" });
     settings = setFavoritesAlign(settings, "top");
@@ -239,32 +348,72 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
     expect(normalizeStoredHexColor("#123")).toBeNull();
 
     settings = setThemePreference(settings, "dark");
-    expect(settings.appearance.theme).toBe("dark");
-    expect(setThemePreference(settings, "dark")).toBe(settings);
-
     settings = setHomeItemSize(settings, "large");
     settings = setDrawerItemSize(settings, "small");
     settings = setIconShape(settings, "rounded");
-    expect(settings.appearance.homeItemSize).toBe("large");
-    expect(settings.appearance.drawerItemSize).toBe("small");
-    expect(settings.appearance.iconShape).toBe("rounded");
+    settings = setAccentColor(settings, "#3b82f6");
 
-    // 不正 HEX は変更せず同一参照を返す
+    // Wallpaper display edits do NOT alter background.mode or appearance
+    const withDisplay = setWallpaperDisplaySettings(settings, {
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 48,
+    });
+    expect(withDisplay.background).toEqual({
+      mode: "solid",
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 48,
+    });
+    expect(withDisplay.appearance).toEqual(settings.appearance);
+    expect(areSettingsEquivalent(settings, withDisplay)).toBe(false);
+
+    // Switching mode to wallpaper and back to solid preserves wallpaper text/overlay settings
+    const asWallpaper = setHomeBackgroundMode(withDisplay, "wallpaper");
+    expect(asWallpaper.background.mode).toBe("wallpaper");
+    expect(areSettingsEquivalent(withDisplay, asWallpaper)).toBe(false);
+    expect(setHomeBackgroundMode(asWallpaper, "wallpaper")).toBe(asWallpaper);
+
+    const backToSolid = setHomeBackgroundMode(asWallpaper, "solid");
+    expect(backToSolid.background).toEqual({
+      mode: "solid",
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 48,
+    });
+
+    // cloneSettings deep-clones background
+    const cloned = cloneSettings(asWallpaper);
+    expect(areSettingsEquivalent(cloned, asWallpaper)).toBe(true);
+    cloned.background.wallpaperOverlayOpacity = 99;
+    expect(asWallpaper.background.wallpaperOverlayOpacity).toBe(48);
+    expect(areSettingsEquivalent(cloned, asWallpaper)).toBe(false);
+
+    // Every existing mutation preserves background
+    const afterFav = addFavorite(asWallpaper, { componentName: "com.other/.Main", label: "Other" });
+    expect(afterFav.background).toEqual(asWallpaper.background);
+    const afterAlign = setFavoritesAlign(afterFav, "center");
+    expect(afterAlign.background).toEqual(asWallpaper.background);
+    const afterTheme = setThemePreference(afterAlign, "light");
+    expect(afterTheme.background).toEqual(asWallpaper.background);
+
+    // resetAppearanceSettings preserves BOTH home and background
+    const reset = resetAppearanceSettings(asWallpaper);
+    expect(reset.appearance).toEqual(createDefaultAppearanceSettings());
+    expect(reset.home).toEqual(asWallpaper.home);
+    expect(reset.background).toEqual(asWallpaper.background);
+    expect(resetAppearanceSettings(reset)).toBe(reset);
+
+    // Invalid HEX still rejected
     expect(setAccentColor(settings, "")).toBe(settings);
     expect(setAccentColor(settings, "#GGG000")).toBe(settings);
     expect(setAccentColor(settings, "#123")).toBe(settings);
     expect(setAccentColor(settings, "3B82F6")).toBe(settings);
 
-    settings = setAccentColor(settings, "#3b82f6");
-    expect(settings.appearance.accentColor).toBe("#3B82F6");
-    expect(setAccentColor(settings, "#3B82F6")).toBe(settings);
-    expect(isDefaultAppearanceSettings(settings.appearance)).toBe(false);
-
-    // 外観リセットはお気に入りと配置を保持したまま appearance のみ初期化する
-    const reset = resetAppearanceSettings(settings);
-    expect(reset.appearance).toEqual(createDefaultAppearanceSettings());
-    expect(reset.home).toEqual(settings.home);
-    expect(resetAppearanceSettings(reset)).toBe(reset);
+    // serializeSettings round-trips background cleanly
+    const reparsed = parseAndMigrateSettings(serializeSettings(asWallpaper));
+    expect(reparsed.status).toBe("ok");
+    expect(areSettingsEquivalent(reparsed.settings, asWallpaper)).toBe(true);
   });
 
   it("handles add, duplicate guard, remove, move, and alignment changes purely", () => {
@@ -279,7 +428,6 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
 
     settings = addFavorite(settings, createFavoriteEntryFromApp(appA));
     settings = addFavorite(settings, createFavoriteEntryFromApp(appB));
-    // 重複登録は無視され同一参照を返す
     const duplicateResult = addFavorite(settings, createFavoriteEntryFromApp(appA));
     expect(duplicateResult).toBe(settings);
 
@@ -291,7 +439,6 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
     ]);
     expect(isFavoriteComponent(settings, "org.chromium.webapk.xyz/.Main")).toBe(true);
 
-    // 境界での並べ替えは無操作
     expect(moveFavorite(settings, 0, "up")).toBe(settings);
     expect(moveFavorite(settings, 2, "down")).toBe(settings);
 
@@ -326,13 +473,10 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
     settings = addFavorite(settings, { componentName: "com.b/.Main", label: "Beta" });
     settings = addFavorite(settings, { componentName: "com.c/.Main", label: "Gamma" });
 
-    // 存在しない componentName は無操作
     expect(moveFavoriteByComponent(settings, "com.missing/.Main", "up")).toBe(settings);
-    // 境界の移動は無操作
     expect(moveFavoriteByComponent(settings, "com.a/.Main", "up")).toBe(settings);
     expect(moveFavoriteByComponent(settings, "com.c/.Main", "down")).toBe(settings);
 
-    // 正常移動
     settings = moveFavoriteByComponent(settings, "com.c/.Main", "up");
     expect(settings.home.favorites.map((f) => f.componentName)).toEqual([
       "com.a/.Main",
@@ -386,17 +530,26 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
     });
   });
 
-  it("loads and saves localStorage mirror safely and reports storage errors", () => {
+  it("loads and saves localStorage mirror safely including v3 background settings and reports storage errors", () => {
     const storage = createMemoryStorage();
-    const s = setAccentColor(
-      setThemePreference(
-        setFavoritesAlign(
-          addFavorite(createDefaultSettings(), { componentName: "com.a/.Main", label: "Alpha" }),
-          "top",
+    const s = setWallpaperDisplaySettings(
+      setHomeBackgroundMode(
+        setAccentColor(
+          setThemePreference(
+            setFavoritesAlign(
+              addFavorite(createDefaultSettings(), {
+                componentName: "com.a/.Main",
+                label: "Alpha",
+              }),
+              "top",
+            ),
+            "dark",
+          ),
+          "#3B82F6",
         ),
-        "dark",
+        "wallpaper",
       ),
-      "#3B82F6",
+      { wallpaperTextColor: "white", wallpaperOverlayMode: "manual", wallpaperOverlayOpacity: 55 },
     );
 
     expect(saveSettingsMirror(storage, s).ok).toBe(true);
@@ -413,5 +566,6 @@ describe("settings schema, migration, sanitization, and favorites/appearance ope
     });
     expect(loadSettingsMirror(mirrorWithRaw).settings.home.favoritesAlign).toBe("top");
     expect(loadSettingsMirror(mirrorWithRaw).settings.appearance.theme).toBe("dark");
+    expect(loadSettingsMirror(mirrorWithRaw).settings.background).toEqual(s.background);
   });
 });

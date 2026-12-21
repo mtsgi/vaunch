@@ -2,6 +2,7 @@ import { WebPlugin } from "@capacitor/core";
 import type {
   AckAppsChangedResult,
   AppMetadataResult,
+  ApplyNativeAppearanceResult,
   ClearIconCacheResult,
   GetAppIconsResult,
   GetAppsResult,
@@ -11,6 +12,7 @@ import type {
   PendingAppsChangedResult,
   PendingHomeIntentResult,
   SaveSettingsResult,
+  WallpaperStateSnapshot,
   WebApkSummaryEntry,
 } from "./launcher";
 
@@ -80,8 +82,41 @@ export class LauncherWeb extends WebPlugin implements LauncherPlugin {
     return { bytes: new TextEncoder().encode(options.raw).length };
   }
 
-  async applyNativeAppearance(): Promise<void> {
-    // Web 環境では CSS 変数・color-scheme のみで完結するためネイティブ同期は不要
+  async applyNativeAppearance(): Promise<ApplyNativeAppearanceResult> {
+    // Web 環境では常に安全な単色背景を使用し、壁紙透過は利用不可とする
+    return {
+      effectiveSurfaceMode: "solid",
+      wallpaperSupported: false,
+      unavailableReason: "web_environment",
+    };
+  }
+
+  async getWallpaperState(): Promise<WallpaperStateSnapshot> {
+    return {
+      supported: false,
+      unavailableReason: "web_environment",
+      wallpaperKind: "unknown",
+      canOpenWallpaperPicker: false,
+      setWallpaperAllowed: false,
+      touchEventsControlSupported: false,
+      colorSource: "unavailable",
+      supportsDarkText: null,
+      primaryLuminance: null,
+      luminanceSpread: null,
+      seq: 1,
+    };
+  }
+
+  async retryWallpaperDisplay(): Promise<WallpaperStateSnapshot> {
+    return this.getWallpaperState();
+  }
+
+  async setWallpaperMonitoring(): Promise<void> {
+    // Web 環境ではネイティブ壁紙監視は不要
+  }
+
+  async openWallpaperPicker(): Promise<void> {
+    throw this.unavailable("Android 壁紙の変更は Android 環境専用です。");
   }
 
   async isDefaultHome(): Promise<{ value: boolean }> {
