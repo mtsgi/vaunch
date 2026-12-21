@@ -13,6 +13,7 @@ import {
   resolveDynamicEdgeExclusionInsets,
   VAUNCH_INSETS_EVENT,
 } from "../launcher/viewport";
+import type { ResolvedWallpaperVisual } from "../launcher/wallpaper";
 import type { LauncherApp } from "../plugins/launcher";
 import type { AppIconEventPayload } from "./AppIcon.vue";
 import AppRow from "./AppRow.vue";
@@ -25,6 +26,8 @@ const {
   iconMap = {},
   favoritesAlign = "bottom",
   homeItemSize = "medium",
+  wallpaperActive = false,
+  wallpaperVisual = null,
   active,
   errorMessage,
   settingsSnapshot,
@@ -36,6 +39,8 @@ const {
   iconMap?: IconDisplayMap;
   favoritesAlign?: "top" | "center" | "bottom";
   homeItemSize?: "small" | "medium" | "large";
+  wallpaperActive?: boolean;
+  wallpaperVisual?: ResolvedWallpaperVisual | null;
   active: boolean;
   errorMessage: string | null;
   settingsSnapshot: SettingsPersistenceSnapshot;
@@ -335,6 +340,13 @@ function handleContextMenu(event: MouseEvent): void {
   <main
     ref="homeRef"
     class="screen-layer home-screen"
+    :data-wallpaper-active="wallpaperActive ? 'true' : undefined"
+    :data-wallpaper-text="
+      wallpaperActive && wallpaperVisual ? wallpaperVisual.effectiveTextColor : undefined
+    "
+    :data-wallpaper-shadow="
+      wallpaperActive && wallpaperVisual && wallpaperVisual.useTextShadow ? 'true' : undefined
+    "
     :inert="!active"
     :aria-hidden="!active"
     aria-label="ホーム画面"
@@ -346,6 +358,12 @@ function handleContextMenu(event: MouseEvent): void {
     @pointercancel="handlePointerCancel"
     @contextmenu="handleContextMenu"
   >
+    <div
+      v-if="wallpaperActive && wallpaperVisual"
+      aria-hidden="true"
+      class="wallpaper-overlay-scrim"
+      :style="{ backgroundColor: wallpaperVisual.overlayCssColor }"
+    />
     <div aria-hidden="true" class="home-gesture-backdrop" />
 
     <div class="home-inner">

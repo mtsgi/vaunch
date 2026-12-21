@@ -764,22 +764,58 @@ class SystemUiCoreTest {
     }
 
     @Test
-    fun parseNativeAppearanceFromSettingsJson_handlesV1V2CorruptNestedStringsAndFutureVersions() {
+    fun parseNativeAppearanceFromSettingsJson_handlesV1V2V3CorruptNestedStringsAndFutureVersions() {
         // Null / blank / corrupt JSON -> safe defaults
         assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson(null))
         assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson("   "))
         assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson("{corrupt"))
         assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson("[]"))
 
-        // v1 settings (even with tricky label or bogus appearance object) -> SYSTEM default
+        // v1 settings (even with tricky label or bogus appearance object) -> SYSTEM + SOLID default
         val v1Raw = """{"schemaVersion":1,"home":{"favorites":[{"componentName":"a/.B","label":"\"theme\":\"dark\""}],"favoritesAlign":"bottom"},"appearance":{"theme":"dark","accentColor":"#3B82F6"}}"""
         assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson(v1Raw))
 
-        // Valid v2 settings -> extracts explicit theme and accentColor
+        // Valid v2 settings -> extracts explicit theme and accentColor, defaults background to SOLID
         val v2Raw = """{"schemaVersion":2,"home":{"favorites":[],"favoritesAlign":"top"},"appearance":{"theme":"dark","homeItemSize":"large","drawerItemSize":"small","iconShape":"circle","accentColor":"#3b82f6"}}"""
         assertEquals(
-            NativeAppearancePreference(themeMode = SystemUiThemeMode.DARK, accentColorRgb = 0x3B82F6),
+            NativeAppearancePreference(
+                themeMode = SystemUiThemeMode.DARK,
+                accentColorRgb = 0x3B82F6,
+                background = NativeBackgroundPreference(),
+            ),
             SystemUiCore.parseNativeAppearanceFromSettingsJson(v2Raw),
+        )
+
+        // Valid v3 settings -> extracts theme, accentColor, and full background preferences
+        val v3Raw = """{"schemaVersion":3,"home":{"favorites":[]},"appearance":{"theme":"light","accentColor":"#0d9488"},"background":{"mode":"wallpaper","wallpaperTextColor":"black","wallpaperOverlayMode":"manual","wallpaperOverlayOpacity":62}}"""
+        assertEquals(
+            NativeAppearancePreference(
+                themeMode = SystemUiThemeMode.LIGHT,
+                accentColorRgb = 0x0D9488,
+                background = NativeBackgroundPreference(
+                    mode = HomeBackgroundMode.WALLPAPER,
+                    wallpaperTextColor = WallpaperTextColorMode.BLACK,
+                    wallpaperOverlayMode = WallpaperOverlayMode.MANUAL,
+                    wallpaperOverlayOpacity = 62,
+                ),
+            ),
+            SystemUiCore.parseNativeAppearanceFromSettingsJson(v3Raw),
+        )
+
+        // v3 with invalid background fields -> sanitizes field-by-field while preserving valid fields
+        val v3SanitizedRaw = """{"schemaVersion":3,"appearance":{"theme":"dark","accentColor":"#3B82F6"},"background":{"mode":"wallpaper","wallpaperTextColor":"neon","wallpaperOverlayMode":"manual","wallpaperOverlayOpacity":140}}"""
+        assertEquals(
+            NativeAppearancePreference(
+                themeMode = SystemUiThemeMode.DARK,
+                accentColorRgb = 0x3B82F6,
+                background = NativeBackgroundPreference(
+                    mode = HomeBackgroundMode.WALLPAPER,
+                    wallpaperTextColor = WallpaperTextColorMode.AUTO,
+                    wallpaperOverlayMode = WallpaperOverlayMode.MANUAL,
+                    wallpaperOverlayOpacity = WallpaperCore.DEFAULT_WALLPAPER_OVERLAY_OPACITY,
+                ),
+            ),
+            SystemUiCore.parseNativeAppearanceFromSettingsJson(v3SanitizedRaw),
         )
 
         // Strict theme matching matches TypeScript settings.ts & index.html (uppercase / whitespace rejected)
@@ -797,9 +833,9 @@ class SystemUiCoreTest {
             SystemUiCore.parseNativeAppearanceFromSettingsJson(v2Partial),
         )
 
-        // Future schemaVersion (v3+) -> falls back to defaults without throwing
-        val v3Raw = """{"schemaVersion":3,"home":{"favorites":[]},"appearance":{"theme":"dark","accentColor":"#FF0000"}}"""
-        assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson(v3Raw))
+        // Future schemaVersion (v4+) -> falls back to defaults without throwing
+        val v4Raw = """{"schemaVersion":4,"home":{"favorites":[]},"appearance":{"theme":"dark","accentColor":"#FF0000"},"background":{"mode":"wallpaper"}}"""
+        assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson(v4Raw))
 
         // Float schemaVersion or trailing garbage -> rejected safely
         assertEquals(
@@ -808,7 +844,7 @@ class SystemUiCoreTest {
         )
         assertEquals(
             NativeAppearancePreference(),
-            SystemUiCore.parseNativeAppearanceFromSettingsJson("""{"schemaVersion":2,"appearance":{"theme":"dark"}} trailing"""),
+            SystemUiCore.parseNativeAppearanceFromSettingsJson("""{"schemaVersion":3,"appearance":{"theme":"dark"}} trailing"""),
         )
     }
 
@@ -824,26 +860,109 @@ class SystemUiCoreTest {
         assertFalse(customRules.contains("*"))
 
         val scriptDark = SystemUiCore.buildDocumentStartAppearanceScript(
-            NativeAppearancePreference(SystemUiThemeMode.DARK, 0x3B82F6),
+            pref = NativeAppearancePreference(
+                themeMode = SystemUiThemeMode.DARK,
+                accentColorRgb = 0x3B82F6,
+                background = NativeBackgroundPreference(
+                    mode = HomeBackgroundMode.WALLPAPER,
+                    wallpaperTextColor = WallpaperTextColorMode.WHITE,
+                    wallpaperOverlayMode = WallpaperOverlayMode.MANUAL,
+                    wallpaperOverlayOpacity = 45,
+                ),
+            ),
+            surfaceMode = SystemUiSurfaceMode.WALLPAPER,
+            wallpaperSupported = true,
         )
         assertEquals(
-            """window.__VAUNCH_NATIVE_BOOT_APPEARANCE__={theme:"dark",accentColor:"#3B82F6"};""",
+            """window.__VAUNCH_NATIVE_BOOT_APPEARANCE__={theme:"dark",accentColor:"#3B82F6",surface:"wallpaper",wallpaperSupported:true,background:{mode:"wallpaper",wallpaperTextColor:"white",wallpaperOverlayMode:"manual",wallpaperOverlayOpacity:45}};""",
             scriptDark,
         )
 
         val scriptSystem = SystemUiCore.buildDocumentStartAppearanceScript(NativeAppearancePreference())
         assertEquals(
-            """window.__VAUNCH_NATIVE_BOOT_APPEARANCE__={theme:"system",accentColor:null};""",
+            """window.__VAUNCH_NATIVE_BOOT_APPEARANCE__={theme:"system",accentColor:null,surface:"solid",wallpaperSupported:null,background:{mode:"solid",wallpaperTextColor:"auto",wallpaperOverlayMode:"auto",wallpaperOverlayOpacity:30}};""",
             scriptSystem,
         )
 
         val legacyScript = SystemUiCore.buildLegacyBootAppearanceScript(
-            NativeAppearancePreference(SystemUiThemeMode.LIGHT, 0x42B883),
+            pref = NativeAppearancePreference(SystemUiThemeMode.LIGHT, 0x42B883),
+            surfaceMode = SystemUiSurfaceMode.WALLPAPER,
+            wallpaperSupported = true,
         )
         assertTrue(legacyScript.contains("window.__VAUNCH_NATIVE_BOOT_APPEARANCE__"))
         assertTrue(legacyScript.contains("__VAUNCH_APPEARANCE_HYDRATED__"))
         assertTrue(legacyScript.contains("""theme:"light""""))
         assertTrue(legacyScript.contains("""accentColor:"#42B883""""))
+        assertTrue(legacyScript.contains("""surface:"wallpaper""""))
+        assertTrue(legacyScript.contains("""r.dataset.surface="wallpaper""""))
+    }
+
+    @Test
+    fun resolveAppearance_separatesShowWallpaperFlagAndPixelFormatAndEnforcesApi24To33Privacy() {
+        // API 24-33 on SOLID opaque screen: MUST clear showWallpaperFlag even if override=true
+        val api33Opaque = SystemUiCore.resolveAppearance(
+            apiLevel = 33,
+            spec = SystemUiAppearanceSpec(
+                isDark = false,
+                surfaceMode = SystemUiSurfaceMode.SOLID,
+                showWallpaperFlagOverride = true,
+                windowFormatTranslucentOverride = true,
+            ),
+        )
+        assertFalse(api33Opaque.showWallpaperFlag)
+        assertTrue(api33Opaque.windowFormatTranslucent)
+        assertFalse(api33Opaque.disableWallpaperTouchEvents)
+        assertEquals(SystemUiCore.LIGHT_BACKGROUND_COLOR, api33Opaque.decorBackgroundColor)
+        assertEquals(SystemUiCore.LIGHT_BACKGROUND_COLOR, api33Opaque.webViewBackgroundColor)
+
+        // API 34+ on SOLID opaque screen during wallpaper session: allows showWallpaperFlag=true AND disables wallpaper touch events
+        val api34Opaque = SystemUiCore.resolveAppearance(
+            apiLevel = 34,
+            spec = SystemUiAppearanceSpec(
+                isDark = true,
+                surfaceMode = SystemUiSurfaceMode.SOLID,
+                showWallpaperFlagOverride = true,
+                windowFormatTranslucentOverride = true,
+            ),
+        )
+        assertTrue(api34Opaque.showWallpaperFlag)
+        assertTrue(api34Opaque.windowFormatTranslucent)
+        assertTrue(api34Opaque.disableWallpaperTouchEvents)
+        assertEquals(SystemUiCore.DARK_BACKGROUND_COLOR, api34Opaque.decorBackgroundColor)
+
+        // API 35 on WALLPAPER screen: transparent backgrounds, FLAG_SHOW_WALLPAPER, touch forwarding disabled
+        val api35Wallpaper = SystemUiCore.resolveAppearance(
+            apiLevel = 35,
+            spec = SystemUiAppearanceSpec(
+                isDark = false,
+                surfaceMode = SystemUiSurfaceMode.WALLPAPER,
+                lightStatusBarIconsOverride = false,
+                lightNavigationBarIconsOverride = false,
+                enforceNavigationBarContrastOverride = true,
+            ),
+        )
+        assertTrue(api35Wallpaper.showWallpaperFlag)
+        assertTrue(api35Wallpaper.windowFormatTranslucent)
+        assertTrue(api35Wallpaper.disableWallpaperTouchEvents)
+        assertEquals(SystemUiCore.TRANSPARENT_COLOR, api35Wallpaper.decorBackgroundColor)
+        assertEquals(SystemUiCore.TRANSPARENT_COLOR, api35Wallpaper.webViewBackgroundColor)
+        assertFalse(api35Wallpaper.lightStatusBarIcons)
+        assertFalse(api35Wallpaper.lightNavigationBarIcons)
+        assertTrue(api35Wallpaper.enforceNavigationBarContrast)
+
+        // API 24 on WALLPAPER screen: protects white-only nav bar icons with legacy nav scrim
+        val api24Wallpaper = SystemUiCore.resolveAppearance(
+            apiLevel = 24,
+            spec = SystemUiAppearanceSpec(
+                isDark = false,
+                surfaceMode = SystemUiSurfaceMode.WALLPAPER,
+                lightNavigationBarIconsOverride = true,
+            ),
+        )
+        assertTrue(api24Wallpaper.showWallpaperFlag)
+        assertFalse(api24Wallpaper.disableWallpaperTouchEvents)
+        assertFalse(api24Wallpaper.lightNavigationBarIcons)
+        assertEquals(SystemUiCore.API24_LIGHT_NAV_SCRIM_COLOR, api24Wallpaper.navigationBarColor)
     }
 
     @Test

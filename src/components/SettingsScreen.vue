@@ -6,10 +6,12 @@ import { formatIconCacheSize } from "../launcher/iconLoader";
 import {
   SETTINGS_SCHEMA_VERSION,
   type AppearanceSettingsV2,
+  type BackgroundSettingsV3,
   type FavoritesAlign,
 } from "../launcher/settings";
 import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
-import type { IconCacheStats } from "../plugins/launcher";
+import { formatBackgroundSummary, formatWallpaperDiagnosticStatus } from "../launcher/wallpaper";
+import type { IconCacheStats, WallpaperStateSnapshot } from "../plugins/launcher";
 import SettingsStatusBanner from "./SettingsStatusBanner.vue";
 
 const {
@@ -28,6 +30,9 @@ const {
   unavailableFavoriteCount,
   favoritesAlign,
   appearance,
+  background,
+  wallpaperState,
+  runtimeWallpaperFailed = false,
   settingsSnapshot,
   lastFetchMs,
   cacheStatus,
@@ -53,6 +58,9 @@ const {
   unavailableFavoriteCount: number;
   favoritesAlign: FavoritesAlign;
   appearance: AppearanceSettingsV2;
+  background: BackgroundSettingsV3;
+  wallpaperState: WallpaperStateSnapshot;
+  runtimeWallpaperFailed?: boolean;
   settingsSnapshot: SettingsPersistenceSnapshot;
   lastFetchMs: number | null;
   cacheStatus: CacheLoadStatus;
@@ -67,6 +75,7 @@ const {
 const emit = defineEmits<{
   back: [];
   openFavoritesManage: [];
+  openBackgroundSettings: [];
   openAppearanceSettings: [];
   updateFavoritesAlign: [align: FavoritesAlign];
   retrySettingsLoad: [];
@@ -106,6 +115,14 @@ const favoritesManageSummary = computed(() => {
   }
   return `${favoriteCount} 件登録済み・並べ替えや解除`;
 });
+
+const backgroundSummary = computed(() =>
+  formatBackgroundSummary(background, wallpaperState, runtimeWallpaperFailed, androidPlatform),
+);
+
+const wallpaperDiagnosticText = computed(() =>
+  formatWallpaperDiagnosticStatus(wallpaperState, runtimeWallpaperFailed, androidPlatform),
+);
 
 const appearanceSummary = computed(() => formatAppearanceSummary(appearance));
 
@@ -301,6 +318,31 @@ const autoSyncStatusText = computed(() => {
               <path d="m9 18 6-6-6-6" />
             </svg>
           </button>
+
+          <button
+            type="button"
+            class="settings-action-row settings-nav-row"
+            @click="emit('openBackgroundSettings')"
+          >
+            <span class="settings-row-main">
+              <span class="settings-row-title">背景</span>
+              <span class="settings-row-desc">{{ backgroundSummary }}</span>
+            </span>
+            <svg
+              aria-hidden="true"
+              class="settings-nav-chevron"
+              fill="none"
+              height="18"
+              stroke="currentColor"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="1.8"
+              viewBox="0 0 24 24"
+              width="18"
+            >
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+          </button>
         </section>
 
         <section aria-label="外観" class="settings-section">
@@ -335,7 +377,7 @@ const autoSyncStatusText = computed(() => {
           </button>
         </section>
 
-        <!-- 壁紙(#10)・ジェスチャー(#13)は後続Issueでここへ追加 -->
+        <!-- ジェスチャー(#13)は後続Issueでここへ追加 -->
         <section aria-label="ランチャー" class="settings-section">
           <h2 class="section-label">ランチャー</h2>
 
@@ -433,6 +475,10 @@ const autoSyncStatusText = computed(() => {
             <div class="info-row">
               <dt>自動更新</dt>
               <dd>{{ autoSyncStatusText }}</dd>
+            </div>
+            <div class="info-row">
+              <dt>壁紙状態</dt>
+              <dd>{{ wallpaperDiagnosticText }}</dd>
             </div>
             <div class="info-row">
               <dt>診断ログ</dt>

@@ -746,6 +746,34 @@ class LauncherPlugin : Plugin() {
             null
         }
 
+        val rawSurfaceMode = call.getString("surfaceMode")
+        val surfaceMode = when (rawSurfaceMode) {
+            null, "solid" -> SystemUiSurfaceMode.SOLID
+            "wallpaper" -> SystemUiSurfaceMode.WALLPAPER
+            else -> {
+                call.reject("Invalid surfaceMode.", "INVALID_SURFACE_MODE")
+                return
+            }
+        }
+
+        val rawBootBgMode = call.getString("bootBackgroundMode")
+        val bootBackgroundMode = if (rawBootBgMode != null) {
+            val parsed = HomeBackgroundMode.fromIdOrNull(rawBootBgMode)
+            if (parsed == null) {
+                call.reject("Invalid bootBackgroundMode.", "INVALID_BACKGROUND_MODE")
+                return
+            }
+            parsed
+        } else {
+            null
+        }
+
+        val showWallpaperFlag = readOptionalBoolean(call, "showWallpaperFlag")
+        val windowFormatTranslucent = readOptionalBoolean(call, "windowFormatTranslucent")
+        val lightStatusBarIcons = readOptionalBoolean(call, "lightStatusBarIcons")
+        val lightNavigationBarIcons = readOptionalBoolean(call, "lightNavigationBarIcons")
+        val enforceNavigationBarContrast = readOptionalBoolean(call, "enforceNavigationBarContrast")
+
         val hostActivity = activity as? MainActivity
         dispatchNativeAppearanceApply(
             isActivityAvailable = {
@@ -754,10 +782,28 @@ class LauncherPlugin : Plugin() {
             isOnMainThread = { Looper.myLooper() == Looper.getMainLooper() },
             postToMainThread = { task -> hostActivity!!.runOnUiThread(task) },
             applyOnMainThread = {
-                hostActivity!!.applyAppearancePreference(themeMode, accentRgb)
+                hostActivity!!.applyAppearancePreference(
+                    themeMode = themeMode,
+                    accentColorRgb = accentRgb,
+                    surfaceMode = surfaceMode,
+                    showWallpaperFlag = showWallpaperFlag,
+                    windowFormatTranslucent = windowFormatTranslucent,
+                    lightStatusBarIcons = lightStatusBarIcons,
+                    lightNavigationBarIcons = lightNavigationBarIcons,
+                    enforceNavigationBarContrast = enforceNavigationBarContrast,
+                    bootBackgroundMode = bootBackgroundMode,
+                )
             },
-            onResolve = {
-                call.resolve()
+            onResolve = { applied ->
+                val result = JSObject().apply {
+                    put(
+                        "effectiveSurfaceMode",
+                        if (applied.effectiveSurfaceMode == SystemUiSurfaceMode.WALLPAPER) "wallpaper" else "solid",
+                    )
+                    put("wallpaperSupported", applied.wallpaperSupported)
+                    put("unavailableReason", applied.unavailableReason?.id ?: JSONObject.NULL)
+                }
+                call.resolve(result)
             },
             onReject = { message, code, error ->
                 PerfTracker.log(
@@ -765,12 +811,135 @@ class LauncherPlugin : Plugin() {
                     fields = arrayOf(
                         "code" to code,
                         "themeMode" to themeMode.id,
+                        "surface" to surfaceMode.name.lowercase(),
                         "error" to (error?.javaClass?.simpleName ?: "unavailable"),
                     ),
                 )
                 call.reject(message, code)
             },
         )
+    }
+
+    @PluginMethod
+    fun getWallpaperState(call: PluginCall) {
+        val refresh = call.getBoolean("refresh", false) ?: false
+        val hostActivity = activity as? MainActivity
+        if (hostActivity == null || hostActivity.isFinishing || hostActivity.isDestroyed) {
+            call.reject("MainActivity is unavailable.", "ACTIVITY_UNAVAILABLE")
+            return
+        }
+        hostActivity.runOnUiThread {
+            if (hostActivity.isFinishing || hostActivity.isDestroyed) {
+                call.reject("MainActivity is unavailable.", "ACTIVITY_UNAVAILABLE")
+                return@runOnUiThread
+            }
+            hostActivity.requestWallpaperState(refresh) { snapshot ->
+                if (snapshot == null) {
+                    call.reject("Wallpaper state is unavailable.", "WALLPAPER_STATE_UNAVAILABLE")
+                } else {
+                    call.resolve(wallpaperSnapshotToJSObject(snapshot))
+                }
+            }
+        }
+    }
+
+    @PluginMethod
+    fun setWallpaperMonitoring(call: PluginCall) {
+        val enabled = call.getBoolean("enabled", false) ?: false
+        val hostActivity = activity as? MainActivity
+        dispatchNativeAppearanceApply(
+            isActivityAvailable = {
+                hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed
+            },
+            isOnMainThread = { Looper.myLooper() == Looper.getMainLooper() },
+            postToMainThread = { task -> hostActivity!!.runOnUiThread(task) },
+            applyOnMainThread = {
+                hostActivity!!.setWallpaperMonitoring(enabled)
+            },
+            onResolve = { active ->
+                val result = JSObject().apply {
+                    put("active", active)
+                }
+                call.resolve(result)
+            },
+            onReject = { message, code, _ ->
+                call.reject(message, code)
+            },
+        )
+    }
+
+    @PluginMethod
+    fun openWallpaperPicker(call: PluginCall) {
+        val (decision, intent) = WallpaperMonitor.resolvePickerIntent(context)
+        when (decision) {
+            WallpaperPickerDecision.DISALLOWED -> {
+                PerfTracker.log(
+                    "native.openWallpaperPicker",
+                    fields = arrayOf("ok" to false, "code" to "WALLPAPER_CHANGE_DISALLOWED"),
+                )
+                call.reject(
+                    "Wallpaper changes are not allowed on this device or user profile.",
+                    "WALLPAPER_CHANGE_DISALLOWED",
+                )
+                return
+            }
+            WallpaperPickerDecision.UNAVAILABLE -> {
+                PerfTracker.log(
+                    "native.openWallpaperPicker",
+                    fields = arrayOf("ok" to false, "code" to "WALLPAPER_PICKER_UNAVAILABLE"),
+                )
+                call.reject(
+                    "No Android wallpaper picker activity is available.",
+                    "WALLPAPER_PICKER_UNAVAILABLE",
+                )
+                return
+            }
+            WallpaperPickerDecision.LAUNCH_STANDARD,
+            WallpaperPickerDecision.LAUNCH_LIVE_CHOOSER -> {
+                val targetIntent = intent
+                if (targetIntent == null) {
+                    call.reject(
+                        "No Android wallpaper picker activity is available.",
+                        "WALLPAPER_PICKER_UNAVAILABLE",
+                    )
+                    return
+                }
+                val mode = if (decision == WallpaperPickerDecision.LAUNCH_STANDARD) "standard" else "live_chooser"
+                try {
+                    context.startActivity(targetIntent)
+                    PerfTracker.log(
+                        "native.openWallpaperPicker",
+                        fields = arrayOf("ok" to true, "mode" to mode),
+                    )
+                    call.resolve(JSObject().apply { put("launched", true) })
+                } catch (e: ActivityNotFoundException) {
+                    PerfTracker.log(
+                        "native.openWallpaperPicker",
+                        fields = arrayOf("ok" to false, "mode" to mode, "code" to "WALLPAPER_PICKER_UNAVAILABLE", "error" to e.javaClass.simpleName),
+                    )
+                    call.reject("Wallpaper picker activity not found (${e.javaClass.simpleName}).", "WALLPAPER_PICKER_UNAVAILABLE")
+                } catch (e: SecurityException) {
+                    PerfTracker.log(
+                        "native.openWallpaperPicker",
+                        fields = arrayOf("ok" to false, "mode" to mode, "code" to "WALLPAPER_CHANGE_DISALLOWED", "error" to e.javaClass.simpleName),
+                    )
+                    call.reject("Permission denied to open wallpaper picker (${e.javaClass.simpleName}).", "WALLPAPER_CHANGE_DISALLOWED")
+                } catch (e: Exception) {
+                    PerfTracker.log(
+                        "native.openWallpaperPicker",
+                        fields = arrayOf("ok" to false, "mode" to mode, "code" to "WALLPAPER_PICKER_FAILED", "error" to e.javaClass.simpleName),
+                    )
+                    call.reject("Failed to open wallpaper picker (${e.javaClass.simpleName}).", "WALLPAPER_PICKER_FAILED")
+                }
+            }
+        }
+    }
+
+    private fun readOptionalBoolean(call: PluginCall, key: String): Boolean? {
+        if (!call.data.has(key) || call.data.isNull(key)) {
+            return null
+        }
+        return call.getBoolean(key)
     }
 
     @PluginMethod
@@ -834,6 +1003,30 @@ class LauncherPlugin : Plugin() {
         return true
     }
 
+    fun dispatchWallpaperChanged(snapshot: WallpaperStateSnapshot): Boolean {
+        if (!hasListeners(EVENT_WALLPAPER_CHANGED)) {
+            return false
+        }
+        notifyListeners(EVENT_WALLPAPER_CHANGED, wallpaperSnapshotToJSObject(snapshot))
+        return true
+    }
+
+    private fun wallpaperSnapshotToJSObject(snapshot: WallpaperStateSnapshot): JSObject {
+        return JSObject().apply {
+            put("supported", snapshot.supported)
+            put("unavailableReason", snapshot.unavailableReason?.id ?: JSONObject.NULL)
+            put("wallpaperKind", snapshot.wallpaperKind.id)
+            put("canOpenWallpaperPicker", snapshot.canOpenWallpaperPicker)
+            put("setWallpaperAllowed", snapshot.setWallpaperAllowed)
+            put("touchEventsControlSupported", snapshot.touchEventsControlSupported)
+            put("colorSource", snapshot.colorSource.id)
+            put("supportsDarkText", snapshot.supportsDarkText ?: JSONObject.NULL)
+            put("primaryLuminance", snapshot.primaryLuminance ?: JSONObject.NULL)
+            put("luminanceSpread", snapshot.luminanceSpread ?: JSONObject.NULL)
+            put("seq", snapshot.seq)
+        }
+    }
+
     private fun batchToJSObject(batch: PackageChangeBatch): JSObject {
         val reasonsArr = JSArray()
         for (reason in batch.reasons) {
@@ -880,5 +1073,6 @@ class LauncherPlugin : Plugin() {
         private const val EVENT_BACK_PRESSED = "backPressed"
         private const val EVENT_HOME_INTENT = "homeIntent"
         private const val EVENT_APPS_CHANGED = "appsChanged"
+        private const val EVENT_WALLPAPER_CHANGED = "wallpaperChanged"
     }
 }

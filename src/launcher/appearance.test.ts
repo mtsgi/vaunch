@@ -52,7 +52,12 @@ function runIndexHtmlBootScript(options: {
   mirrorRaw?: string | null;
   webRaw?: string | null;
   nativeBoot?: unknown;
-}): { themeAttr: string | undefined; colorScheme: string; metaContent: string } {
+}): {
+  themeAttr: string | undefined;
+  surfaceAttr: string | undefined;
+  colorScheme: string;
+  metaContent: string;
+} {
   const script = extractIndexHtmlBootScript();
   const dataset: Record<string, string | undefined> = {};
   const style = { colorScheme: "" };
@@ -95,6 +100,7 @@ function runIndexHtmlBootScript(options: {
   runner(fakeWindow, fakeDocument);
   return {
     themeAttr: dataset.theme,
+    surfaceAttr: dataset.surface,
     colorScheme: style.colorScheme,
     metaContent,
   };
@@ -353,26 +359,41 @@ describe("appearance theme resolution, size tokens, HEX validation, and WCAG AA 
     // 1. Native boot appearance overrides missing, corrupt, or conflicting localStorage mirror
     expect(
       runIndexHtmlBootScript({
-        nativeBoot: { theme: "dark", accentColor: "#3B82F6" },
+        nativeBoot: { theme: "dark", accentColor: "#3B82F6", surface: "wallpaper" },
         mirrorRaw: null,
       }),
-    ).toEqual({ themeAttr: "dark", colorScheme: "dark", metaContent: "dark" });
+    ).toEqual({
+      themeAttr: "dark",
+      surfaceAttr: "wallpaper",
+      colorScheme: "dark",
+      metaContent: "dark",
+    });
 
     expect(
       runIndexHtmlBootScript({
-        nativeBoot: { theme: "light", accentColor: null },
+        nativeBoot: { theme: "light", accentColor: null, surface: "solid" },
         mirrorRaw: "{corrupt",
       }),
-    ).toEqual({ themeAttr: "light", colorScheme: "light", metaContent: "light" });
+    ).toEqual({
+      themeAttr: "light",
+      surfaceAttr: undefined,
+      colorScheme: "light",
+      metaContent: "light",
+    });
 
     expect(
       runIndexHtmlBootScript({
         nativeBoot: { theme: "system", accentColor: null },
-        mirrorRaw: JSON.stringify({ schemaVersion: 2, appearance: { theme: "dark" } }),
+        mirrorRaw: JSON.stringify({ schemaVersion: 3, appearance: { theme: "dark" } }),
       }),
-    ).toEqual({ themeAttr: undefined, colorScheme: "", metaContent: "light dark" });
+    ).toEqual({
+      themeAttr: undefined,
+      surfaceAttr: undefined,
+      colorScheme: "",
+      metaContent: "light dark",
+    });
 
-    // 2. Without native boot object, schema rules match settings.ts exactly
+    // 2. Without native boot object, schema rules match settings.ts exactly (v2 and v3 accepted, v1 & v4+ default)
     const schemaCases: Array<{ raw: string | null; expectedTheme: string | undefined }> = [
       { raw: null, expectedTheme: undefined },
       { raw: "   ", expectedTheme: undefined },
@@ -412,22 +433,32 @@ describe("appearance theme resolution, size tokens, HEX validation, and WCAG AA 
         }),
         expectedTheme: undefined,
       },
-      // v2 invalid casing / array appearance
+      // v3 valid
+      {
+        raw: JSON.stringify({
+          schemaVersion: 3,
+          home: { favorites: [], favoritesAlign: "bottom" },
+          appearance: { theme: "dark" },
+          background: { mode: "wallpaper" },
+        }),
+        expectedTheme: "dark",
+      },
+      // v2/v3 invalid casing / array appearance
       {
         raw: JSON.stringify({ schemaVersion: 2, appearance: { theme: "DARK" } }),
         expectedTheme: undefined,
       },
       {
-        raw: JSON.stringify({ schemaVersion: 2, appearance: ["dark"] }),
+        raw: JSON.stringify({ schemaVersion: 3, appearance: ["dark"] }),
         expectedTheme: undefined,
       },
-      // Float schemaVersion or future v3 -> system default
+      // Float schemaVersion or future v4 -> system default
       {
         raw: JSON.stringify({ schemaVersion: 2.5, appearance: { theme: "dark" } }),
         expectedTheme: undefined,
       },
       {
-        raw: JSON.stringify({ schemaVersion: 3, appearance: { theme: "dark" } }),
+        raw: JSON.stringify({ schemaVersion: 4, appearance: { theme: "dark" } }),
         expectedTheme: undefined,
       },
     ];
@@ -441,20 +472,22 @@ describe("appearance theme resolution, size tokens, HEX validation, and WCAG AA 
           : tsParsed.settings.appearance.theme;
       expect(bootResult.themeAttr).toBe(c.expectedTheme);
       expect(bootResult.themeAttr).toBe(expectedFromTs);
+      // LocalStorage fallback must never activate wallpaper surface on non-Android/legacy fallback
+      expect(bootResult.surfaceAttr).toBeUndefined();
     }
 
     // 3. Empty mirror key does not fall through to web key; null mirror key falls through for Web mode
     expect(
       runIndexHtmlBootScript({
         mirrorRaw: "",
-        webRaw: JSON.stringify({ schemaVersion: 2, appearance: { theme: "dark" } }),
+        webRaw: JSON.stringify({ schemaVersion: 3, appearance: { theme: "dark" } }),
       }).themeAttr,
     ).toBeUndefined();
 
     expect(
       runIndexHtmlBootScript({
         mirrorRaw: null,
-        webRaw: JSON.stringify({ schemaVersion: 2, appearance: { theme: "dark" } }),
+        webRaw: JSON.stringify({ schemaVersion: 3, appearance: { theme: "dark" } }),
       }).themeAttr,
     ).toBe("dark");
   });

@@ -1,14 +1,18 @@
 import type { IconMaskShape, LauncherApp } from "../plugins/launcher";
 
-export const SETTINGS_SCHEMA_VERSION = 2;
+export const SETTINGS_SCHEMA_VERSION = 3;
 export const SETTINGS_MIRROR_STORAGE_KEY = "vaunch.settings.mirror.v1";
 
 export type FavoritesAlign = "top" | "center" | "bottom";
 export type ThemePreference = "system" | "light" | "dark";
 export type ItemSizePreset = "small" | "medium" | "large";
+export type HomeBackgroundMode = "solid" | "wallpaper";
+export type WallpaperTextColorMode = "auto" | "white" | "black";
+export type WallpaperOverlayMode = "auto" | "manual";
 export type { IconMaskShape };
 
 export const DEFAULT_ACCENT_COLOR = "#42B883";
+export const DEFAULT_WALLPAPER_OVERLAY_OPACITY = 30;
 
 export interface FavoriteEntry {
   /** Android ComponentName (flattenToString 形式)。一意識別子。 */
@@ -33,6 +37,19 @@ export interface AppearanceSettingsV2 {
   accentColor: string;
 }
 
+export interface BackgroundSettingsV3 {
+  mode: HomeBackgroundMode;
+  wallpaperTextColor: WallpaperTextColorMode;
+  wallpaperOverlayMode: WallpaperOverlayMode;
+  /** 手動オーバーレイ濃さ（0〜100 の整数）。自動モード・単色モード切替時も保持する。 */
+  wallpaperOverlayOpacity: number;
+}
+
+export type WallpaperDisplaySettings = Pick<
+  BackgroundSettingsV3,
+  "wallpaperTextColor" | "wallpaperOverlayMode" | "wallpaperOverlayOpacity"
+>;
+
 export interface VaunchSettingsV1 {
   schemaVersion: 1;
   home: HomeSettingsV1;
@@ -44,7 +61,14 @@ export interface VaunchSettingsV2 {
   appearance: AppearanceSettingsV2;
 }
 
-export type VaunchSettings = VaunchSettingsV2;
+export interface VaunchSettingsV3 {
+  schemaVersion: 3;
+  home: HomeSettingsV1;
+  appearance: AppearanceSettingsV2;
+  background: BackgroundSettingsV3;
+}
+
+export type VaunchSettings = VaunchSettingsV3;
 
 export type SettingsParseStatus = "ok" | "empty" | "sanitized" | "corrupt" | "unsupported_version";
 
@@ -76,6 +100,9 @@ const VALID_FAVORITES_ALIGNS = new Set<FavoritesAlign>(["top", "center", "bottom
 const VALID_THEME_PREFERENCES = new Set<ThemePreference>(["system", "light", "dark"]);
 const VALID_ITEM_SIZE_PRESETS = new Set<ItemSizePreset>(["small", "medium", "large"]);
 const VALID_ICON_SHAPES = new Set<IconMaskShape>(["system", "rounded", "circle"]);
+const VALID_HOME_BACKGROUND_MODES = new Set<HomeBackgroundMode>(["solid", "wallpaper"]);
+const VALID_WALLPAPER_TEXT_COLORS = new Set<WallpaperTextColorMode>(["auto", "white", "black"]);
+const VALID_WALLPAPER_OVERLAY_MODES = new Set<WallpaperOverlayMode>(["auto", "manual"]);
 const STRICT_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -96,6 +123,13 @@ export function normalizeStoredHexColor(raw: unknown): string | null {
   return trimmed.toUpperCase();
 }
 
+export function normalizeStoredOverlayOpacity(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > 100) {
+    return null;
+  }
+  return raw;
+}
+
 export function createDefaultAppearanceSettings(): AppearanceSettingsV2 {
   return {
     theme: "system",
@@ -103,6 +137,15 @@ export function createDefaultAppearanceSettings(): AppearanceSettingsV2 {
     drawerItemSize: "medium",
     iconShape: "system",
     accentColor: DEFAULT_ACCENT_COLOR,
+  };
+}
+
+export function createDefaultBackgroundSettings(): BackgroundSettingsV3 {
+  return {
+    mode: "solid",
+    wallpaperTextColor: "auto",
+    wallpaperOverlayMode: "auto",
+    wallpaperOverlayOpacity: DEFAULT_WALLPAPER_OVERLAY_OPACITY,
   };
 }
 
@@ -114,6 +157,7 @@ export function createDefaultSettings(): VaunchSettings {
       favoritesAlign: "bottom",
     },
     appearance: createDefaultAppearanceSettings(),
+    background: createDefaultBackgroundSettings(),
   };
 }
 
@@ -140,6 +184,15 @@ export function cloneAppearanceSettings(appearance: AppearanceSettingsV2): Appea
   };
 }
 
+export function cloneBackgroundSettings(background: BackgroundSettingsV3): BackgroundSettingsV3 {
+  return {
+    mode: background.mode,
+    wallpaperTextColor: background.wallpaperTextColor,
+    wallpaperOverlayMode: background.wallpaperOverlayMode,
+    wallpaperOverlayOpacity: background.wallpaperOverlayOpacity,
+  };
+}
+
 export function cloneSettings(settings: VaunchSettings): VaunchSettings {
   return {
     schemaVersion: settings.schemaVersion,
@@ -148,6 +201,7 @@ export function cloneSettings(settings: VaunchSettings): VaunchSettings {
       favoritesAlign: settings.home.favoritesAlign,
     },
     appearance: cloneAppearanceSettings(settings.appearance),
+    background: cloneBackgroundSettings(settings.background),
   };
 }
 
@@ -168,6 +222,24 @@ export function isDefaultAppearanceSettings(appearance: AppearanceSettingsV2): b
   return areAppearanceSettingsEquivalent(appearance, createDefaultAppearanceSettings());
 }
 
+export function areWallpaperDisplaySettingsEquivalent(
+  a: WallpaperDisplaySettings,
+  b: WallpaperDisplaySettings,
+): boolean {
+  return (
+    a.wallpaperTextColor === b.wallpaperTextColor &&
+    a.wallpaperOverlayMode === b.wallpaperOverlayMode &&
+    a.wallpaperOverlayOpacity === b.wallpaperOverlayOpacity
+  );
+}
+
+export function areBackgroundSettingsEquivalent(
+  a: BackgroundSettingsV3,
+  b: BackgroundSettingsV3,
+): boolean {
+  return a.mode === b.mode && areWallpaperDisplaySettingsEquivalent(a, b);
+}
+
 export function areSettingsEquivalent(a: VaunchSettings, b: VaunchSettings): boolean {
   if (a.schemaVersion !== b.schemaVersion) {
     return false;
@@ -176,6 +248,9 @@ export function areSettingsEquivalent(a: VaunchSettings, b: VaunchSettings): boo
     return false;
   }
   if (!areAppearanceSettingsEquivalent(a.appearance, b.appearance)) {
+    return false;
+  }
+  if (!areBackgroundSettingsEquivalent(a.background, b.background)) {
     return false;
   }
   const left = a.home.favorites;
@@ -198,7 +273,7 @@ export function serializeSettings(settings: VaunchSettings): string {
 }
 
 /**
- * 将来スキーマ（v1 -> v2 等）の段階的マイグレーション用エントリポイント。
+ * 段階的マイグレーション（v1 -> v2 -> v3）用エントリポイント。
  */
 function migrateRawObjectToCurrent(
   rawObj: Record<string, unknown>,
@@ -215,6 +290,17 @@ function migrateRawObjectToCurrent(
         appearance: createDefaultAppearanceSettings(),
       };
       version = 2;
+      continue;
+    }
+    if (version === 2) {
+      // v2 -> v3: 背景設定セクションを初期値（単色・文字色自動・オーバーレイ自動）で補完し、
+      // 既存の home / appearance 設定をそのまま引き継ぐ
+      current = {
+        ...current,
+        schemaVersion: 3,
+        background: createDefaultBackgroundSettings(),
+      };
+      version = 3;
       continue;
     }
     version += 1;
@@ -388,6 +474,46 @@ export function parseAndMigrateSettings(raw: string | null): SettingsParseResult
     }
   }
 
+  const background: BackgroundSettingsV3 = createDefaultBackgroundSettings();
+  if (!isPlainObject(migrated.background)) {
+    sanitizedFields.add("background");
+  } else {
+    const rawBackground = migrated.background;
+    if (
+      typeof rawBackground.mode === "string" &&
+      VALID_HOME_BACKGROUND_MODES.has(rawBackground.mode as HomeBackgroundMode)
+    ) {
+      background.mode = rawBackground.mode as HomeBackgroundMode;
+    } else {
+      sanitizedFields.add("background.mode");
+    }
+
+    if (
+      typeof rawBackground.wallpaperTextColor === "string" &&
+      VALID_WALLPAPER_TEXT_COLORS.has(rawBackground.wallpaperTextColor as WallpaperTextColorMode)
+    ) {
+      background.wallpaperTextColor = rawBackground.wallpaperTextColor as WallpaperTextColorMode;
+    } else {
+      sanitizedFields.add("background.wallpaperTextColor");
+    }
+
+    if (
+      typeof rawBackground.wallpaperOverlayMode === "string" &&
+      VALID_WALLPAPER_OVERLAY_MODES.has(rawBackground.wallpaperOverlayMode as WallpaperOverlayMode)
+    ) {
+      background.wallpaperOverlayMode = rawBackground.wallpaperOverlayMode as WallpaperOverlayMode;
+    } else {
+      sanitizedFields.add("background.wallpaperOverlayMode");
+    }
+
+    const normalizedOpacity = normalizeStoredOverlayOpacity(rawBackground.wallpaperOverlayOpacity);
+    if (normalizedOpacity !== null) {
+      background.wallpaperOverlayOpacity = normalizedOpacity;
+    } else {
+      sanitizedFields.add("background.wallpaperOverlayOpacity");
+    }
+  }
+
   const fieldList = Array.from(sanitizedFields);
   return {
     status: fieldList.length > 0 ? "sanitized" : "ok",
@@ -398,6 +524,7 @@ export function parseAndMigrateSettings(raw: string | null): SettingsParseResult
         favoritesAlign,
       },
       appearance,
+      background,
     },
     detectedVersion: rawVersion,
     sanitizedFields: fieldList,
@@ -637,7 +764,7 @@ export function setAccentColor(settings: VaunchSettings, rawHex: string): Vaunch
 }
 
 /**
- * お気に入り設定（home）を保持したまま、外観設定（appearance）のみを初期値へ戻す。
+ * お気に入り設定（home）および背景設定（background）を保持したまま、外観設定（appearance）のみを初期値へ戻す。
  */
 export function resetAppearanceSettings(settings: VaunchSettings): VaunchSettings {
   if (isDefaultAppearanceSettings(settings.appearance)) {
@@ -646,6 +773,61 @@ export function resetAppearanceSettings(settings: VaunchSettings): VaunchSetting
   return {
     ...settings,
     appearance: createDefaultAppearanceSettings(),
+  };
+}
+
+/**
+ * ホーム画面の背景モード（単色／Android壁紙）を切り替える。
+ * 単色へ切り替えても壁紙用の文字色・オーバーレイ設定値は保持し、外観・お気に入り設定には一切触れない。
+ */
+export function setHomeBackgroundMode(
+  settings: VaunchSettings,
+  mode: HomeBackgroundMode,
+): VaunchSettings {
+  if (!VALID_HOME_BACKGROUND_MODES.has(mode) || settings.background.mode === mode) {
+    return settings;
+  }
+  return {
+    ...settings,
+    background: {
+      ...settings.background,
+      mode,
+    },
+  };
+}
+
+/**
+ * 壁紙の表示設定（文字色・オーバーレイ方式・手動濃さ）をまとめて更新する。
+ * 背景モード（solid / wallpaper）・外観設定・お気に入り設定は一切変更しない。
+ */
+export function setWallpaperDisplaySettings(
+  settings: VaunchSettings,
+  display: WallpaperDisplaySettings,
+): VaunchSettings {
+  if (
+    !VALID_WALLPAPER_TEXT_COLORS.has(display.wallpaperTextColor) ||
+    !VALID_WALLPAPER_OVERLAY_MODES.has(display.wallpaperOverlayMode)
+  ) {
+    return settings;
+  }
+  const normalizedOpacity = normalizeStoredOverlayOpacity(display.wallpaperOverlayOpacity);
+  if (normalizedOpacity === null) {
+    return settings;
+  }
+  const nextDisplay: WallpaperDisplaySettings = {
+    wallpaperTextColor: display.wallpaperTextColor,
+    wallpaperOverlayMode: display.wallpaperOverlayMode,
+    wallpaperOverlayOpacity: normalizedOpacity,
+  };
+  if (areWallpaperDisplaySettingsEquivalent(settings.background, nextDisplay)) {
+    return settings;
+  }
+  return {
+    ...settings,
+    background: {
+      ...settings.background,
+      ...nextDisplay,
+    },
   };
 }
 

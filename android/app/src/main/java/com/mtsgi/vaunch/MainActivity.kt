@@ -60,6 +60,10 @@ class MainActivity : BridgeActivity() {
     private var fallbackViewRefs: FallbackViewRefs? = null
     private var appearancePreference: NativeAppearancePreference = NativeAppearancePreference()
     private var appearanceLoadedFromStore: Boolean = false
+    private var bootWallpaperSupported: Boolean? = null
+    private var bootWallpaperUnavailableReason: WallpaperUnavailableReason? = null
+    private var runtimeWallpaperWindowFailed: Boolean = false
+    private var wallpaperMonitor: WallpaperMonitor? = null
     private var bootAppearanceScriptHandler: ScriptHandler? = null
     private var bootAppearanceScriptSupported: Boolean = false
     private var bootAppearanceScriptOrigins: Set<String> = emptySet()
@@ -110,6 +114,13 @@ class MainActivity : BridgeActivity() {
         if (!startInFallbackMode) {
             // #2 の起動最適化を維持するため、同期 SharedPreferences 読込より前にバックグラウンド先読みを開始する
             LauncherAppRepository.prefetchOnCreate(applicationContext)
+        }
+
+        systemUiController.setWallpaperRuntimeErrorCallback { reason ->
+            runtimeWallpaperWindowFailed = true
+            bootWallpaperSupported = false
+            bootWallpaperUnavailableReason = reason
+            wallpaperMonitor?.recordRuntimeFallback(reason)
         }
 
         // OS スプラッシュ画面は onCreate() より前に XML テーマ (values / values-night) で描かれるため
@@ -284,7 +295,14 @@ class MainActivity : BridgeActivity() {
         }
 
         if (!isShowingFallbackUi && bridge != null) {
+            if (runtimeWallpaperWindowFailed) {
+                // フォアグラウンド復帰時に一度だけ再確認できるよう失敗フラグをクリアする（無限リトライはしない）
+                runtimeWallpaperWindowFailed = false
+                bootWallpaperSupported = null
+                bootWallpaperUnavailableReason = null
+            }
             PackageChangeMonitor.onActivityForeground(applicationContext, activityId)
+            wallpaperMonitor?.onActivityStart()
         }
     }
 
@@ -393,6 +411,7 @@ class MainActivity : BridgeActivity() {
     override fun onStop() {
         lastStopElapsedMs = SystemClock.elapsedRealtime()
         PackageChangeMonitor.onActivityBackground(activityId)
+        wallpaperMonitor?.onActivityStop()
         PerfTracker.log(
             "activity.onStop",
             activityId = activityId,
@@ -432,6 +451,8 @@ class MainActivity : BridgeActivity() {
         val nowMs = SystemClock.elapsedRealtime()
         val lifetimeMs = (nowMs - createdAtElapsedMs).coerceAtLeast(0L)
         removeDocumentStartAppearanceScript()
+        wallpaperMonitor?.dispose()
+        wallpaperMonitor = null
         systemUiController.dispose()
         fallbackViewRefs = null
         PackageChangeMonitor.onActivityDestroyed(activityId)
@@ -477,7 +498,11 @@ class MainActivity : BridgeActivity() {
                 if (isAppOrigin && !bootAppearanceScriptSupported && !isFinishing && !isDestroyed) {
                     try {
                         view.evaluateJavascript(
-                            SystemUiCore.buildLegacyBootAppearanceScript(appearancePreference),
+                            SystemUiCore.buildLegacyBootAppearanceScript(
+                                pref = appearancePreference,
+                                surfaceMode = bootSurfaceModeForDocumentStart(),
+                                wallpaperSupported = bootWallpaperSupported,
+                            ),
                             null,
                         )
                     } catch (_: Throwable) {
@@ -607,6 +632,7 @@ class MainActivity : BridgeActivity() {
      */
     private fun teardownDeadBridgeAndWebView(deadWebView: WebView) {
         PackageChangeMonitor.onActivityBackground(activityId)
+        wallpaperMonitor?.onWebViewDetached()
         removeDocumentStartAppearanceScript()
         systemUiController.detachWebView()
         val decorView = window?.decorView
@@ -935,6 +961,45 @@ class MainActivity : BridgeActivity() {
         }
     }
 
+    private fun ensureWallpaperMonitor(): WallpaperMonitor {
+        val existing = wallpaperMonitor
+        if (existing != null) {
+            return existing
+        }
+        val created = WallpaperMonitor(
+            context = applicationContext,
+            mainHandler = mainHandler,
+            activityIdProvider = { activityId },
+            webViewIdProvider = { webViewId },
+            onSnapshotChanged = { snapshot ->
+                if (!isFinishing && !isDestroyed) {
+                    if (snapshot.supported) {
+                        bootWallpaperSupported = true
+                        bootWallpaperUnavailableReason = null
+                    } else if (snapshot.unavailableReason != null) {
+                        bootWallpaperSupported = false
+                        bootWallpaperUnavailableReason = snapshot.unavailableReason
+                    }
+                    getLauncherPlugin()?.dispatchWallpaperChanged(snapshot)
+                }
+            },
+        )
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            created.onActivityStart()
+        }
+        wallpaperMonitor = created
+        return created
+    }
+
+    private fun bootSurfaceModeForDocumentStart(): SystemUiSurfaceMode {
+        val wantWallpaper = !startInFallbackMode &&
+            !isShowingFallbackUi &&
+            !runtimeWallpaperWindowFailed &&
+            appearancePreference.background.mode == HomeBackgroundMode.WALLPAPER &&
+            bootWallpaperSupported == true
+        return if (wantWallpaper) SystemUiSurfaceMode.WALLPAPER else SystemUiSurfaceMode.SOLID
+    }
+
     private fun ensureInitialAppearanceLoaded() {
         if (appearanceLoadedFromStore) {
             return
@@ -951,7 +1016,47 @@ class MainActivity : BridgeActivity() {
         val parseStartNs = SystemClock.elapsedRealtimeNanos()
         appearancePreference = SystemUiCore.parseNativeAppearanceFromSettingsJson(raw)
         val doneNs = SystemClock.elapsedRealtimeNanos()
-        systemUiController.setThemeMode(appearancePreference.themeMode)
+
+        if (!startInFallbackMode && appearancePreference.background.mode == HomeBackgroundMode.WALLPAPER) {
+            val (supported, reason) = WallpaperMonitor.probeSupportSync(applicationContext)
+            bootWallpaperSupported = supported
+            bootWallpaperUnavailableReason = reason
+            if (supported) {
+                val provisionalUi = WallpaperCore.resolveBootWallpaperUi(
+                    background = appearancePreference.background,
+                    metrics = WallpaperCore.UNAVAILABLE_COLOR_METRICS,
+                )
+                systemUiController.setAppearanceAndSurface(
+                    themeMode = appearancePreference.themeMode,
+                    surfaceMode = SystemUiSurfaceMode.WALLPAPER,
+                    showWallpaperFlagOverride = true,
+                    windowFormatTranslucentOverride = true,
+                    lightStatusBarIconsOverride = provisionalUi.lightStatusBarIcons,
+                    lightNavigationBarIconsOverride = provisionalUi.lightNavigationBarIcons,
+                    enforceNavigationBarContrastOverride = provisionalUi.enforceNavigationBarContrast,
+                )
+                // 初回の壁紙種別・色情報取得をバックグラウンドで先行開始する
+                ensureWallpaperMonitor().requestSnapshot(
+                    refresh = true,
+                    source = "boot_prefetch",
+                    notifyOnChange = true,
+                )
+            } else {
+                systemUiController.setAppearanceAndSurface(
+                    themeMode = appearancePreference.themeMode,
+                    surfaceMode = SystemUiSurfaceMode.SOLID,
+                    showWallpaperFlagOverride = false,
+                    windowFormatTranslucentOverride = false,
+                    lightStatusBarIconsOverride = null,
+                    lightNavigationBarIconsOverride = null,
+                    enforceNavigationBarContrastOverride = null,
+                )
+            }
+        } else {
+            bootWallpaperSupported = null
+            bootWallpaperUnavailableReason = null
+            systemUiController.setThemeMode(appearancePreference.themeMode)
+        }
 
         val readUs = ((parseStartNs - readStartNs) / 1_000L).coerceAtLeast(0L)
         val parseUs = ((doneNs - parseStartNs) / 1_000L).coerceAtLeast(0L)
@@ -966,6 +1071,8 @@ class MainActivity : BridgeActivity() {
             "bytes" to rawBytes,
             "themeMode" to appearancePreference.themeMode.id,
             "hasAccent" to (appearancePreference.accentColorRgb != null),
+            "bgMode" to appearancePreference.background.mode.id,
+            "wpBootOk" to bootWallpaperSupported,
             "readUs" to readUs,
             "parseUs" to parseUs,
             "totalUs" to totalUs,
@@ -1003,7 +1110,11 @@ class MainActivity : BridgeActivity() {
             return
         }
         val originRules = SystemUiCore.buildDocumentStartOriginRules(localUrl)
-        val script = SystemUiCore.buildDocumentStartAppearanceScript(appearancePreference)
+        val script = SystemUiCore.buildDocumentStartAppearanceScript(
+            pref = appearancePreference,
+            surfaceMode = bootSurfaceModeForDocumentStart(),
+            wallpaperSupported = bootWallpaperSupported,
+        )
         try {
             bootAppearanceScriptHandler = WebViewCompat.addDocumentStartJavaScript(
                 targetWebView,
@@ -1018,17 +1129,141 @@ class MainActivity : BridgeActivity() {
         }
     }
 
-    internal fun applyAppearancePreference(themeMode: SystemUiThemeMode, accentColorRgb: Int?) {
+    internal fun applyAppearancePreference(
+        themeMode: SystemUiThemeMode,
+        accentColorRgb: Int?,
+        surfaceMode: SystemUiSurfaceMode = SystemUiSurfaceMode.SOLID,
+        showWallpaperFlag: Boolean? = null,
+        windowFormatTranslucent: Boolean? = null,
+        lightStatusBarIcons: Boolean? = null,
+        lightNavigationBarIcons: Boolean? = null,
+        enforceNavigationBarContrast: Boolean? = null,
+        bootBackgroundMode: HomeBackgroundMode? = null,
+    ): NativeAppearanceApplyResult {
         appearanceLoadedFromStore = true
+        val nextBackground = if (bootBackgroundMode != null) {
+            appearancePreference.background.copy(mode = bootBackgroundMode)
+        } else {
+            appearancePreference.background
+        }
         appearancePreference = NativeAppearancePreference(
             themeMode = themeMode,
             accentColorRgb = accentColorRgb,
+            background = nextBackground,
         )
-        systemUiController.setThemeMode(themeMode, forceSync = true)
-        installOrUpdateDocumentStartAppearanceScript(bridge?.webView, localUrl = bridge?.localUrl)
+
         if (isShowingFallbackUi) {
+            systemUiController.setThemeMode(themeMode, forceSync = true)
             applyFallbackTheme(resources.configuration)
+            return NativeAppearanceApplyResult(
+                effectiveSurfaceMode = SystemUiSurfaceMode.SOLID,
+                wallpaperSupported = false,
+                unavailableReason = WallpaperUnavailableReason.NOT_SUPPORTED,
+            )
         }
+
+        val wantsWallpaperWindow = surfaceMode == SystemUiSurfaceMode.WALLPAPER ||
+            showWallpaperFlag == true ||
+            windowFormatTranslucent == true
+
+        var effectiveRequestedSurface = surfaceMode
+        var effectiveShowFlag = showWallpaperFlag
+        var effectiveTranslucent = windowFormatTranslucent
+        var effectiveLightStatus = lightStatusBarIcons
+        var effectiveLightNav = lightNavigationBarIcons
+        var effectiveEnforceNav = enforceNavigationBarContrast
+
+        if (wantsWallpaperWindow) {
+            if (runtimeWallpaperWindowFailed) {
+                effectiveRequestedSurface = SystemUiSurfaceMode.SOLID
+                effectiveShowFlag = false
+                effectiveTranslucent = false
+                effectiveLightStatus = null
+                effectiveLightNav = null
+                effectiveEnforceNav = null
+            } else {
+                if (bootWallpaperSupported == null) {
+                    val (supported, reason) = WallpaperMonitor.probeSupportSync(applicationContext)
+                    bootWallpaperSupported = supported
+                    bootWallpaperUnavailableReason = reason
+                }
+                if (bootWallpaperSupported == false) {
+                    effectiveRequestedSurface = SystemUiSurfaceMode.SOLID
+                    effectiveShowFlag = false
+                    effectiveTranslucent = false
+                    effectiveLightStatus = null
+                    effectiveLightNav = null
+                    effectiveEnforceNav = null
+                }
+            }
+        }
+
+        val appliedSurface = systemUiController.setAppearanceAndSurface(
+            themeMode = themeMode,
+            surfaceMode = effectiveRequestedSurface,
+            showWallpaperFlagOverride = effectiveShowFlag,
+            windowFormatTranslucentOverride = effectiveTranslucent,
+            lightStatusBarIconsOverride = effectiveLightStatus,
+            lightNavigationBarIconsOverride = effectiveLightNav,
+            enforceNavigationBarContrastOverride = effectiveEnforceNav,
+        )
+
+        installOrUpdateDocumentStartAppearanceScript(bridge?.webView, localUrl = bridge?.localUrl)
+
+        val wallpaperSupportedNow = !runtimeWallpaperWindowFailed && bootWallpaperSupported != false
+        val reasonNow = when {
+            runtimeWallpaperWindowFailed -> WallpaperUnavailableReason.WINDOW_ERROR
+            bootWallpaperSupported == false -> bootWallpaperUnavailableReason ?: WallpaperUnavailableReason.NOT_SUPPORTED
+            else -> null
+        }
+
+        return NativeAppearanceApplyResult(
+            effectiveSurfaceMode = appliedSurface,
+            wallpaperSupported = wallpaperSupportedNow,
+            unavailableReason = reasonNow,
+        )
+    }
+
+    internal fun requestWallpaperState(
+        refresh: Boolean,
+        onResult: (WallpaperStateSnapshot?) -> Unit,
+    ) {
+        if (isFinishing || isDestroyed || isShowingFallbackUi) {
+            onResult(null)
+            return
+        }
+        val monitor = ensureWallpaperMonitor()
+        monitor.requestSnapshot(
+            refresh = refresh,
+            source = if (refresh) "js_refresh" else "js_read",
+            notifyOnChange = false,
+        ) { snapshot ->
+            if (snapshot != null) {
+                if (runtimeWallpaperWindowFailed && snapshot.supported) {
+                    // ウィンドウ透過エラー発生中のランタイム状態と整合させる
+                    onResult(
+                        snapshot.copy(
+                            supported = false,
+                            unavailableReason = WallpaperUnavailableReason.WINDOW_ERROR,
+                        ),
+                    )
+                    return@requestSnapshot
+                }
+                bootWallpaperSupported = snapshot.supported
+                bootWallpaperUnavailableReason = snapshot.unavailableReason
+            }
+            onResult(snapshot)
+        }
+    }
+
+    internal fun setWallpaperMonitoring(enabled: Boolean): Boolean {
+        if (isFinishing || isDestroyed || isShowingFallbackUi) {
+            return false
+        }
+        if (!enabled) {
+            return wallpaperMonitor?.setMonitoringDesired(false) ?: false
+        }
+        return ensureWallpaperMonitor().setMonitoringDesired(true)
     }
 
     private fun resolveEffectiveDark(config: Configuration): Boolean {

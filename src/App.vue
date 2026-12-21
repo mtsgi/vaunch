@@ -7,9 +7,11 @@ import type { AppIconEventPayload } from "./components/AppIcon.vue";
 import AppearanceSettingsScreen from "./components/AppearanceSettingsScreen.vue";
 import AppMetadataScreen from "./components/AppMetadataScreen.vue";
 import AppsScreen from "./components/AppsScreen.vue";
+import BackgroundSettingsScreen from "./components/BackgroundSettingsScreen.vue";
 import FavoritesSettingsScreen from "./components/FavoritesSettingsScreen.vue";
 import HomeScreen from "./components/HomeScreen.vue";
 import SettingsScreen from "./components/SettingsScreen.vue";
+import WallpaperPreviewScreen from "./components/WallpaperPreviewScreen.vue";
 import {
   applyAppearanceToCurrentDocument,
   getSystemDarkMediaQuery,
@@ -75,15 +77,20 @@ import {
   setAccentColor,
   setDrawerItemSize,
   setFavoritesAlign,
+  setHomeBackgroundMode,
   setHomeItemSize,
   setIconShape,
   setThemePreference,
+  setWallpaperDisplaySettings,
   type AppearanceSettingsV2,
+  type BackgroundSettingsV3,
   type FavoritesAlign,
+  type HomeBackgroundMode,
   type IconMaskShape,
   type ItemSizePreset,
   type ResolvedFavoriteItem,
   type ThemePreference,
+  type WallpaperDisplaySettings,
 } from "./launcher/settings";
 import {
   createSettingsPersistenceController,
@@ -97,6 +104,19 @@ import {
   ViewportImeTracker,
 } from "./launcher/viewport";
 import {
+  applyDocumentSurface,
+  createInitialWallpaperState,
+  createWallpaperDraft,
+  didNativeFallbackToSolidWallpaper,
+  DrawerSurfaceTransitionController,
+  isPreviewDockCoveringBottomNav,
+  isReducedMotionPreferred,
+  resolveNativeSurfacePlan,
+  WallpaperStateGuard,
+  type DrawerSurfacePhase,
+  type NativeSurfacePlan,
+} from "./launcher/wallpaper";
+import {
   classifyMetadataError,
   getPluginErrorCode,
   getPluginErrorMessage,
@@ -109,6 +129,7 @@ import {
   type IconCacheStats,
   type LauncherApp,
   type MetadataErrorInfo,
+  type WallpaperStateSnapshot,
   type WebApkInfo,
 } from "./plugins/launcher";
 
@@ -192,17 +213,55 @@ const settingsController = createSettingsPersistenceController({
 });
 
 const settingsSnapshot = ref<SettingsPersistenceSnapshot>(settingsController.getSnapshot());
-const initialAppearanceKey = serializeNativeAppearanceKey({
-  theme: settingsSnapshot.value.settings.appearance.theme,
-  accentColor: settingsSnapshot.value.settings.appearance.accentColor,
-});
 
 const systemDarkMediaQuery = getSystemDarkMediaQuery();
 const systemIsDark = ref<boolean>(systemDarkMediaQuery?.matches ?? false);
 const previewAccentColor = ref<string | null>(null);
 
+// 壁紙のネイティブ実効状態・プレビュードラフト・ドロワー透過遷移管理
+const wallpaperState = ref<WallpaperStateSnapshot>(
+  createInitialWallpaperState(
+    androidPlatform,
+    initialNativeBootAppearance?.wallpaperSupported ?? null,
+  ),
+);
+const runtimeWallpaperFailed = ref(false);
+const wallpaperStateGuard = new WallpaperStateGuard();
+const wallpaperPreviewDraft = ref<WallpaperDisplaySettings | null>(null);
+const wallpaperPickerError = ref<string | null>(null);
+const isOpeningWallpaperPicker = ref(false);
+const drawerSurfacePhase = ref<DrawerSurfacePhase>("closed");
+const previewDockCoversNavBar = ref(isPreviewDockCoveringBottomNav());
+
+const drawerTransitionController = new DrawerSurfaceTransitionController({
+  onPhaseChange: (phase) => {
+    drawerSurfacePhase.value = phase;
+  },
+});
+
 const nativeAppearanceSync = createNativeAppearanceSyncController({
-  apply: ({ theme, accentColor }) => Launcher.applyNativeAppearance({ theme, accentColor }),
+  apply: (target) => Launcher.applyNativeAppearance(target),
+  onApplied: (result, target) => {
+    if (isUnmounted) {
+      return;
+    }
+    if (didNativeFallbackToSolidWallpaper(target, result)) {
+      const reason = result.unavailableReason ?? "window_error";
+      runtimeWallpaperFailed.value = true;
+      wallpaperState.value = {
+        ...wallpaperState.value,
+        supported: false,
+        unavailableReason: reason,
+      };
+      emitPerf(
+        "wallpaper.nativeFallback",
+        {
+          reason,
+        },
+        vueMountId,
+      );
+    }
+  },
   onError: (error, target) => {
     const code = getSafeErrorLogCode(error);
     console.warn(`[Vaunch] applyNativeAppearance failed code=${code}`);
@@ -211,6 +270,7 @@ const nativeAppearanceSync = createNativeAppearanceSyncController({
       {
         code,
         theme: target.theme,
+        surface: target.surfaceMode,
       },
       vueMountId,
     );
@@ -220,6 +280,7 @@ const nativeAppearanceSync = createNativeAppearanceSyncController({
       "appearance.nativeSyncRecovered",
       {
         theme: target.theme,
+        surface: target.surfaceMode,
       },
       vueMountId,
     );
@@ -324,12 +385,13 @@ const appearanceSettings = computed<AppearanceSettingsV2>(
   () => settingsSnapshot.value.settings.appearance,
 );
 
+const backgroundSettings = computed<BackgroundSettingsV3>(
+  () => settingsSnapshot.value.settings.background,
+);
+
 const effectiveDark = computed<boolean>(() =>
   resolveEffectiveDark(appearanceSettings.value.theme, systemIsDark.value),
 );
-
-// 初回ペイント前にネイティブ初期外観／ミラー／既定設定のテーマ・サイズ・補正アクセントを同期適用する
-applyAppearanceToCurrentDocument(appearanceSettings.value, systemIsDark.value);
 
 const resolvedFavoriteItems = computed<ResolvedFavoriteItem[]>(() =>
   resolveFavoriteItems(settingsSnapshot.value.settings.home.favorites, appByComponentMap.value),
@@ -376,6 +438,45 @@ const activeLayer = computed(() =>
     hasMetadataApp: metadataApp.value !== null,
   }),
 );
+
+const activeWallpaperPreviewDraft = computed<WallpaperDisplaySettings | null>(() =>
+  nav.value.settingsOpen && nav.value.settingsSubpage === "background_preview"
+    ? (wallpaperPreviewDraft.value ?? createWallpaperDraft(backgroundSettings.value))
+    : null,
+);
+
+const nativeSurfacePlan = computed<NativeSurfacePlan>(() =>
+  resolveNativeSurfacePlan({
+    androidPlatform,
+    activeLayer: activeLayer.value,
+    drawerOpen: nav.value.drawerOpen,
+    drawerPhase: drawerSurfacePhase.value,
+    actionSheetOrigin: nav.value.actionSheetOrigin,
+    effectiveDark: effectiveDark.value,
+    theme: appearanceSettings.value.theme,
+    accentColor: appearanceSettings.value.accentColor,
+    background: backgroundSettings.value,
+    wallpaperState: wallpaperState.value,
+    runtimeWallpaperFailed: runtimeWallpaperFailed.value,
+    previewDraft: activeWallpaperPreviewDraft.value,
+    previewDockCoversNavBar: previewDockCoversNavBar.value,
+  }),
+);
+
+const shouldMonitorWallpaper = computed<boolean>(
+  () =>
+    androidPlatform &&
+    (backgroundSettings.value.mode === "wallpaper" ||
+      (nav.value.settingsOpen &&
+        (nav.value.settingsSubpage === "background" ||
+          nav.value.settingsSubpage === "background_preview"))),
+);
+
+const initialAppearanceKey = serializeNativeAppearanceKey(nativeSurfacePlan.value.target);
+
+// 初回ペイント前にネイティブ初期外観／ミラー／既定設定のテーマ・サイズ・補正アクセント・壁紙サーフェスを同期適用する
+applyAppearanceToCurrentDocument(appearanceSettings.value, systemIsDark.value);
+applyDocumentSurface(nativeSurfacePlan.value.documentSurface);
 
 const metadataDetail = computed<AppMetadataResult | undefined>(() => {
   const target = metadataApp.value;
@@ -461,6 +562,10 @@ function syncViewportHeight(): void {
     return;
   }
   stopViewportRecheckTimer();
+  previewDockCoversNavBar.value = isPreviewDockCoveringBottomNav();
+  if (drawerSurfacePhase.value === "opening" || drawerSurfacePhase.value === "closing") {
+    drawerTransitionController.forceSettle();
+  }
   const vv = window.visualViewport;
   const evaluated = viewportImeTracker.evaluate({
     innerHeight: window.innerHeight,
@@ -1187,7 +1292,9 @@ async function handleLaunchApp(app: LauncherApp): Promise<void> {
   errorMessage.value = null;
   try {
     await Launcher.launchApp({ componentName: app.componentName });
-    // 外部アプリ起動成功後はホーム画面へ戻し、ドロワー・検索・スクロールをリセットする
+    // 外部アプリ起動成功後はホーム画面へ戻し、ドロワー・検索・スクロール・プレビュードラフトをリセットする
+    previewAccentColor.value = null;
+    wallpaperPreviewDraft.value = null;
     nav.value = applyLaunchSuccessReset(nav.value);
   } catch (error) {
     errorMessage.value = `「${app.label}」を起動できませんでした（${getPluginErrorMessage(error)}）。一覧を更新します。`;
@@ -1364,6 +1471,10 @@ function handleIconError(payload: AppIconEventPayload): void {
   iconLoader.reportImageError(payload.componentName, payload.url, payload.token);
 }
 
+function handleDrawerTransitionEnd(propertyName: string): void {
+  drawerTransitionController.onTransitionEnd(propertyName);
+}
+
 function handleOpenDrawer(): void {
   drawerContentReady.value = true;
   nav.value = openDrawerState(nav.value);
@@ -1387,21 +1498,159 @@ function handleOpenFavoritesManage(): void {
   nav.value = openSettingsSubpageState(nav.value, "favorites");
 }
 
+function handleOpenBackgroundSettings(): void {
+  wallpaperPickerError.value = null;
+  nav.value = openSettingsSubpageState(nav.value, "background");
+  if (androidPlatform && !isUnmounted) {
+    void refreshWallpaperState({ refresh: true, clearRuntimeFailure: true });
+  }
+}
+
+function handleOpenWallpaperPreview(): void {
+  if (!nativeSurfacePlan.value.wallpaperRuntimeAvailable) {
+    return;
+  }
+  wallpaperPreviewDraft.value = createWallpaperDraft(backgroundSettings.value);
+  nav.value = openSettingsSubpageState(nav.value, "background_preview");
+}
+
+function handleUpdateWallpaperDraft(next: WallpaperDisplaySettings): void {
+  wallpaperPreviewDraft.value = { ...next };
+}
+
+function handleCancelWallpaperPreview(): void {
+  wallpaperPreviewDraft.value = null;
+  nav.value = closeSettingsSubpageState(nav.value);
+}
+
+async function handleApplyWallpaperPreview(): Promise<void> {
+  const draft = activeWallpaperPreviewDraft.value;
+  if (isSettingsWriteBlocked.value || !draft) {
+    return;
+  }
+  const draftToSave: WallpaperDisplaySettings = {
+    wallpaperTextColor: draft.wallpaperTextColor,
+    wallpaperOverlayMode: draft.wallpaperOverlayMode,
+    wallpaperOverlayOpacity: draft.wallpaperOverlayOpacity,
+  };
+  await settingsController.mutate((current) => setWallpaperDisplaySettings(current, draftToSave));
+  if (isUnmounted) {
+    return;
+  }
+  if (settingsController.getSnapshot().saveError === null) {
+    wallpaperPreviewDraft.value = null;
+    if (nav.value.settingsOpen && nav.value.settingsSubpage === "background_preview") {
+      nav.value = closeSettingsSubpageState(nav.value);
+    }
+  }
+}
+
 function handleOpenAppearanceSettings(): void {
   nav.value = openSettingsSubpageState(nav.value, "appearance");
 }
 
 function handleCloseSettingsSubpage(): void {
   previewAccentColor.value = null;
+  if (nav.value.settingsSubpage === "background_preview") {
+    wallpaperPreviewDraft.value = null;
+  } else if (nav.value.settingsSubpage === "background") {
+    wallpaperPickerError.value = null;
+  }
   nav.value = closeSettingsSubpageState(nav.value);
+}
+
+function applyWallpaperSnapshot(
+  snapshot: WallpaperStateSnapshot,
+  options?: { force?: boolean },
+): void {
+  if (isUnmounted) {
+    return;
+  }
+  if (!wallpaperStateGuard.shouldAccept(snapshot, options)) {
+    return;
+  }
+  wallpaperState.value = snapshot;
+  if (!snapshot.supported && snapshot.unavailableReason === "window_error") {
+    runtimeWallpaperFailed.value = true;
+  }
+}
+
+async function refreshWallpaperState(options?: {
+  refresh?: boolean;
+  clearRuntimeFailure?: boolean;
+}): Promise<void> {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  try {
+    const snapshot = await Launcher.getWallpaperState({ refresh: options?.refresh ?? true });
+    if (isUnmounted) {
+      return;
+    }
+    if (options?.clearRuntimeFailure && snapshot.supported) {
+      runtimeWallpaperFailed.value = false;
+    }
+    applyWallpaperSnapshot(snapshot);
+  } catch (error) {
+    const code = getSafeErrorLogCode(error);
+    console.warn(`[Vaunch] getWallpaperState failed code=${code}`);
+    emitPerf(
+      "wallpaper.stateFailed",
+      {
+        code,
+      },
+      vueMountId,
+    );
+  }
+}
+
+async function syncWallpaperMonitoring(enabled: boolean): Promise<void> {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  try {
+    await Launcher.setWallpaperMonitoring({ enabled });
+  } catch (error) {
+    console.warn(`[Vaunch] setWallpaperMonitoring failed code=${getSafeErrorLogCode(error)}`);
+  }
+}
+
+async function handleOpenWallpaperPicker(): Promise<void> {
+  if (!androidPlatform || isOpeningWallpaperPicker.value) {
+    return;
+  }
+  isOpeningWallpaperPicker.value = true;
+  wallpaperPickerError.value = null;
+  try {
+    await Launcher.openWallpaperPicker();
+  } catch (error) {
+    const code = getPluginErrorCode(error);
+    if (code === "WALLPAPER_CHANGE_DISALLOWED") {
+      wallpaperPickerError.value = "端末のポリシーまたはユーザー制限により、壁紙を変更できません。";
+    } else if (code === "WALLPAPER_PICKER_UNAVAILABLE") {
+      wallpaperPickerError.value =
+        "この端末では標準の壁紙変更画面が見つかりませんでした。Android の設定アプリから壁紙を変更してください。";
+    } else {
+      wallpaperPickerError.value = `Android の壁紙変更画面を開けませんでした: ${getPluginErrorMessage(error)}`;
+    }
+    void refreshWallpaperState({ refresh: true });
+  } finally {
+    if (!isUnmounted) {
+      isOpeningWallpaperPicker.value = false;
+    }
+  }
+}
+
+function handleDismissWallpaperPickerError(): void {
+  wallpaperPickerError.value = null;
 }
 
 function syncNativeAppearanceIfNeeded(retryOnSameTarget = false): void {
   const snapshot = settingsSnapshot.value;
-  const { theme, accentColor } = snapshot.settings.appearance;
+  const target = nativeSurfacePlan.value.target;
   const shouldSync = shouldSyncNativeAppearance({
     hydrationPhase: snapshot.hydrationPhase,
-    currentTarget: { theme, accentColor },
+    currentTarget: target,
     initialTargetKey: initialAppearanceKey,
     hasSyncedNativeBefore: nativeAppearanceSync.getSnapshot().desiredKey !== null,
   });
@@ -1412,7 +1661,7 @@ function syncNativeAppearanceIfNeeded(retryOnSameTarget = false): void {
   if (!androidPlatform || isUnmounted) {
     return;
   }
-  void nativeAppearanceSync.requestSync({ theme, accentColor });
+  void nativeAppearanceSync.requestSync(target);
   if (retryOnSameTarget) {
     void nativeAppearanceSync.retryIfNeeded();
   }
@@ -1438,13 +1687,20 @@ watch(
 );
 
 watch(
-  () => [
-    settingsSnapshot.value.settings.appearance.theme,
-    settingsSnapshot.value.settings.appearance.accentColor,
-    settingsSnapshot.value.hydrationPhase,
-  ],
+  () => nativeSurfacePlan.value.documentSurface,
+  (surface) => {
+    applyDocumentSurface(surface);
+  },
+);
+
+watch(
+  () =>
+    [
+      serializeNativeAppearanceKey(nativeSurfacePlan.value.target),
+      settingsSnapshot.value.hydrationPhase,
+    ] as const,
   (_next, prev) => {
-    const phaseChanged = prev !== undefined && prev[2] !== settingsSnapshot.value.hydrationPhase;
+    const phaseChanged = prev !== undefined && prev[1] !== settingsSnapshot.value.hydrationPhase;
     syncNativeAppearanceIfNeeded(phaseChanged);
   },
 );
@@ -1479,6 +1735,7 @@ watch(
 watch(
   () => nav.value.drawerOpen,
   (isOpen) => {
+    drawerTransitionController.onDrawerOpenChanged(isOpen, isReducedMotionPreferred());
     if (!isOpen) {
       iconLoader.clearScope("drawer");
     }
@@ -1489,12 +1746,37 @@ watch(
   () => nav.value.settingsOpen,
   (isOpen) => {
     if (isOpen) {
+      drawerTransitionController.forceSettle();
       void refreshIconCacheStats();
+      if (androidPlatform && wallpaperState.value.seq === 0) {
+        void refreshWallpaperState({ refresh: false });
+      }
     } else {
       previewAccentColor.value = null;
+      wallpaperPreviewDraft.value = null;
+      wallpaperPickerError.value = null;
     }
   },
 );
+
+watch(
+  () => nav.value.metadataComponent,
+  (component) => {
+    if (component !== null) {
+      drawerTransitionController.forceSettle();
+    }
+  },
+);
+
+watch(shouldMonitorWallpaper, (enabled) => {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  void syncWallpaperMonitoring(enabled);
+  if (enabled) {
+    void refreshWallpaperState({ refresh: true });
+  }
+});
 
 function handleToggleFavorite(app: LauncherApp): void {
   nav.value = closeActionSheetState(nav.value);
@@ -1514,6 +1796,16 @@ function handleUpdateFavoritesAlign(align: FavoritesAlign): void {
     return;
   }
   void settingsController.mutate((current) => setFavoritesAlign(current, align));
+}
+
+function handleUpdateBackgroundMode(mode: HomeBackgroundMode): void {
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  if (mode === "wallpaper" && !nativeSurfacePlan.value.wallpaperRuntimeAvailable) {
+    return;
+  }
+  void settingsController.mutate((current) => setHomeBackgroundMode(current, mode));
 }
 
 function handleUpdateTheme(theme: ThemePreference): void {
@@ -1598,7 +1890,17 @@ function handleRetrySettingsLoad(): void {
 }
 
 function handleRetrySettingsSave(): void {
-  void settingsController.retrySave();
+  void settingsController.retrySave().then(() => {
+    if (
+      !isUnmounted &&
+      settingsController.getSnapshot().saveError === null &&
+      nav.value.settingsOpen &&
+      nav.value.settingsSubpage === "background_preview"
+    ) {
+      wallpaperPreviewDraft.value = null;
+      nav.value = closeSettingsSubpageState(nav.value);
+    }
+  });
   if (androidPlatform && !isUnmounted) {
     void nativeAppearanceSync.retryIfNeeded();
   }
@@ -1607,7 +1909,15 @@ function handleRetrySettingsSave(): void {
 function handleRevertSettings(): void {
   previewAccentColor.value = null;
   void settingsController.revertToPersisted().then(() => {
-    if (androidPlatform && !isUnmounted) {
+    if (isUnmounted) {
+      return;
+    }
+    if (nav.value.settingsOpen && nav.value.settingsSubpage === "background_preview") {
+      wallpaperPreviewDraft.value = createWallpaperDraft(
+        settingsController.getSnapshot().settings.background,
+      );
+    }
+    if (androidPlatform) {
       syncNativeAppearanceIfNeeded(true);
     }
   });
@@ -1615,6 +1925,7 @@ function handleRevertSettings(): void {
 
 function handleResetUnsupportedSettings(): void {
   previewAccentColor.value = null;
+  wallpaperPreviewDraft.value = null;
   void settingsController.resetUnsupportedVersionSettings();
 }
 
@@ -1653,6 +1964,16 @@ function handleDismissError(): void {
 
 function handleBackPressed(): void {
   const { next, outcome } = resolveBackAction(nav.value);
+  if (outcome === "closed_wallpaper_preview") {
+    wallpaperPreviewDraft.value = null;
+  } else if (outcome === "closed_settings_subpage") {
+    previewAccentColor.value = null;
+    wallpaperPickerError.value = null;
+  } else if (outcome === "closed_settings") {
+    previewAccentColor.value = null;
+    wallpaperPreviewDraft.value = null;
+    wallpaperPickerError.value = null;
+  }
   nav.value = next;
   emitPerf(
     "back",
@@ -1674,6 +1995,11 @@ function handleHomeIntentEvent(
     fromPendingSync,
     expectedUserNavigationSeq,
   });
+  if (applied) {
+    previewAccentColor.value = null;
+    wallpaperPreviewDraft.value = null;
+    wallpaperPickerError.value = null;
+  }
   nav.value = next;
   emitPerf(
     "homeIntent",
@@ -1708,11 +2034,16 @@ let appStateListener: PluginListenerHandle | null = null;
 let backPressedListener: PluginListenerHandle | null = null;
 let homeIntentListener: PluginListenerHandle | null = null;
 let appsChangedListener: PluginListenerHandle | null = null;
+let wallpaperChangedListener: PluginListenerHandle | null = null;
 
 function handleNormalReturn(source: "appStateChange" | "visibilitychange"): void {
   syncClockNow();
   if (androidPlatform && !isUnmounted) {
     void nativeAppearanceSync.retryIfNeeded();
+    // 通常の Activity 復帰ではプレビュードラフトを維持しつつ、壁紙関連画面・壁紙モード時のみ状態を再確認する
+    if (shouldMonitorWallpaper.value || runtimeWallpaperFailed.value) {
+      void refreshWallpaperState({ refresh: true, clearRuntimeFailure: true });
+    }
   }
   const recovery = autoSyncController.onForegroundReturn();
   autoSyncHasPendingError.value = autoSyncController.hasPendingError();
@@ -1913,6 +2244,24 @@ onMounted(() => {
       console.warn(`[Vaunch] appsChanged listener failed code=${getSafeErrorLogCode(error)}`);
     });
 
+  void Launcher.addListener("wallpaperChanged", (snapshot) => {
+    applyWallpaperSnapshot(snapshot);
+  })
+    .then((handle) => {
+      if (isUnmounted) {
+        void handle.remove();
+        return;
+      }
+      wallpaperChangedListener = handle;
+      if (shouldMonitorWallpaper.value) {
+        void syncWallpaperMonitoring(true);
+        void refreshWallpaperState({ refresh: false });
+      }
+    })
+    .catch((error) => {
+      console.warn(`[Vaunch] wallpaperChanged listener failed code=${getSafeErrorLogCode(error)}`);
+    });
+
   void Promise.all([
     refreshHomeStatus({ force: true }),
     fetchApps(false),
@@ -1925,6 +2274,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   isUnmounted = true;
+  drawerTransitionController.dispose();
   iconLoader.dispose();
   settingsController.dispose();
   nativeAppearanceSync.dispose();
@@ -1965,6 +2315,10 @@ onUnmounted(() => {
     void appsChangedListener.remove();
     appsChangedListener = null;
   }
+  if (wallpaperChangedListener) {
+    void wallpaperChangedListener.remove();
+    wallpaperChangedListener = null;
+  }
   emitPerf("vue.unmounted", undefined, vueMountId);
 });
 </script>
@@ -1983,6 +2337,8 @@ onUnmounted(() => {
       :icon-map="iconMap"
       :favorites-align="favoritesAlign"
       :home-item-size="appearanceSettings.homeItemSize"
+      :wallpaper-active="nativeSurfacePlan.homeWallpaperVisible"
+      :wallpaper-visual="nativeSurfacePlan.homeVisual"
       :active="activeLayer === 'home'"
       :error-message="activeLayer === 'home' ? errorMessage : null"
       :settings-snapshot="settingsSnapshot"
@@ -2028,6 +2384,7 @@ onUnmounted(() => {
       @revert-settings="handleRevertSettings"
       @reset-unsupported-settings="handleResetUnsupportedSettings"
       @visible-components-change="handleDrawerVisibleComponentsChange"
+      @drawer-transition-end="handleDrawerTransitionEnd"
       @icon-load="handleIconLoad"
       @icon-error="handleIconError"
     />
@@ -2049,6 +2406,9 @@ onUnmounted(() => {
       :unavailable-favorite-count="unavailableFavoriteCount"
       :favorites-align="favoritesAlign"
       :appearance="appearanceSettings"
+      :background="backgroundSettings"
+      :wallpaper-state="wallpaperState"
+      :runtime-wallpaper-failed="runtimeWallpaperFailed"
       :settings-snapshot="settingsSnapshot"
       :last-fetch-ms="lastFetchMs"
       :cache-status="initialCache.status"
@@ -2060,6 +2420,7 @@ onUnmounted(() => {
       :app-version="APP_VERSION"
       @back="handleCloseSettings"
       @open-favorites-manage="handleOpenFavoritesManage"
+      @open-background-settings="handleOpenBackgroundSettings"
       @open-appearance-settings="handleOpenAppearanceSettings"
       @update-favorites-align="handleUpdateFavoritesAlign"
       @retry-settings-load="handleRetrySettingsLoad"
@@ -2088,6 +2449,55 @@ onUnmounted(() => {
       @reset-unsupported-settings="handleResetUnsupportedSettings"
       @icon-load="handleIconLoad"
       @icon-error="handleIconError"
+    />
+
+    <BackgroundSettingsScreen
+      v-if="
+        nav.settingsOpen &&
+        (nav.settingsSubpage === 'background' || nav.settingsSubpage === 'background_preview')
+      "
+      :active="activeLayer === 'settings_subpage'"
+      :android-platform="androidPlatform"
+      :background="backgroundSettings"
+      :wallpaper-state="wallpaperState"
+      :wallpaper-visual="nativeSurfacePlan.homeVisual"
+      :runtime-wallpaper-failed="runtimeWallpaperFailed"
+      :wallpaper-picker-error="wallpaperPickerError"
+      :is-opening-wallpaper-picker="isOpeningWallpaperPicker"
+      :settings-snapshot="settingsSnapshot"
+      @back="handleCloseSettingsSubpage"
+      @update-background-mode="handleUpdateBackgroundMode"
+      @open-preview="handleOpenWallpaperPreview"
+      @open-wallpaper-picker="handleOpenWallpaperPicker"
+      @dismiss-picker-error="handleDismissWallpaperPickerError"
+      @retry-settings-load="handleRetrySettingsLoad"
+      @retry-settings-save="handleRetrySettingsSave"
+      @revert-settings="handleRevertSettings"
+      @reset-unsupported-settings="handleResetUnsupportedSettings"
+    />
+
+    <WallpaperPreviewScreen
+      v-if="
+        nav.settingsOpen &&
+        nav.settingsSubpage === 'background_preview' &&
+        activeWallpaperPreviewDraft
+      "
+      :active="activeLayer === 'wallpaper_preview'"
+      :now="clockNow"
+      :favorite-apps="favoriteApps"
+      :icon-map="iconMap"
+      :favorites-align="favoritesAlign"
+      :background-mode="backgroundSettings.mode"
+      :draft="activeWallpaperPreviewDraft"
+      :visual="nativeSurfacePlan.previewVisual"
+      :settings-snapshot="settingsSnapshot"
+      @cancel="handleCancelWallpaperPreview"
+      @apply="handleApplyWallpaperPreview"
+      @update-draft="handleUpdateWallpaperDraft"
+      @retry-settings-load="handleRetrySettingsLoad"
+      @retry-settings-save="handleRetrySettingsSave"
+      @revert-settings="handleRevertSettings"
+      @reset-unsupported-settings="handleResetUnsupportedSettings"
     />
 
     <AppearanceSettingsScreen

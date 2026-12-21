@@ -570,7 +570,7 @@ function handleRevertSettings(): void {
             <div class="settings-row-main">
               <span class="settings-row-title">外観設定を初期値に戻す</span>
               <span class="settings-row-desc">
-                テーマ・サイズ・アイコン形状・アクセントカラーのみ初期化します（お気に入り設定は保持されます）
+                テーマ・サイズ・アイコン形状・アクセントカラーのみ初期化します（お気に入り・背景設定は保持されます）
               </span>
             </div>
 
