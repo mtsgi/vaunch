@@ -1,6 +1,33 @@
 import type { ApplyNativeAppearanceResult } from "../plugins/launcher";
-import type { HomeBackgroundMode, ThemePreference } from "./settings";
+import {
+  cloneBackgroundSettings,
+  type BackgroundSettingsV3,
+  type ThemePreference,
+} from "./settings";
 import type { SettingsHydrationPhase } from "./settingsSync";
+
+export const DEFAULT_NATIVE_APPEARANCE_TIMEOUT_MS = 4000;
+
+export class NativeAppearanceSyncTimeoutError extends Error {
+  readonly code = "NATIVE_SYNC_TIMEOUT";
+
+  constructor(timeoutMs: number) {
+    super(`applyNativeAppearance timed out after ${timeoutMs}ms.`);
+    this.name = "NativeAppearanceSyncTimeoutError";
+  }
+}
+
+export function isNativeAppearanceSyncTimeoutError(error: unknown): boolean {
+  if (error instanceof NativeAppearanceSyncTimeoutError) {
+    return true;
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "NATIVE_SYNC_TIMEOUT"
+  );
+}
 
 export interface NativeAppearanceTarget {
   theme: ThemePreference;
@@ -11,7 +38,12 @@ export interface NativeAppearanceTarget {
   lightStatusBarIcons?: boolean | null;
   lightNavigationBarIcons?: boolean | null;
   enforceNavigationBarContrast?: boolean | null;
-  bootBackgroundMode?: HomeBackgroundMode;
+  /**
+   * 永続化確定済みの背景設定全体。
+   * 未確定（pending / load_failed / unsupported_version）のときは null を渡し、
+   * ネイティブ側が SharedPreferences 正本から読み込んだ起動用背景を上書きしない。
+   */
+  bootBackground?: BackgroundSettingsV3 | null;
 }
 
 export interface NormalizedNativeAppearanceTarget {
@@ -23,7 +55,7 @@ export interface NormalizedNativeAppearanceTarget {
   lightStatusBarIcons: boolean | null;
   lightNavigationBarIcons: boolean | null;
   enforceNavigationBarContrast: boolean | null;
-  bootBackgroundMode: HomeBackgroundMode;
+  bootBackground: BackgroundSettingsV3 | null;
 }
 
 export interface NativeAppearanceSyncGateInput {
@@ -42,6 +74,11 @@ export interface NativeAppearanceSyncSnapshot {
   desiredRevision: number;
 }
 
+export interface NativeAppearanceSyncTimers {
+  setTimeout: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeout: (handle: ReturnType<typeof setTimeout>) => void;
+}
+
 export interface NativeAppearanceSyncControllerOptions {
   apply: (target: NormalizedNativeAppearanceTarget) => Promise<ApplyNativeAppearanceResult | void>;
   onApplied?: (
@@ -50,6 +87,9 @@ export interface NativeAppearanceSyncControllerOptions {
   ) => void;
   onError?: (error: unknown, target: NormalizedNativeAppearanceTarget) => void;
   onRecovered?: (target: NormalizedNativeAppearanceTarget) => void;
+  /** 1 回の applyNativeAppearance 呼び出しのタイムアウト（ms）。0 以下で無効。 */
+  timeoutMs?: number;
+  timers?: NativeAppearanceSyncTimers;
 }
 
 export interface NativeAppearanceSyncController {
@@ -77,7 +117,7 @@ export function cloneNativeAppearanceTarget(
       typeof target.enforceNavigationBarContrast === "boolean"
         ? target.enforceNavigationBarContrast
         : null,
-    bootBackgroundMode: target.bootBackgroundMode === "wallpaper" ? "wallpaper" : "solid",
+    bootBackground: target.bootBackground ? cloneBackgroundSettings(target.bootBackground) : null,
   };
 }
 
@@ -91,6 +131,13 @@ function formatNullableBool(value: boolean | null): string {
   return "n";
 }
 
+function serializeBootBackgroundKey(bg: BackgroundSettingsV3 | null): string {
+  if (!bg) {
+    return "none";
+  }
+  return `${bg.mode}:${bg.wallpaperTextColor}:${bg.wallpaperOverlayMode}:${bg.wallpaperOverlayOpacity}`;
+}
+
 export function serializeNativeAppearanceKey(target: NativeAppearanceTarget): string {
   const normalized = cloneNativeAppearanceTarget(target);
   return [
@@ -102,7 +149,7 @@ export function serializeNativeAppearanceKey(target: NativeAppearanceTarget): st
     formatNullableBool(normalized.lightStatusBarIcons),
     formatNullableBool(normalized.lightNavigationBarIcons),
     formatNullableBool(normalized.enforceNavigationBarContrast),
-    normalized.bootBackgroundMode,
+    serializeBootBackgroundKey(normalized.bootBackground),
   ].join("|");
 }
 
@@ -123,29 +170,107 @@ export function shouldSyncNativeAppearance(input: NativeAppearanceSyncGateInput)
 
 /**
  * Android ネイティブ外観（ウィンドウ背景・WebView 背景・FLAG_SHOW_WALLPAPER・PixelFormat・
- * システムバー・フォールバック配色）の同期を単一フライト直列ループで制御するコントローラ。
+ * システムバー・フォールバック配色・起動用背景設定）の同期を単一フライト直列ループで制御するコントローラ。
  *
  * 保証する不変条件:
  * 1. confirmedKey は applyNativeAppearance が UI スレッド適用完了後に resolve したときのみ更新する。
- * 2. 高速連続切替・応答遅延・一時失敗・元に戻す操作でも、単一フライト＋世代番号（desiredRevision）で
- *    必ず最新の外観・壁紙ターゲットへ収束させる。
- * 3. 一時失敗時は needsRetry=true・nativeStateUncertain=true として保持し、
- *    通常復帰時（retryIfNeeded）や元に戻す操作で確実に再同期できる。
- * 4. ネイティブ側が壁紙描画失敗により SOLID へ実効フォールバックした場合は、最新リビジョンに限り
- *    onApplied 経由で Web 側へ実効状態を通知する。
+ * 2. 高速連続切替・応答遅延・タイムアウト・一時失敗・元に戻す操作でも、単一フライト＋世代番号
+ *    （desiredRevision）で必ず最新の外観・壁紙ターゲットへ収束させ、遅延完了を破棄する。
+ * 3. 一時失敗・タイムアウト時は needsRetry=true・nativeStateUncertain=true として保持し、
+ *    最新ターゲットに対してのみ onError を通知する。
+ * 4. 復旧時（onRecovered）および実効結果通知（onApplied）は最新リビジョンに一致する場合のみ発火する。
  */
 export function createNativeAppearanceSyncController(
   options: NativeAppearanceSyncControllerOptions,
 ): NativeAppearanceSyncController {
-  const { apply, onApplied, onError, onRecovered } = options;
+  const {
+    apply,
+    onApplied,
+    onError,
+    onRecovered,
+    timeoutMs = DEFAULT_NATIVE_APPEARANCE_TIMEOUT_MS,
+    timers = {
+      setTimeout: (cb, ms) => globalThis.setTimeout(cb, ms),
+      clearTimeout: (handle) => globalThis.clearTimeout(handle),
+    },
+  } = options;
 
   let desiredTarget: NormalizedNativeAppearanceTarget | null = null;
   let desiredRevision = 0;
   let confirmedKey: string | null = null;
   let needsRetry = false;
+  let hadSyncError = false;
   let nativeStateUncertain = false;
   let activeLoopPromise: Promise<void> | null = null;
+  let activeTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
+
+  function clearActiveTimeout(): void {
+    if (activeTimeoutHandle !== null) {
+      timers.clearTimeout(activeTimeoutHandle);
+      activeTimeoutHandle = null;
+    }
+  }
+
+  function applyWithTimeout(
+    target: NormalizedNativeAppearanceTarget,
+  ): Promise<ApplyNativeAppearanceResult | void> {
+    if (timeoutMs <= 0) {
+      return apply(target);
+    }
+    return new Promise<ApplyNativeAppearanceResult | void>((resolve, reject) => {
+      let settled = false;
+      const handle = timers.setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (activeTimeoutHandle === handle) {
+          activeTimeoutHandle = null;
+        }
+        reject(new NativeAppearanceSyncTimeoutError(timeoutMs));
+      }, timeoutMs);
+      activeTimeoutHandle = handle;
+
+      let callPromise: Promise<ApplyNativeAppearanceResult | void>;
+      try {
+        callPromise = apply(target);
+      } catch (syncError) {
+        settled = true;
+        timers.clearTimeout(handle);
+        if (activeTimeoutHandle === handle) {
+          activeTimeoutHandle = null;
+        }
+        reject(syncError);
+        return;
+      }
+
+      Promise.resolve(callPromise).then(
+        (result) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          timers.clearTimeout(handle);
+          if (activeTimeoutHandle === handle) {
+            activeTimeoutHandle = null;
+          }
+          resolve(result);
+        },
+        (error) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          timers.clearTimeout(handle);
+          if (activeTimeoutHandle === handle) {
+            activeTimeoutHandle = null;
+          }
+          reject(error);
+        },
+      );
+    });
+  }
 
   function ensureSyncLoop(): Promise<void> {
     if (disposed || desiredTarget === null) {
@@ -166,28 +291,27 @@ export function createNativeAppearanceSyncController(
             break;
           }
 
-          const wasRetrying = needsRetry;
+          const wasRetrying = needsRetry || hadSyncError;
           if (confirmedKey !== targetKey) {
             nativeStateUncertain = true;
           }
 
           try {
-            const appliedResult = await apply(target);
+            const appliedResult = await applyWithTimeout(target);
             if (disposed) {
               break;
             }
             confirmedKey = targetKey;
             nativeStateUncertain = false;
             needsRetry = false;
-            if (wasRetrying) {
-              onRecovered?.(target);
-            }
-            if (
-              appliedResult &&
-              typeof appliedResult === "object" &&
-              desiredRevision === targetRevision
-            ) {
-              onApplied?.(appliedResult, target);
+            if (desiredRevision === targetRevision) {
+              if (wasRetrying) {
+                hadSyncError = false;
+                onRecovered?.(target);
+              }
+              if (appliedResult && typeof appliedResult === "object") {
+                onApplied?.(appliedResult, target);
+              }
             }
           } catch (error) {
             if (disposed) {
@@ -195,6 +319,7 @@ export function createNativeAppearanceSyncController(
             }
             confirmedKey = null;
             nativeStateUncertain = true;
+            hadSyncError = true;
 
             if (desiredRevision !== targetRevision) {
               needsRetry = false;
@@ -211,6 +336,7 @@ export function createNativeAppearanceSyncController(
           }
         }
       } finally {
+        clearActiveTimeout();
         activeLoopPromise = null;
       }
     })();
@@ -277,6 +403,7 @@ export function createNativeAppearanceSyncController(
 
   function dispose(): void {
     disposed = true;
+    clearActiveTimeout();
   }
 
   return {

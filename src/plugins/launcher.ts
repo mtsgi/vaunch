@@ -168,6 +168,13 @@ export interface WallpaperStateSnapshot {
   seq: number;
 }
 
+export interface ApplyNativeAppearanceBootBackground {
+  mode: "solid" | "wallpaper";
+  wallpaperTextColor: "auto" | "white" | "black";
+  wallpaperOverlayMode: "auto" | "manual";
+  wallpaperOverlayOpacity: number;
+}
+
 export interface ApplyNativeAppearanceOptions {
   theme: "system" | "light" | "dark";
   accentColor?: string;
@@ -177,6 +184,7 @@ export interface ApplyNativeAppearanceOptions {
   lightStatusBarIcons?: boolean | null;
   lightNavigationBarIcons?: boolean | null;
   enforceNavigationBarContrast?: boolean | null;
+  bootBackground?: ApplyNativeAppearanceBootBackground | null;
   bootBackgroundMode?: "solid" | "wallpaper";
 }
 

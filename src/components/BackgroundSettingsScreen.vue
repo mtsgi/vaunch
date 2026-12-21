@@ -10,6 +10,7 @@ import {
   WALLPAPER_MODE_LABELS,
   WALLPAPER_TEXT_COLOR_LABELS,
   type ResolvedWallpaperVisual,
+  type WallpaperEffectiveFailureReason,
 } from "../launcher/wallpaper";
 import type { WallpaperStateSnapshot } from "../plugins/launcher";
 import SettingsStatusBanner from "./SettingsStatusBanner.vue";
@@ -20,7 +21,8 @@ const {
   background,
   wallpaperState,
   wallpaperVisual,
-  runtimeWallpaperFailed,
+  wallpaperUnavailableReason = null,
+  isRetryingWallpaper = false,
   wallpaperPickerError,
   isOpeningWallpaperPicker,
   settingsSnapshot,
@@ -30,7 +32,8 @@ const {
   background: BackgroundSettingsV3;
   wallpaperState: WallpaperStateSnapshot;
   wallpaperVisual: ResolvedWallpaperVisual;
-  runtimeWallpaperFailed: boolean;
+  wallpaperUnavailableReason?: WallpaperEffectiveFailureReason | null;
+  isRetryingWallpaper?: boolean;
   wallpaperPickerError: string | null;
   isOpeningWallpaperPicker: boolean;
   settingsSnapshot: SettingsPersistenceSnapshot;
@@ -42,6 +45,7 @@ const emit = defineEmits<{
   openPreview: [];
   openWallpaperPicker: [];
   dismissPickerError: [];
+  retryWallpaper: [];
   retrySettingsLoad: [];
   retrySettingsSave: [];
   revertSettings: [];
@@ -64,14 +68,14 @@ onMounted(() => {
 const isWriteBlocked = computed(() => settingsSnapshot.hydrationPhase === "unsupported_version");
 
 const wallpaperRuntimeAvailable = computed(
-  () => androidPlatform && wallpaperState.supported && !runtimeWallpaperFailed,
+  () => androidPlatform && wallpaperUnavailableReason === null && wallpaperState.supported,
 );
 
 const unavailableNotice = computed<string | null>(() => {
   if (wallpaperRuntimeAvailable.value) {
     return null;
   }
-  const reason = runtimeWallpaperFailed ? "window_error" : wallpaperState.unavailableReason;
+  const reason = wallpaperUnavailableReason ?? wallpaperState.unavailableReason;
   return formatWallpaperUnavailableMessage(reason, androidPlatform);
 });
 
@@ -170,6 +174,16 @@ const pickerRowDescription = computed(() => {
 
         <div v-if="unavailableNotice" class="inline-banner inline-banner--warning" role="status">
           <span class="inline-banner-text">{{ unavailableNotice }}</span>
+          <div v-if="androidPlatform" class="inline-banner-actions">
+            <button
+              type="button"
+              class="text-btn"
+              :disabled="isRetryingWallpaper"
+              @click="emit('retryWallpaper')"
+            >
+              {{ isRetryingWallpaper ? "再試行中..." : "再試行" }}
+            </button>
+          </div>
         </div>
 
         <section aria-label="背景モード" class="settings-section">

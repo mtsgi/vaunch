@@ -10,6 +10,7 @@ import type { NormalizedNativeAppearanceTarget } from "./nativeAppearanceSync";
 import type { ActiveLayer, MetadataReturnTarget } from "./navigation";
 import {
   areWallpaperDisplaySettingsEquivalent,
+  cloneBackgroundSettings,
   type BackgroundSettingsV3,
   type HomeBackgroundMode,
   type ThemePreference,
@@ -20,6 +21,11 @@ import {
 
 export type EffectiveWallpaperTextColor = "white" | "black";
 export type WallpaperOverlayColor = "black" | "white";
+
+export type WallpaperEffectiveFailureReason =
+  | Exclude<WallpaperUnavailableReason, null>
+  | "native_sync_failed"
+  | "native_sync_timeout";
 
 export interface ResolvedWallpaperVisual {
   effectiveTextColor: EffectiveWallpaperTextColor;
@@ -42,14 +48,22 @@ export interface NativeSurfacePlanInput {
   theme: ThemePreference;
   accentColor: string;
   background: BackgroundSettingsV3;
+  /**
+   * 永続化確定済みの背景設定。
+   * - 未確定（pending / load_failed / unsupported_version）時は null を渡し、ネイティブ起動設定を上書きしない。
+   * - 保存失敗中・保存進行中は lastConfirmedSettings.background を渡し、未確定値やプレビュードラフトを混同しない。
+   */
+  persistedBackground?: BackgroundSettingsV3 | null;
   wallpaperState: WallpaperStateSnapshot;
   runtimeWallpaperFailed: boolean;
+  nativeSyncFailedReason?: WallpaperEffectiveFailureReason | null;
   previewDraft: WallpaperDisplaySettings | null;
   previewDockCoversNavBar: boolean;
 }
 
 export interface NativeSurfacePlan {
   wallpaperRuntimeAvailable: boolean;
+  effectiveFailureReason: WallpaperEffectiveFailureReason | null;
   homeWallpaperVisible: boolean;
   previewWallpaperVisible: boolean;
   documentSurface: "solid" | "wallpaper";
@@ -303,6 +317,27 @@ export function isWallpaperDraftDirty(
   return !areWallpaperDisplaySettingsEquivalent(draft, background);
 }
 
+export function resolveEffectiveWallpaperFailureReason(input: {
+  androidPlatform: boolean;
+  wallpaperState: WallpaperStateSnapshot;
+  runtimeWallpaperFailed: boolean;
+  nativeSyncFailedReason?: WallpaperEffectiveFailureReason | null;
+}): WallpaperEffectiveFailureReason | null {
+  if (!input.androidPlatform) {
+    return "web_environment";
+  }
+  if (input.nativeSyncFailedReason) {
+    return input.nativeSyncFailedReason;
+  }
+  if (input.runtimeWallpaperFailed) {
+    return input.wallpaperState.unavailableReason ?? "window_error";
+  }
+  if (!input.wallpaperState.supported) {
+    return input.wallpaperState.unavailableReason ?? "not_supported";
+  }
+  return null;
+}
+
 /**
  * 保存設定・プレビュードラフト・ネイティブ実効状態の 3 層を分離した上で、
  * 現在画面に対応するネイティブウィンドウ・システムバー・CSS サーフェス計画を決定する。
@@ -313,8 +348,13 @@ export function isWallpaperDraftDirty(
  *   壁紙モード中は画面遷移時の点滅を防ぐ目的で FLAG_SHOW_WALLPAPER と PixelFormat.TRANSLUCENT を維持する。
  */
 export function resolveNativeSurfacePlan(input: NativeSurfacePlanInput): NativeSurfacePlan {
-  const wallpaperRuntimeAvailable =
-    input.androidPlatform && input.wallpaperState.supported && !input.runtimeWallpaperFailed;
+  const effectiveFailureReason = resolveEffectiveWallpaperFailureReason({
+    androidPlatform: input.androidPlatform,
+    wallpaperState: input.wallpaperState,
+    runtimeWallpaperFailed: input.runtimeWallpaperFailed,
+    nativeSyncFailedReason: input.nativeSyncFailedReason,
+  });
+  const wallpaperRuntimeAvailable = effectiveFailureReason === null;
 
   const homeVisual = resolveWallpaperVisual(input.background, input.wallpaperState);
   const previewVisual = resolveWallpaperVisual(
@@ -398,14 +438,22 @@ export function resolveNativeSurfacePlan(input: NativeSurfacePlanInput): NativeS
         homeVisual.overlayOpacityPercent < OVERLAY_NAV_CONTRAST_DISABLE_THRESHOLD;
     }
   } else {
-    // 単色ホーム・展開完了後ドロワー・ドロワー起点シート・設定・背景設定・メタデータ
+    // 単色ホーム・展開完了後ドロワー・ドロワー起点シート・設定・背景設定・メタデータ・プレビュー単色フォールバック
     lightStatusBarIcons = !input.effectiveDark;
     lightNavigationBarIcons = !input.effectiveDark;
     enforceNavigationBarContrast = false;
   }
 
+  const bootBackground: BackgroundSettingsV3 | null =
+    input.persistedBackground === undefined
+      ? cloneBackgroundSettings(input.background)
+      : input.persistedBackground
+        ? cloneBackgroundSettings(input.persistedBackground)
+        : null;
+
   return {
     wallpaperRuntimeAvailable,
+    effectiveFailureReason,
     homeWallpaperVisible,
     previewWallpaperVisible,
     documentSurface: surfaceMode,
@@ -420,9 +468,17 @@ export function resolveNativeSurfacePlan(input: NativeSurfacePlanInput): NativeS
       lightStatusBarIcons,
       lightNavigationBarIcons,
       enforceNavigationBarContrast,
-      bootBackgroundMode: input.background.mode,
+      bootBackground,
     },
   };
+}
+
+export function didTargetRequestWallpaperFeature(
+  target: NormalizedNativeAppearanceTarget,
+): boolean {
+  return (
+    target.surfaceMode === "wallpaper" || target.showWallpaperFlag || target.windowFormatTranslucent
+  );
 }
 
 /**
@@ -432,17 +488,308 @@ export function didNativeFallbackToSolidWallpaper(
   requested: NormalizedNativeAppearanceTarget,
   applied: ApplyNativeAppearanceResult,
 ): boolean {
-  const requestedWallpaperFeature =
-    requested.surfaceMode === "wallpaper" ||
-    requested.showWallpaperFlag ||
-    requested.windowFormatTranslucent;
-  if (!requestedWallpaperFeature) {
+  if (!didTargetRequestWallpaperFeature(requested)) {
     return false;
   }
   if (!applied.wallpaperSupported) {
     return true;
   }
   return requested.surfaceMode === "wallpaper" && applied.effectiveSurfaceMode !== "wallpaper";
+}
+
+export type WallpaperPreviewOperationKind = "apply" | "retry_save" | "revert";
+
+export interface WallpaperPreviewSessionToken {
+  sessionId: number;
+  opId: number;
+  kind: WallpaperPreviewOperationKind;
+}
+
+export interface WallpaperPreviewApplyToken extends WallpaperPreviewSessionToken {
+  kind: "apply";
+  draftToSave: WallpaperDisplaySettings;
+}
+
+export interface WallpaperPreviewSessionSnapshot {
+  sessionId: number | null;
+  draft: WallpaperDisplaySettings | null;
+  activeOperationKind: WallpaperPreviewOperationKind | null;
+  isSubmitting: boolean;
+  hasFailedAppliedDraft: boolean;
+}
+
+function cloneWallpaperDisplay(display: WallpaperDisplaySettings): WallpaperDisplaySettings {
+  return {
+    wallpaperTextColor: display.wallpaperTextColor,
+    wallpaperOverlayMode: display.wallpaperOverlayMode,
+    wallpaperOverlayOpacity: clampOverlayOpacity(display.wallpaperOverlayOpacity),
+  };
+}
+
+/**
+ * 壁紙プレビューのセッション世代と非同期保存・再試行・復元の競合を制御する純粋ステートマシン。
+ *
+ * 保証する不変条件:
+ * 1. 適用・再試行・復元処理中（isSubmitting=true）はドラフト編集と重複適用を拒否する。
+ * 2. プレビューを開くたびに sessionId を単調増加させ、キャンセル・Back・HOME・再入場後に
+ *    古い非同期保存／再試行／復元が完了しても新しいプレビューを閉じたりドラフトを破壊しない。
+ * 3. このセッションで「適用」したが保存失敗した値（lastFailedAppliedDraft）と、
+ *    未適用のドラフト編集を区別し、別設定の失敗や失敗後の新規ドラフト編集がある状態での
+ *    再試行成功／復元完了で未適用ドラフトを消失させない。
+ */
+export class WallpaperPreviewSessionController {
+  private nextSessionId = 0;
+  private nextOpId = 0;
+  private sessionId: number | null = null;
+  private draft: WallpaperDisplaySettings | null = null;
+  private activeOperation: {
+    sessionId: number;
+    opId: number;
+    kind: WallpaperPreviewOperationKind;
+    submittedDraft: WallpaperDisplaySettings | null;
+  } | null = null;
+  private lastFailedAppliedDraft: WallpaperDisplaySettings | null = null;
+  private readonly onChange?: (snapshot: WallpaperPreviewSessionSnapshot) => void;
+
+  constructor(options?: { onChange?: (snapshot: WallpaperPreviewSessionSnapshot) => void }) {
+    this.onChange = options?.onChange;
+  }
+
+  getSnapshot(): WallpaperPreviewSessionSnapshot {
+    return {
+      sessionId: this.sessionId,
+      draft: this.draft ? cloneWallpaperDisplay(this.draft) : null,
+      activeOperationKind: this.activeOperation?.kind ?? null,
+      isSubmitting: this.activeOperation !== null,
+      hasFailedAppliedDraft: this.lastFailedAppliedDraft !== null,
+    };
+  }
+
+  isOpen(): boolean {
+    return this.sessionId !== null;
+  }
+
+  isSubmitting(): boolean {
+    return this.activeOperation !== null;
+  }
+
+  open(baseBackground: BackgroundSettingsV3): number {
+    this.nextSessionId += 1;
+    this.sessionId = this.nextSessionId;
+    this.draft = createWallpaperDraft(baseBackground);
+    this.activeOperation = null;
+    this.lastFailedAppliedDraft = null;
+    this.emit();
+    return this.sessionId;
+  }
+
+  close(): void {
+    if (
+      this.sessionId === null &&
+      this.draft === null &&
+      this.activeOperation === null &&
+      this.lastFailedAppliedDraft === null
+    ) {
+      return;
+    }
+    this.sessionId = null;
+    this.draft = null;
+    this.activeOperation = null;
+    this.lastFailedAppliedDraft = null;
+    this.emit();
+  }
+
+  updateDraft(next: WallpaperDisplaySettings): boolean {
+    if (this.sessionId === null || this.activeOperation !== null) {
+      return false;
+    }
+    this.draft = cloneWallpaperDisplay(next);
+    this.emit();
+    return true;
+  }
+
+  beginApply(): WallpaperPreviewApplyToken | null {
+    if (this.sessionId === null || this.draft === null || this.activeOperation !== null) {
+      return null;
+    }
+    this.nextOpId += 1;
+    const draftToSave = cloneWallpaperDisplay(this.draft);
+    const op = {
+      sessionId: this.sessionId,
+      opId: this.nextOpId,
+      kind: "apply" as const,
+      submittedDraft: draftToSave,
+    };
+    this.activeOperation = op;
+    this.emit();
+    return {
+      sessionId: op.sessionId,
+      opId: op.opId,
+      kind: "apply",
+      draftToSave: cloneWallpaperDisplay(draftToSave),
+    };
+  }
+
+  finishApply(
+    token: WallpaperPreviewApplyToken,
+    result: { saveError: string | null; currentBackground: BackgroundSettingsV3 },
+  ): { shouldClosePreview: boolean; stale: boolean } {
+    if (
+      this.sessionId !== token.sessionId ||
+      this.activeOperation === null ||
+      this.activeOperation.opId !== token.opId ||
+      this.activeOperation.kind !== "apply"
+    ) {
+      return { shouldClosePreview: false, stale: true };
+    }
+    const submitted = this.activeOperation.submittedDraft;
+    this.activeOperation = null;
+
+    if (result.saveError === null) {
+      this.lastFailedAppliedDraft = null;
+      const matchesDraft =
+        submitted !== null &&
+        this.draft !== null &&
+        areWallpaperDisplaySettingsEquivalent(this.draft, submitted);
+      const matchesCurrent =
+        submitted !== null &&
+        areWallpaperDisplaySettingsEquivalent(result.currentBackground, submitted);
+      if (matchesDraft && matchesCurrent) {
+        this.close();
+        return { shouldClosePreview: true, stale: false };
+      }
+      this.emit();
+      return { shouldClosePreview: false, stale: false };
+    }
+
+    this.lastFailedAppliedDraft = submitted ? cloneWallpaperDisplay(submitted) : null;
+    this.emit();
+    return { shouldClosePreview: false, stale: false };
+  }
+
+  beginRetrySave(): WallpaperPreviewSessionToken | null {
+    if (this.sessionId === null || this.activeOperation !== null) {
+      return null;
+    }
+    this.nextOpId += 1;
+    const op = {
+      sessionId: this.sessionId,
+      opId: this.nextOpId,
+      kind: "retry_save" as const,
+      submittedDraft: this.lastFailedAppliedDraft
+        ? cloneWallpaperDisplay(this.lastFailedAppliedDraft)
+        : null,
+    };
+    this.activeOperation = op;
+    this.emit();
+    return {
+      sessionId: op.sessionId,
+      opId: op.opId,
+      kind: "retry_save",
+    };
+  }
+
+  finishRetrySave(
+    token: WallpaperPreviewSessionToken,
+    result: { saveError: string | null; currentBackground: BackgroundSettingsV3 },
+  ): { shouldClosePreview: boolean; stale: boolean } {
+    if (
+      this.sessionId !== token.sessionId ||
+      this.activeOperation === null ||
+      this.activeOperation.opId !== token.opId ||
+      this.activeOperation.kind !== "retry_save"
+    ) {
+      return { shouldClosePreview: false, stale: true };
+    }
+    const failedApplied = this.activeOperation.submittedDraft;
+    this.activeOperation = null;
+
+    if (result.saveError === null) {
+      this.lastFailedAppliedDraft = null;
+      const shouldClose =
+        failedApplied !== null &&
+        this.draft !== null &&
+        areWallpaperDisplaySettingsEquivalent(this.draft, failedApplied) &&
+        areWallpaperDisplaySettingsEquivalent(result.currentBackground, failedApplied);
+      if (shouldClose) {
+        this.close();
+        return { shouldClosePreview: true, stale: false };
+      }
+      this.emit();
+      return { shouldClosePreview: false, stale: false };
+    }
+
+    this.emit();
+    return { shouldClosePreview: false, stale: false };
+  }
+
+  beginRevert(): WallpaperPreviewSessionToken | null {
+    if (this.sessionId === null || this.activeOperation !== null) {
+      return null;
+    }
+    this.nextOpId += 1;
+    const op = {
+      sessionId: this.sessionId,
+      opId: this.nextOpId,
+      kind: "revert" as const,
+      submittedDraft: this.lastFailedAppliedDraft
+        ? cloneWallpaperDisplay(this.lastFailedAppliedDraft)
+        : null,
+    };
+    this.activeOperation = op;
+    this.emit();
+    return {
+      sessionId: op.sessionId,
+      opId: op.opId,
+      kind: "revert",
+    };
+  }
+
+  finishRevert(
+    token: WallpaperPreviewSessionToken,
+    persistedBackground: BackgroundSettingsV3,
+  ): { draftReset: boolean; stale: boolean } {
+    if (
+      this.sessionId !== token.sessionId ||
+      this.activeOperation === null ||
+      this.activeOperation.opId !== token.opId ||
+      this.activeOperation.kind !== "revert"
+    ) {
+      return { draftReset: false, stale: true };
+    }
+    const failedApplied = this.activeOperation.submittedDraft;
+    this.activeOperation = null;
+    this.lastFailedAppliedDraft = null;
+
+    // このセッションで適用して失敗した値そのものを編集中だった場合のみ保存済み設定へ戻し、
+    // 別の未適用ドラフト編集がある場合はユーザー編集を保護する。
+    const shouldResetDraft =
+      failedApplied !== null &&
+      this.draft !== null &&
+      areWallpaperDisplaySettingsEquivalent(this.draft, failedApplied);
+    if (shouldResetDraft) {
+      this.draft = createWallpaperDraft(persistedBackground);
+    }
+    this.emit();
+    return { draftReset: shouldResetDraft, stale: false };
+  }
+
+  abortOperation(token: WallpaperPreviewSessionToken): boolean {
+    if (
+      this.sessionId !== token.sessionId ||
+      this.activeOperation === null ||
+      this.activeOperation.opId !== token.opId
+    ) {
+      return false;
+    }
+    this.activeOperation = null;
+    this.emit();
+    return true;
+  }
+
+  private emit(): void {
+    this.onChange?.(this.getSnapshot());
+  }
 }
 
 /**
@@ -643,11 +990,17 @@ export function formatBackgroundSummary(
 }
 
 export function formatWallpaperUnavailableMessage(
-  reason: WallpaperUnavailableReason,
+  reason: WallpaperEffectiveFailureReason | null,
   androidPlatform: boolean,
 ): string {
   if (!androidPlatform || reason === "web_environment") {
     return "この環境は Android ネイティブではないため、Android 壁紙の表示・変更は利用できません（安全な単色背景で表示しています）。";
+  }
+  if (reason === "native_sync_timeout") {
+    return "Android 側の壁紙表示切替がタイムアウトしたため、一時的に不透明な単色背景へ切り替えています。保存済みの背景設定は保持されています。";
+  }
+  if (reason === "native_sync_failed") {
+    return "Android 側との壁紙表示同期に失敗したため、一時的に不透明な単色背景へ切り替えています。保存済みの背景設定は保持されています。";
   }
   if (reason === "window_error") {
     return "壁紙表示用の透過ウィンドウを適用できなかったため、一時的に不透明な単色背景へ切り替えています。保存済みの背景設定は保持されています。";
@@ -656,6 +1009,28 @@ export function formatWallpaperUnavailableMessage(
     return "端末の壁紙サービスへ接続できないため、一時的に不透明な単色背景で表示しています。保存済みの背景設定は保持されており、次回起動・復帰時に再確認します。";
   }
   return "この端末またはユーザー環境では Android 壁紙が利用できないため、一時的に不透明な単色背景で表示しています。保存済みの背景設定は保持されており、利用可能になった際に自動適用されます。";
+}
+
+export function formatWallpaperPreviewFallbackMessage(
+  reason: WallpaperEffectiveFailureReason | null,
+  androidPlatform: boolean,
+): string {
+  if (!androidPlatform || reason === "web_environment") {
+    return "現在の環境では実際の Android 壁紙を表示できないため、単色背景で表示しています。";
+  }
+  if (reason === "native_sync_timeout") {
+    return "Android 側の壁紙表示切替がタイムアウトしたため、実壁紙を表示できず安全な単色背景へ切り替えています。保存済み設定と編集中の調整内容は保持されています。";
+  }
+  if (reason === "native_sync_failed") {
+    return "Android 側との壁紙表示同期に失敗したため、実壁紙を表示できず安全な単色背景へ切り替えています。保存済み設定と編集中の調整内容は保持されています。";
+  }
+  if (reason === "window_error") {
+    return "透過ウィンドウを適用できなかったため、実壁紙を表示できず安全な単色背景へ切り替えています。保存済み設定と編集中の調整内容は保持されています。";
+  }
+  if (reason === "service_unavailable") {
+    return "端末の壁紙サービスに接続できないため、実壁紙を表示できず安全な単色背景へ切り替えています。保存済み設定と編集中の調整内容は保持されています。";
+  }
+  return "現在の端末では実壁紙を表示できないため、安全な単色背景へ切り替えています。保存済み設定と編集中の調整内容は保持されています。";
 }
 
 export function formatWallpaperDiagnosticStatus(

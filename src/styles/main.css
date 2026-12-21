@@ -1739,6 +1739,29 @@ body,
   padding-left: 0;
 }
 
+.wallpaper-preview-screen[data-wallpaper-fallback="true"] {
+  background-color: var(--bg);
+}
+
+.wallpaper-preview-screen[data-wallpaper-fallback="true"] .wallpaper-preview-stage,
+.wallpaper-preview-screen[data-wallpaper-fallback="true"] .wallpaper-preview-icon-indicator,
+.wallpaper-preview-screen[data-wallpaper-fallback="true"] .wallpaper-preview-row-label,
+.wallpaper-preview-screen[data-wallpaper-fallback="true"] .wallpaper-preview-chevron-bar {
+  color: var(--text);
+  text-shadow: none;
+}
+
+.wallpaper-preview-screen[data-wallpaper-fallback="true"] .wallpaper-preview-sample-badge {
+  color: var(--text-muted);
+  background-color: var(--surface);
+  text-shadow: none;
+}
+
+.wallpaper-preview-screen[data-wallpaper-fallback="true"] .clock-date {
+  color: var(--text-muted);
+  text-shadow: none;
+}
+
 .wallpaper-preview-layout {
   position: relative;
   z-index: 1;
@@ -1771,8 +1794,21 @@ body,
   display: flex;
   justify-content: flex-end;
   align-items: center;
+  gap: 8px;
   flex-shrink: 0;
   min-height: 36px;
+}
+
+.wallpaper-preview-fallback-chip {
+  margin-right: auto;
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--warning-text);
+  background-color: var(--warning-bg);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  line-height: 1.3;
 }
 
 .wallpaper-preview-icon-indicator {
@@ -1980,6 +2016,11 @@ body,
   -webkit-appearance: none;
   cursor: pointer;
   touch-action: pan-x;
+}
+
+.wallpaper-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .wallpaper-slider::-webkit-slider-runnable-track {

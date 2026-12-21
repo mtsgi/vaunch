@@ -691,18 +691,33 @@ class LauncherPlugin : Plugin() {
         SettingsRepository.getStore(context).saveRawAsync(
             raw = raw,
             onSuccess = { bytes ->
-                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-                PerfTracker.log(
-                    "native.saveSettings",
-                    fields = arrayOf(
-                        "bytes" to bytes,
-                        "elapsedMs" to elapsedMs,
-                    ),
-                )
-                val result = JSObject().apply {
-                    put("bytes", bytes)
+                val finishResolve = {
+                    val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                    PerfTracker.log(
+                        "native.saveSettings",
+                        fields = arrayOf(
+                            "bytes" to bytes,
+                            "elapsedMs" to elapsedMs,
+                        ),
+                    )
+                    val result = JSObject().apply {
+                        put("bytes", bytes)
+                    }
+                    call.resolve(result)
                 }
-                call.resolve(result)
+                val hostActivity = activity as? MainActivity
+                if (hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed) {
+                    hostActivity.runOnUiThread {
+                        try {
+                            hostActivity.syncPersistedBootAppearanceFromRaw(raw)
+                        } catch (_: Throwable) {
+                            // 永続化自体は完了しているためスクリプト更新例外で保存成功を失敗扱いにしない
+                        }
+                        finishResolve()
+                    }
+                } else {
+                    finishResolve()
+                }
             },
             onError = { e ->
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
@@ -756,6 +771,27 @@ class LauncherPlugin : Plugin() {
             }
         }
 
+        val bootBackground = if (call.data.has("bootBackground") && !call.data.isNull("bootBackground")) {
+            val rawBgObj = call.getObject("bootBackground")
+            if (rawBgObj == null) {
+                call.reject("Invalid bootBackground object.", "INVALID_BOOT_BACKGROUND")
+                return
+            }
+            val parsedBg = SystemUiCore.parseBootBackgroundFields(
+                rawMode = rawBgObj.opt("mode") as? String,
+                rawTextColor = rawBgObj.opt("wallpaperTextColor") as? String,
+                rawOverlayMode = rawBgObj.opt("wallpaperOverlayMode") as? String,
+                rawOverlayOpacity = rawBgObj.opt("wallpaperOverlayOpacity"),
+            )
+            if (parsedBg == null) {
+                call.reject("Invalid bootBackground fields.", "INVALID_BOOT_BACKGROUND")
+                return
+            }
+            parsedBg
+        } else {
+            null
+        }
+
         val rawBootBgMode = call.getString("bootBackgroundMode")
         val bootBackgroundMode = if (rawBootBgMode != null) {
             val parsed = HomeBackgroundMode.fromIdOrNull(rawBootBgMode)
@@ -791,6 +827,7 @@ class LauncherPlugin : Plugin() {
                     lightStatusBarIcons = lightStatusBarIcons,
                     lightNavigationBarIcons = lightNavigationBarIcons,
                     enforceNavigationBarContrast = enforceNavigationBarContrast,
+                    bootBackground = bootBackground,
                     bootBackgroundMode = bootBackgroundMode,
                 )
             },

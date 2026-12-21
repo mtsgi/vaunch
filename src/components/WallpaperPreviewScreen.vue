@@ -11,9 +11,11 @@ import type {
 import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
 import {
   clampOverlayOpacity,
+  formatWallpaperPreviewFallbackMessage,
   WALLPAPER_OVERLAY_MODE_LABELS,
   WALLPAPER_TEXT_COLOR_LABELS,
   type ResolvedWallpaperVisual,
+  type WallpaperEffectiveFailureReason,
 } from "../launcher/wallpaper";
 import type { LauncherApp } from "../plugins/launcher";
 import AppIcon from "./AppIcon.vue";
@@ -22,6 +24,7 @@ import SettingsStatusBanner from "./SettingsStatusBanner.vue";
 
 const {
   active,
+  androidPlatform,
   now,
   favoriteApps,
   iconMap = {},
@@ -29,9 +32,14 @@ const {
   backgroundMode,
   draft,
   visual,
+  wallpaperVisible,
+  wallpaperUnavailableReason = null,
+  isSubmitting = false,
+  isRetryingWallpaper = false,
   settingsSnapshot,
 } = defineProps<{
   active: boolean;
+  androidPlatform: boolean;
   now: Date;
   favoriteApps: readonly LauncherApp[];
   iconMap?: IconDisplayMap;
@@ -39,6 +47,10 @@ const {
   backgroundMode: HomeBackgroundMode;
   draft: WallpaperDisplaySettings;
   visual: ResolvedWallpaperVisual;
+  wallpaperVisible: boolean;
+  wallpaperUnavailableReason?: WallpaperEffectiveFailureReason | null;
+  isSubmitting?: boolean;
+  isRetryingWallpaper?: boolean;
   settingsSnapshot: SettingsPersistenceSnapshot;
 }>();
 
@@ -46,6 +58,7 @@ const emit = defineEmits<{
   cancel: [];
   apply: [];
   updateDraft: [next: WallpaperDisplaySettings];
+  retryWallpaper: [];
   retrySettingsLoad: [];
   retrySettingsSave: [];
   revertSettings: [];
@@ -86,6 +99,16 @@ onMounted(() => {
 });
 
 const isWriteBlocked = computed(() => settingsSnapshot.hydrationPhase === "unsupported_version");
+const isApplyDisabled = computed(
+  () => isWriteBlocked.value || isSubmitting || settingsSnapshot.isSaving,
+);
+
+const wallpaperFallbackMessage = computed<string | null>(() => {
+  if (wallpaperVisible) {
+    return null;
+  }
+  return formatWallpaperPreviewFallbackMessage(wallpaperUnavailableReason, androidPlatform);
+});
 
 const previewFavorites = computed(() => favoriteApps.slice(0, MAX_PREVIEW_FAVORITES));
 const usingSampleItems = computed(() => previewFavorites.value.length === 0);
@@ -113,7 +136,7 @@ const overlayHelperText = computed(() => {
 });
 
 function handleSelectTextColor(mode: WallpaperTextColorMode): void {
-  if (draft.wallpaperTextColor === mode) {
+  if (isSubmitting || draft.wallpaperTextColor === mode) {
     return;
   }
   emit("updateDraft", {
@@ -123,7 +146,7 @@ function handleSelectTextColor(mode: WallpaperTextColorMode): void {
 }
 
 function handleSelectOverlayMode(mode: WallpaperOverlayMode): void {
-  if (draft.wallpaperOverlayMode === mode) {
+  if (isSubmitting || draft.wallpaperOverlayMode === mode) {
     return;
   }
   emit("updateDraft", {
@@ -133,6 +156,9 @@ function handleSelectOverlayMode(mode: WallpaperOverlayMode): void {
 }
 
 function handleOverlaySliderInput(event: Event): void {
+  if (isSubmitting) {
+    return;
+  }
   const target = event.target as HTMLInputElement;
   const parsed = Number(target.value);
   const clamped = clampOverlayOpacity(parsed);
@@ -151,12 +177,14 @@ function handleOverlaySliderInput(event: Event): void {
   <section
     ref="screenRef"
     class="screen-layer wallpaper-preview-screen"
+    :data-wallpaper-fallback="wallpaperVisible ? undefined : 'true'"
     :inert="!active"
     :aria-hidden="!active"
     aria-label="壁紙の表示プレビュー"
     tabindex="-1"
   >
     <div
+      v-if="wallpaperVisible"
       aria-hidden="true"
       class="wallpaper-overlay-scrim"
       :style="{ backgroundColor: visual.overlayCssColor }"
@@ -166,10 +194,15 @@ function handleOverlaySliderInput(event: Event): void {
       <div
         aria-hidden="true"
         class="wallpaper-preview-stage"
-        :data-wallpaper-text="visual.effectiveTextColor"
-        :data-wallpaper-shadow="visual.useTextShadow ? 'true' : 'false'"
+        :data-wallpaper-text="wallpaperVisible ? visual.effectiveTextColor : undefined"
+        :data-wallpaper-shadow="
+          wallpaperVisible ? (visual.useTextShadow ? 'true' : 'false') : undefined
+        "
       >
         <div class="wallpaper-preview-topbar">
+          <span v-if="!wallpaperVisible" class="wallpaper-preview-fallback-chip">
+            実壁紙を表示できません（単色フォールバック中）
+          </span>
           <span class="wallpaper-preview-icon-indicator">
             <svg
               aria-hidden="true"
@@ -184,7 +217,7 @@ function handleOverlaySliderInput(event: Event): void {
             >
               <circle cx="12" cy="12" r="3" />
               <path
-                d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
+                d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
               />
             </svg>
           </span>
@@ -246,15 +279,17 @@ function handleOverlaySliderInput(event: Event): void {
       <aside aria-label="壁紙表示の調整" class="wallpaper-preview-controls">
         <div class="wallpaper-preview-controls-inner">
           <header class="wallpaper-preview-header">
-            <button type="button" class="text-btn" @click="emit('cancel')">キャンセル</button>
+            <button type="button" class="text-btn" :disabled="isSubmitting" @click="emit('cancel')">
+              キャンセル
+            </button>
             <h1 class="wallpaper-preview-title">壁紙の表示プレビュー</h1>
             <button
               type="button"
               class="settings-accent-btn wallpaper-preview-apply-btn"
-              :disabled="isWriteBlocked || settingsSnapshot.isSaving"
+              :disabled="isApplyDisabled"
               @click="emit('apply')"
             >
-              {{ settingsSnapshot.isSaving ? "保存中..." : "適用" }}
+              {{ isSubmitting || settingsSnapshot.isSaving ? "保存中..." : "適用" }}
             </button>
           </header>
 
@@ -265,6 +300,24 @@ function handleOverlaySliderInput(event: Event): void {
             @revert="emit('revertSettings')"
             @reset-unsupported="emit('resetUnsupportedSettings')"
           />
+
+          <div
+            v-if="wallpaperFallbackMessage"
+            class="inline-banner inline-banner--warning wallpaper-preview-fallback-banner"
+            role="alert"
+          >
+            <span class="inline-banner-text">{{ wallpaperFallbackMessage }}</span>
+            <div v-if="androidPlatform" class="inline-banner-actions">
+              <button
+                type="button"
+                class="text-btn"
+                :disabled="isRetryingWallpaper || isSubmitting"
+                @click="emit('retryWallpaper')"
+              >
+                {{ isRetryingWallpaper ? "再試行中..." : "壁紙表示を再試行" }}
+              </button>
+            </div>
+          </div>
 
           <p v-if="backgroundMode === 'solid'" class="wallpaper-preview-mode-note">
             現在の背景モードは「単色」です。「適用」を押すと文字色とオーバーレイ設定のみを保存します（背景モードは単色のまま維持されます）。
@@ -284,6 +337,7 @@ function handleOverlaySliderInput(event: Event): void {
                 role="radio"
                 :class="{ 'is-selected': draft.wallpaperTextColor === option.value }"
                 :aria-checked="draft.wallpaperTextColor === option.value"
+                :disabled="isSubmitting"
                 @click="handleSelectTextColor(option.value)"
               >
                 {{ option.label }}
@@ -309,6 +363,7 @@ function handleOverlaySliderInput(event: Event): void {
                 role="radio"
                 :class="{ 'is-selected': draft.wallpaperOverlayMode === option.value }"
                 :aria-checked="draft.wallpaperOverlayMode === option.value"
+                :disabled="isSubmitting"
                 @click="handleSelectOverlayMode(option.value)"
               >
                 {{ option.label }}
@@ -335,6 +390,7 @@ function handleOverlaySliderInput(event: Event): void {
                 aria-label="オーバーレイの濃さ"
                 :aria-valuetext="`${draft.wallpaperOverlayOpacity}%`"
                 class="wallpaper-slider"
+                :disabled="isSubmitting"
                 max="100"
                 min="0"
                 step="1"

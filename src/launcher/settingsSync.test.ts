@@ -1389,4 +1389,94 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
       wallpaperOverlayOpacity: 64,
     });
   });
+
+  it("keeps lastConfirmedSettings.background separate from failed saves and restores full updated boot background across same-Activity reload even when loadSettings fails", async () => {
+    const mirror = createMockStorage().storage;
+    let storedRaw = serializeSettings(createDefaultSettings());
+    let failSave = false;
+
+    const firstController = createSettingsPersistenceController({
+      loadRaw: async () => storedRaw,
+      saveRaw: async (raw) => {
+        if (failSave) {
+          throw new Error("SETTINGS_WRITE_FAILED");
+        }
+        storedRaw = raw;
+      },
+      mirrorStorage: mirror,
+      onStateChange: () => {},
+    });
+
+    await firstController.hydrate();
+    await firstController.mutate((s) =>
+      setWallpaperDisplaySettings(setHomeBackgroundMode(s, "wallpaper"), {
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 68,
+      }),
+    );
+
+    const confirmedAfterSave = firstController.getSnapshot().lastConfirmedSettings.background;
+    expect(confirmedAfterSave).toEqual({
+      mode: "wallpaper",
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 68,
+    });
+
+    // A subsequent failed save MUST NOT mutate lastConfirmedSettings.background
+    failSave = true;
+    await firstController.mutate((s) =>
+      setWallpaperDisplaySettings(s, {
+        wallpaperTextColor: "white",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 12,
+      }),
+    );
+    expect(firstController.getSnapshot().saveError).toContain("SETTINGS_WRITE_FAILED");
+    expect(firstController.getSnapshot().settings.background.wallpaperOverlayOpacity).toBe(12);
+    expect(firstController.getSnapshot().lastConfirmedSettings.background).toEqual(
+      confirmedAfterSave,
+    );
+
+    // Reverting after failed save restores settings.background back to confirmedAfterSave
+    failSave = false;
+    await firstController.revertToPersisted();
+    expect(firstController.getSnapshot().settings.background).toEqual(confirmedAfterSave);
+    expect(firstController.getSnapshot().lastConfirmedSettings.background).toEqual(
+      confirmedAfterSave,
+    );
+
+    // Simulate same-Activity WebView reload where DOCUMENT_START_SCRIPT injects the updated persisted
+    // background (black/manual/68%) while mirror is wiped AND initial loadSettings() fails!
+    const emptyMirror = createMockStorage().storage;
+    const reloadedController = createSettingsPersistenceController({
+      loadRaw: async () => {
+        throw new Error("SETTINGS_LOAD_FAILED");
+      },
+      saveRaw: async (raw) => {
+        storedRaw = raw;
+      },
+      mirrorStorage: emptyMirror,
+      initialNativeAppearance: {
+        theme: "system",
+        accentColor: "#42B883",
+        background: confirmedAfterSave,
+      },
+      onStateChange: () => {},
+    });
+
+    await reloadedController.hydrate();
+    expect(reloadedController.getSnapshot().hydrationPhase).toBe("load_failed");
+    expect(reloadedController.getSnapshot().settings.background).toEqual(confirmedAfterSave);
+    expect(reloadedController.getSnapshot().lastConfirmedSettings.background).toEqual(
+      confirmedAfterSave,
+    );
+
+    // Early edit during load_failed followed by revert MUST still restore confirmedAfterSave (not stale auto/30)
+    await reloadedController.mutate((s) => setHomeBackgroundMode(s, "solid"));
+    expect(reloadedController.getSnapshot().settings.background.mode).toBe("solid");
+    await reloadedController.revertToPersisted();
+    expect(reloadedController.getSnapshot().settings.background).toEqual(confirmedAfterSave);
+  });
 });

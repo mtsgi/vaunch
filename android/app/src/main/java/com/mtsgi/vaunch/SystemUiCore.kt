@@ -951,6 +951,73 @@ object SystemUiCore {
         )
     }
 
+    /**
+     * applyNativeAppearance の bootBackground 引数を厳密検証して NativeBackgroundPreference へ変換する。
+     * 1 項目でも不正な型・値・範囲外（0..100 外）があれば null を返す。
+     */
+    fun parseBootBackgroundFields(
+        rawMode: String?,
+        rawTextColor: String?,
+        rawOverlayMode: String?,
+        rawOverlayOpacity: Any?,
+    ): NativeBackgroundPreference? {
+        val mode = HomeBackgroundMode.fromIdOrNull(rawMode) ?: return null
+        val textColor = WallpaperTextColorMode.fromIdOrNull(rawTextColor) ?: return null
+        val overlayMode = WallpaperOverlayMode.fromIdOrNull(rawOverlayMode) ?: return null
+        val opacityLong = when (rawOverlayOpacity) {
+            is Int -> rawOverlayOpacity.toLong()
+            is Long -> rawOverlayOpacity
+            is Double -> {
+                if (
+                    rawOverlayOpacity.isFinite() &&
+                    rawOverlayOpacity == kotlin.math.floor(rawOverlayOpacity)
+                ) {
+                    rawOverlayOpacity.toLong()
+                } else {
+                    null
+                }
+            }
+            else -> null
+        } ?: return null
+        if (opacityLong < 0L || opacityLong > 100L) {
+            return null
+        }
+        return NativeBackgroundPreference(
+            mode = mode,
+            wallpaperTextColor = textColor,
+            wallpaperOverlayMode = overlayMode,
+            wallpaperOverlayOpacity = opacityLong.toInt(),
+        )
+    }
+
+    /**
+     * applyNativeAppearance から渡された保存済み背景設定を NativeAppearancePreference へ反映する。
+     * - bootBackground が明示された場合は background 全 4 項目を更新する。
+     * - bootBackground が null（初期読込前・読込失敗・未確定状態・未来スキーマ保護中等）の場合は、
+     *   既存の background を維持してプレビュードラフトや未確定状態で上書きしない。
+     * - 後方互換として bootBackground == null かつ bootBackgroundMode != null の場合のみ mode を更新する。
+     */
+    fun mergeBootAppearancePreference(
+        current: NativeAppearancePreference,
+        themeMode: SystemUiThemeMode,
+        accentColorRgb: Int?,
+        bootBackground: NativeBackgroundPreference? = null,
+        bootBackgroundMode: HomeBackgroundMode? = null,
+    ): NativeAppearancePreference {
+        val nextBackground = when {
+            bootBackground != null -> bootBackground.copy(
+                wallpaperOverlayOpacity = bootBackground.wallpaperOverlayOpacity.coerceIn(0, 100),
+            )
+            bootBackgroundMode != null -> current.background.copy(mode = bootBackgroundMode)
+            else -> current.background
+        }
+        return NativeAppearancePreference(
+            themeMode = themeMode,
+            accentColorRgb = accentColorRgb,
+            background = nextBackground,
+        )
+    }
+
     private fun parsePositiveIntLong(raw: Any?): Long? {
         val parsed = parseNonNegativeIntLong(raw) ?: return null
         return if (parsed >= 1L) parsed else null

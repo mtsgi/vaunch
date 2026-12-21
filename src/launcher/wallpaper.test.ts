@@ -13,6 +13,7 @@ import {
   formatBackgroundSummary,
   formatWallpaperDiagnosticStatus,
   formatWallpaperOverlaySummary,
+  formatWallpaperPreviewFallbackMessage,
   isWallpaperDraftDirty,
   resolveAutoWallpaperOverlayOpacity,
   resolveEffectiveWallpaperTextColor,
@@ -20,6 +21,7 @@ import {
   resolveWallpaperVisual,
   UNAVAILABLE_BLACK_TEXT_AUTO_OVERLAY_OPACITY,
   UNAVAILABLE_WHITE_TEXT_AUTO_OVERLAY_OPACITY,
+  WallpaperPreviewSessionController,
   WallpaperStateGuard,
   type DrawerSurfacePhase,
   type NativeSurfacePlanInput,
@@ -353,7 +355,51 @@ describe("resolveNativeSurfacePlan (screen matrix, API 24-33 privacy vs API 34+,
     expect(plan.target.lightStatusBarIcons).toBe(false);
     expect(plan.target.lightNavigationBarIcons).toBe(false);
     expect(plan.target.enforceNavigationBarContrast).toBe(true);
-    expect(plan.target.bootBackgroundMode).toBe("wallpaper");
+    expect(plan.target.bootBackground).toEqual({
+      mode: "wallpaper",
+      wallpaperTextColor: "auto",
+      wallpaperOverlayMode: "auto",
+      wallpaperOverlayOpacity: 30,
+    });
+  });
+
+  it("separates persistedBackground from preview drafts, unconfirmed saves, and pending/load_failed states", () => {
+    const persisted = {
+      mode: "wallpaper" as const,
+      wallpaperTextColor: "white" as const,
+      wallpaperOverlayMode: "manual" as const,
+      wallpaperOverlayOpacity: 40,
+    };
+    const unconfirmedEdit = {
+      mode: "wallpaper" as const,
+      wallpaperTextColor: "black" as const,
+      wallpaperOverlayMode: "manual" as const,
+      wallpaperOverlayOpacity: 85,
+    };
+
+    // Unconfirmed/failed save + active preview draft MUST NOT leak into target.bootBackground
+    const previewPlan = resolveNativeSurfacePlan(
+      makePlanInput({
+        activeLayer: "wallpaper_preview",
+        background: unconfirmedEdit,
+        persistedBackground: persisted,
+        previewDraft: {
+          wallpaperTextColor: "black",
+          wallpaperOverlayMode: "manual",
+          wallpaperOverlayOpacity: 95,
+        },
+      }),
+    );
+    expect(previewPlan.target.bootBackground).toEqual(persisted);
+
+    // Before hydration / on load_failed, persistedBackground is null so native preserves SharedPreferences
+    const loadFailedPlan = resolveNativeSurfacePlan(
+      makePlanInput({
+        background: unconfirmedEdit,
+        persistedBackground: null,
+      }),
+    );
+    expect(loadFailedPlan.target.bootBackground).toBeNull();
   });
 
   it("clears FLAG_SHOW_WALLPAPER on opaque screens on API 24-33 for privacy while keeping it on API 34+", () => {
@@ -477,7 +523,7 @@ describe("resolveNativeSurfacePlan (screen matrix, API 24-33 privacy vs API 34+,
     expect(portrait.target.lightStatusBarIcons).toBe(true); // draft black text
     expect(portrait.target.lightNavigationBarIcons).toBe(false); // dark theme opaque dock at bottom
     expect(portrait.target.enforceNavigationBarContrast).toBe(false);
-    expect(portrait.target.bootBackgroundMode).toBe("solid");
+    expect(portrait.target.bootBackground?.mode).toBe("solid");
 
     const landscape = resolveNativeSurfacePlan(
       makePlanInput({
@@ -496,9 +542,10 @@ describe("resolveNativeSurfacePlan (screen matrix, API 24-33 privacy vs API 34+,
     expect(landscape.target.enforceNavigationBarContrast).toBe(true);
   });
 
-  it("falls back safely to opaque solid surface on Web, unsupported Android, or runtime window failure without mutating saved settings", () => {
+  it("falls back safely to opaque solid surface on Web, unsupported Android, runtime failure, or native sync failure/timeout without mutating saved settings", () => {
     const webPlan = resolveNativeSurfacePlan(makePlanInput({ androidPlatform: false }));
     expect(webPlan.wallpaperRuntimeAvailable).toBe(false);
+    expect(webPlan.effectiveFailureReason).toBe("web_environment");
     expect(webPlan.documentSurface).toBe("solid");
     expect(webPlan.target.surfaceMode).toBe("solid");
     expect(webPlan.target.showWallpaperFlag).toBe(false);
@@ -510,14 +557,44 @@ describe("resolveNativeSurfacePlan (screen matrix, API 24-33 privacy vs API 34+,
       }),
     );
     expect(unsupportedPlan.documentSurface).toBe("solid");
+    expect(unsupportedPlan.effectiveFailureReason).toBe("not_supported");
     expect(unsupportedPlan.target.showWallpaperFlag).toBe(false);
 
     const runtimeFailedPlan = resolveNativeSurfacePlan(
       makePlanInput({ runtimeWallpaperFailed: true }),
     );
     expect(runtimeFailedPlan.documentSurface).toBe("solid");
+    expect(runtimeFailedPlan.effectiveFailureReason).toBe("window_error");
     expect(runtimeFailedPlan.target.showWallpaperFlag).toBe(false);
-    expect(runtimeFailedPlan.target.bootBackgroundMode).toBe("wallpaper"); // persisted intent untouched
+    expect(runtimeFailedPlan.target.bootBackground?.mode).toBe("wallpaper"); // persisted intent untouched
+
+    // Preview during native sync failure / timeout MUST immediately fall back to opaque solid surface
+    const previewSyncTimeout = resolveNativeSurfacePlan(
+      makePlanInput({
+        activeLayer: "wallpaper_preview",
+        effectiveDark: false,
+        nativeSyncFailedReason: "native_sync_timeout",
+        previewDraft: {
+          wallpaperTextColor: "white",
+          wallpaperOverlayMode: "manual",
+          wallpaperOverlayOpacity: 0,
+        },
+      }),
+    );
+    expect(previewSyncTimeout.wallpaperRuntimeAvailable).toBe(false);
+    expect(previewSyncTimeout.previewWallpaperVisible).toBe(false);
+    expect(previewSyncTimeout.effectiveFailureReason).toBe("native_sync_timeout");
+    expect(previewSyncTimeout.documentSurface).toBe("solid");
+    expect(previewSyncTimeout.target.surfaceMode).toBe("solid");
+    expect(previewSyncTimeout.target.showWallpaperFlag).toBe(false);
+    expect(previewSyncTimeout.target.windowFormatTranslucent).toBe(false);
+    // Light theme fallback status/nav bars use dark icons (readable over opaque light bg)
+    expect(previewSyncTimeout.target.lightStatusBarIcons).toBe(true);
+    expect(previewSyncTimeout.target.lightNavigationBarIcons).toBe(true);
+    expect(formatWallpaperPreviewFallbackMessage("native_sync_timeout", true)).toContain(
+      "タイムアウト",
+    );
+    expect(formatWallpaperPreviewFallbackMessage("native_sync_failed", true)).toContain("同期");
 
     expect(
       didNativeFallbackToSolidWallpaper(resolveNativeSurfacePlan(makePlanInput()).target, {
@@ -743,5 +820,226 @@ describe("DrawerSurfaceTransitionController, WallpaperStateGuard, and draft help
       formatWallpaperDiagnosticStatus(makeSnapshot({ wallpaperKind: "unknown" }), false, true),
     ).toBe("対応（種別不明 / OS 色ヒント）");
     expect(formatWallpaperDiagnosticStatus(makeSnapshot(), false, false)).toBe("利用対象外 (Web)");
+  });
+});
+
+describe("WallpaperPreviewSessionController (save concurrency, session isolation, draft vs applied)", () => {
+  it("blocks draft edits and duplicate apply while submitting, and ignores stale apply/retry/revert completions after close & re-entry", () => {
+    const baseBg = createDefaultBackgroundSettings();
+    const ctrl = new WallpaperPreviewSessionController();
+
+    // Session 1: edit draft & start Apply
+    const s1 = ctrl.open(baseBg);
+    expect(s1).toBe(1);
+    expect(
+      ctrl.updateDraft({
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 72,
+      }),
+    ).toBe(true);
+
+    const token1 = ctrl.beginApply();
+    expect(token1).not.toBeNull();
+    expect(ctrl.isSubmitting()).toBe(true);
+
+    // While submitting: draft edits and duplicate apply/retry/revert MUST be rejected
+    expect(
+      ctrl.updateDraft({
+        wallpaperTextColor: "white",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 10,
+      }),
+    ).toBe(false);
+    expect(ctrl.beginApply()).toBeNull();
+    expect(ctrl.beginRetrySave()).toBeNull();
+    expect(ctrl.beginRevert()).toBeNull();
+    expect(ctrl.getSnapshot().draft?.wallpaperOverlayOpacity).toBe(72);
+
+    // User closes preview via Back/HOME while save #1 is still in flight, then re-enters (Session 2)
+    ctrl.close();
+    expect(ctrl.isOpen()).toBe(false);
+
+    const s2 = ctrl.open({
+      ...baseBg,
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 72,
+    });
+    expect(s2).toBe(2);
+    expect(
+      ctrl.updateDraft({
+        wallpaperTextColor: "white",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 18,
+      }),
+    ).toBe(true);
+
+    // Late completion of Session 1's Apply MUST be treated as stale and MUST NOT close Session 2 or wipe its draft
+    const staleOutcome = ctrl.finishApply(token1!, {
+      saveError: null,
+      currentBackground: {
+        ...baseBg,
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 72,
+      },
+    });
+    expect(staleOutcome).toEqual({ shouldClosePreview: false, stale: true });
+    expect(ctrl.isOpen()).toBe(true);
+    expect(ctrl.getSnapshot().sessionId).toBe(2);
+    expect(ctrl.getSnapshot().draft).toEqual({
+      wallpaperTextColor: "white",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 18,
+    });
+  });
+
+  it("distinguishes applied failed saves from subsequent unapplied draft edits on Retry and Revert", () => {
+    const persistedBg = createDefaultBackgroundSettings();
+    const ctrl = new WallpaperPreviewSessionController();
+
+    // Case A: Apply fails -> user immediately retries without editing draft -> closes Preview on success
+    ctrl.open(persistedBg);
+    ctrl.updateDraft({
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 60,
+    });
+    const applyToken = ctrl.beginApply()!;
+    const failOutcome = ctrl.finishApply(applyToken, {
+      saveError: "write failed",
+      currentBackground: {
+        ...persistedBg,
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 60,
+      },
+    });
+    expect(failOutcome).toEqual({ shouldClosePreview: false, stale: false });
+    expect(ctrl.getSnapshot().hasFailedAppliedDraft).toBe(true);
+    expect(ctrl.isSubmitting()).toBe(false);
+
+    const retryToken = ctrl.beginRetrySave()!;
+    expect(ctrl.isSubmitting()).toBe(true);
+    const retryOk = ctrl.finishRetrySave(retryToken, {
+      saveError: null,
+      currentBackground: {
+        ...persistedBg,
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 60,
+      },
+    });
+    expect(retryOk).toEqual({ shouldClosePreview: true, stale: false });
+    expect(ctrl.isOpen()).toBe(false);
+
+    // Case B: Apply fails -> user edits draft to a NEW unapplied value -> taps Retry for previous failed save
+    // Preview MUST stay open and preserve the new unapplied draft!
+    ctrl.open(persistedBg);
+    ctrl.updateDraft({
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 55,
+    });
+    const applyFail2 = ctrl.beginApply()!;
+    ctrl.finishApply(applyFail2, {
+      saveError: "disk full",
+      currentBackground: {
+        ...persistedBg,
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 55,
+      },
+    });
+    // Now user makes a NEW unapplied edit before tapping Retry in SettingsStatusBanner
+    expect(
+      ctrl.updateDraft({
+        wallpaperTextColor: "white",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 25,
+      }),
+    ).toBe(true);
+    const retryToken2 = ctrl.beginRetrySave()!;
+    const retryAfterNewDraft = ctrl.finishRetrySave(retryToken2, {
+      saveError: null,
+      currentBackground: {
+        ...persistedBg,
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 55,
+      },
+    });
+    expect(retryAfterNewDraft).toEqual({ shouldClosePreview: false, stale: false });
+    expect(ctrl.isOpen()).toBe(true);
+    expect(ctrl.getSnapshot().draft).toEqual({
+      wallpaperTextColor: "white",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 25,
+    });
+
+    // Case C: Pre-existing save error from another screen -> Retry / Revert inside Preview preserves unapplied draft
+    ctrl.open(persistedBg);
+    ctrl.updateDraft({
+      wallpaperTextColor: "white",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 88,
+    });
+    const unrelatedRetry = ctrl.beginRetrySave()!;
+    expect(
+      ctrl.finishRetrySave(unrelatedRetry, { saveError: null, currentBackground: persistedBg }),
+    ).toEqual({ shouldClosePreview: false, stale: false });
+    expect(ctrl.getSnapshot().draft?.wallpaperOverlayOpacity).toBe(88);
+
+    const unrelatedRevert = ctrl.beginRevert()!;
+    expect(ctrl.finishRevert(unrelatedRevert, persistedBg)).toEqual({
+      draftReset: false,
+      stale: false,
+    });
+    expect(ctrl.getSnapshot().draft?.wallpaperOverlayOpacity).toBe(88);
+
+    // Case D: Revert after Preview's own failed Apply resets draft back to persisted settings;
+    // stale Revert completion after session change does NOT touch the new session!
+    ctrl.open(persistedBg);
+    ctrl.updateDraft({
+      wallpaperTextColor: "black",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 77,
+    });
+    const applyFail3 = ctrl.beginApply()!;
+    ctrl.finishApply(applyFail3, {
+      saveError: "write failed",
+      currentBackground: {
+        ...persistedBg,
+        wallpaperTextColor: "black",
+        wallpaperOverlayMode: "manual",
+        wallpaperOverlayOpacity: 77,
+      },
+    });
+    const revertToken = ctrl.beginRevert()!;
+    expect(ctrl.finishRevert(revertToken, persistedBg)).toEqual({
+      draftReset: true,
+      stale: false,
+    });
+    expect(ctrl.getSnapshot().draft).toEqual({
+      wallpaperTextColor: "auto",
+      wallpaperOverlayMode: "auto",
+      wallpaperOverlayOpacity: 30,
+    });
+
+    // Stale revert from closed session must not clobber a re-entered session
+    const staleRevert = ctrl.beginRevert()!;
+    ctrl.close();
+    ctrl.open(persistedBg);
+    ctrl.updateDraft({
+      wallpaperTextColor: "white",
+      wallpaperOverlayMode: "manual",
+      wallpaperOverlayOpacity: 12,
+    });
+    expect(ctrl.finishRevert(staleRevert, persistedBg)).toEqual({
+      draftReset: false,
+      stale: true,
+    });
+    expect(ctrl.getSnapshot().draft?.wallpaperOverlayOpacity).toBe(12);
   });
 });

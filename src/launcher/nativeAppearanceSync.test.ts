@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import type { ApplyNativeAppearanceResult } from "../plugins/launcher";
 import {
   createNativeAppearanceSyncController,
+  isNativeAppearanceSyncTimeoutError,
   serializeNativeAppearanceKey,
   shouldSyncNativeAppearance,
   type NativeAppearanceTarget,
@@ -319,7 +320,7 @@ describe("createNativeAppearanceSyncController", () => {
     expect(onError2).not.toHaveBeenCalled();
   });
 
-  it("includes every wallpaper/surface/bar field in sync key, clones targets safely, and gates onApplied to the latest revision", async () => {
+  it("includes every wallpaper/surface/bar/bootBackground field in sync key, clones targets safely, and gates onApplied to the latest revision", async () => {
     const base: NativeAppearanceTarget = {
       theme: "dark",
       accentColor: "#42B883",
@@ -329,7 +330,12 @@ describe("createNativeAppearanceSyncController", () => {
       lightStatusBarIcons: false,
       lightNavigationBarIcons: false,
       enforceNavigationBarContrast: true,
-      bootBackgroundMode: "wallpaper",
+      bootBackground: {
+        mode: "wallpaper",
+        wallpaperTextColor: "auto",
+        wallpaperOverlayMode: "auto",
+        wallpaperOverlayOpacity: 30,
+      },
     };
 
     const baseKey = serializeNativeAppearanceKey(base);
@@ -345,11 +351,33 @@ describe("createNativeAppearanceSyncController", () => {
     expect(serializeNativeAppearanceKey({ ...base, enforceNavigationBarContrast: false })).not.toBe(
       baseKey,
     );
-    expect(serializeNativeAppearanceKey({ ...base, bootBackgroundMode: "solid" })).not.toBe(
-      baseKey,
-    );
+    expect(serializeNativeAppearanceKey({ ...base, bootBackground: null })).not.toBe(baseKey);
+    expect(
+      serializeNativeAppearanceKey({
+        ...base,
+        bootBackground: { ...base.bootBackground!, mode: "solid" },
+      }),
+    ).not.toBe(baseKey);
+    expect(
+      serializeNativeAppearanceKey({
+        ...base,
+        bootBackground: { ...base.bootBackground!, wallpaperTextColor: "black" },
+      }),
+    ).not.toBe(baseKey);
+    expect(
+      serializeNativeAppearanceKey({
+        ...base,
+        bootBackground: { ...base.bootBackground!, wallpaperOverlayMode: "manual" },
+      }),
+    ).not.toBe(baseKey);
+    expect(
+      serializeNativeAppearanceKey({
+        ...base,
+        bootBackground: { ...base.bootBackground!, wallpaperOverlayOpacity: 65 },
+      }),
+    ).not.toBe(baseKey);
 
-    // Mutating caller object after requestSync must not mutate queued target
+    // Mutating caller object (including nested bootBackground) after requestSync must not mutate queued target
     const deferreds: Array<Deferred<ApplyNativeAppearanceResult>> = [];
     const appliedCalls: Array<{
       result: ApplyNativeAppearanceResult;
@@ -369,10 +397,13 @@ describe("createNativeAppearanceSyncController", () => {
       },
     });
 
-    const mutableFirst: NativeAppearanceTarget = { ...base };
+    const mutableBg = { ...base.bootBackground! };
+    const mutableFirst: NativeAppearanceTarget = { ...base, bootBackground: mutableBg };
     const p = controller.requestSync(mutableFirst);
     mutableFirst.surfaceMode = "solid";
     mutableFirst.lightStatusBarIcons = true;
+    mutableBg.wallpaperTextColor = "black";
+    mutableBg.wallpaperOverlayOpacity = 99;
 
     // Queue a newer target before first finishes -> stale first result must NOT trigger onApplied
     void controller.requestSync({ ...base, lightStatusBarIcons: true });
@@ -385,6 +416,12 @@ describe("createNativeAppearanceSyncController", () => {
 
     expect(seenTargets[0].surfaceMode).toBe("wallpaper");
     expect(seenTargets[0].lightStatusBarIcons).toBe(false);
+    expect(seenTargets[0].bootBackground).toEqual({
+      mode: "wallpaper",
+      wallpaperTextColor: "auto",
+      wallpaperOverlayMode: "auto",
+      wallpaperOverlayOpacity: 30,
+    });
     expect(appliedCalls).toHaveLength(0);
 
     deferreds[1].resolve({
@@ -397,6 +434,82 @@ describe("createNativeAppearanceSyncController", () => {
     expect(appliedCalls).toHaveLength(1);
     expect(appliedCalls[0].result.effectiveSurfaceMode).toBe("solid");
     expect(appliedCalls[0].target.lightStatusBarIcons).toBe(true);
+  });
+
+  it("times out hung applyNativeAppearance calls, ignores late stale resolutions, and reports recovery only for the latest target", async () => {
+    vi.useFakeTimers();
+    try {
+      const deferreds: Array<Deferred<ApplyNativeAppearanceResult>> = [];
+      const errors: Array<{ error: unknown; target: NativeAppearanceTarget }> = [];
+      const applied: Array<{
+        result: ApplyNativeAppearanceResult;
+        target: NativeAppearanceTarget;
+      }> = [];
+      const recovered: NativeAppearanceTarget[] = [];
+
+      const controller = createNativeAppearanceSyncController({
+        timeoutMs: 500,
+        apply: () => {
+          const d = createDeferred<ApplyNativeAppearanceResult>();
+          deferreds.push(d);
+          return d.promise;
+        },
+        onApplied: (result, target) => applied.push({ result, target }),
+        onError: (error, target) => errors.push({ error, target }),
+        onRecovered: (target) => recovered.push(target),
+      });
+
+      const syncPromise = controller.requestSync({
+        theme: "light",
+        accentColor: "#42B883",
+        surfaceMode: "wallpaper",
+        showWallpaperFlag: true,
+        windowFormatTranslucent: true,
+      });
+
+      await vi.advanceTimersByTimeAsync(500);
+      await syncPromise;
+
+      expect(errors).toHaveLength(1);
+      expect(isNativeAppearanceSyncTimeoutError(errors[0].error)).toBe(true);
+      expect(controller.getSnapshot().needsRetry).toBe(true);
+      expect(controller.getSnapshot().confirmedKey).toBeNull();
+
+      // Late resolution of the timed-out native call MUST be ignored completely
+      deferreds[0].resolve({
+        effectiveSurfaceMode: "wallpaper",
+        wallpaperSupported: true,
+        unavailableReason: null,
+      });
+      await flushMicrotasks();
+      expect(applied).toHaveLength(0);
+      expect(recovered).toHaveLength(0);
+      expect(controller.getSnapshot().confirmedKey).toBeNull();
+
+      // Fallback/newer target succeeds -> recovery reflects ONLY the latest target
+      const solidSync = controller.requestSync({
+        theme: "light",
+        accentColor: "#42B883",
+        surfaceMode: "solid",
+        showWallpaperFlag: false,
+        windowFormatTranslucent: false,
+      });
+      await flushMicrotasks();
+      deferreds[1].resolve({
+        effectiveSurfaceMode: "solid",
+        wallpaperSupported: true,
+        unavailableReason: null,
+      });
+      await solidSync;
+
+      expect(recovered).toHaveLength(1);
+      expect(recovered[0].surfaceMode).toBe("solid");
+      expect(applied).toHaveLength(1);
+      expect(applied[0].target.surfaceMode).toBe("solid");
+      expect(controller.getSnapshot().needsRetry).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("gates native appearance sync before authoritative hydration unless theme, accent, or surface/bar fields changed", () => {

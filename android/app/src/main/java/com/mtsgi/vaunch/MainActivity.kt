@@ -1129,6 +1129,27 @@ class MainActivity : BridgeActivity() {
         }
     }
 
+    internal fun syncPersistedBootAppearanceFromRaw(raw: String) {
+        if (isFinishing || isDestroyed) {
+            return
+        }
+        val parsed = SystemUiCore.parseNativeAppearanceFromSettingsJson(raw)
+        appearanceLoadedFromStore = true
+        appearancePreference = parsed
+        if (
+            !startInFallbackMode &&
+            !isShowingFallbackUi &&
+            !runtimeWallpaperWindowFailed &&
+            parsed.background.mode == HomeBackgroundMode.WALLPAPER &&
+            bootWallpaperSupported == null
+        ) {
+            val (supported, reason) = WallpaperMonitor.probeSupportSync(applicationContext)
+            bootWallpaperSupported = supported
+            bootWallpaperUnavailableReason = reason
+        }
+        installOrUpdateDocumentStartAppearanceScript(bridge?.webView, localUrl = bridge?.localUrl)
+    }
+
     internal fun applyAppearancePreference(
         themeMode: SystemUiThemeMode,
         accentColorRgb: Int?,
@@ -1138,18 +1159,16 @@ class MainActivity : BridgeActivity() {
         lightStatusBarIcons: Boolean? = null,
         lightNavigationBarIcons: Boolean? = null,
         enforceNavigationBarContrast: Boolean? = null,
+        bootBackground: NativeBackgroundPreference? = null,
         bootBackgroundMode: HomeBackgroundMode? = null,
     ): NativeAppearanceApplyResult {
         appearanceLoadedFromStore = true
-        val nextBackground = if (bootBackgroundMode != null) {
-            appearancePreference.background.copy(mode = bootBackgroundMode)
-        } else {
-            appearancePreference.background
-        }
-        appearancePreference = NativeAppearancePreference(
+        appearancePreference = SystemUiCore.mergeBootAppearancePreference(
+            current = appearancePreference,
             themeMode = themeMode,
             accentColorRgb = accentColorRgb,
-            background = nextBackground,
+            bootBackground = bootBackground,
+            bootBackgroundMode = bootBackgroundMode,
         )
 
         if (isShowingFallbackUi) {
@@ -1165,6 +1184,8 @@ class MainActivity : BridgeActivity() {
         val wantsWallpaperWindow = surfaceMode == SystemUiSurfaceMode.WALLPAPER ||
             showWallpaperFlag == true ||
             windowFormatTranslucent == true
+        val needsWallpaperProbe = wantsWallpaperWindow ||
+            appearancePreference.background.mode == HomeBackgroundMode.WALLPAPER
 
         var effectiveRequestedSurface = surfaceMode
         var effectiveShowFlag = showWallpaperFlag
@@ -1173,29 +1194,19 @@ class MainActivity : BridgeActivity() {
         var effectiveLightNav = lightNavigationBarIcons
         var effectiveEnforceNav = enforceNavigationBarContrast
 
-        if (wantsWallpaperWindow) {
-            if (runtimeWallpaperWindowFailed) {
-                effectiveRequestedSurface = SystemUiSurfaceMode.SOLID
-                effectiveShowFlag = false
-                effectiveTranslucent = false
-                effectiveLightStatus = null
-                effectiveLightNav = null
-                effectiveEnforceNav = null
-            } else {
-                if (bootWallpaperSupported == null) {
-                    val (supported, reason) = WallpaperMonitor.probeSupportSync(applicationContext)
-                    bootWallpaperSupported = supported
-                    bootWallpaperUnavailableReason = reason
-                }
-                if (bootWallpaperSupported == false) {
-                    effectiveRequestedSurface = SystemUiSurfaceMode.SOLID
-                    effectiveShowFlag = false
-                    effectiveTranslucent = false
-                    effectiveLightStatus = null
-                    effectiveLightNav = null
-                    effectiveEnforceNav = null
-                }
-            }
+        if (needsWallpaperProbe && !runtimeWallpaperWindowFailed && bootWallpaperSupported == null) {
+            val (supported, reason) = WallpaperMonitor.probeSupportSync(applicationContext)
+            bootWallpaperSupported = supported
+            bootWallpaperUnavailableReason = reason
+        }
+
+        if (wantsWallpaperWindow && (runtimeWallpaperWindowFailed || bootWallpaperSupported == false)) {
+            effectiveRequestedSurface = SystemUiSurfaceMode.SOLID
+            effectiveShowFlag = false
+            effectiveTranslucent = false
+            effectiveLightStatus = null
+            effectiveLightNav = null
+            effectiveEnforceNav = null
         }
 
         val appliedSurface = systemUiController.setAppearanceAndSurface(

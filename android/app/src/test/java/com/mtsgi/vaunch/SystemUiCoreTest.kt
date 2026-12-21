@@ -1093,4 +1093,129 @@ class SystemUiCoreTest {
             assertEquals("Dark mismatch for ${SystemUiCore.formatHexColorRgb(sourceRgb)}", expectedDark, SystemUiCore.formatHexColorRgb(darkArgb))
         }
     }
+
+    @Test
+    fun parseBootBackgroundFields_validatesAllFourFieldsStrictly() {
+        val valid = SystemUiCore.parseBootBackgroundFields(
+            rawMode = "wallpaper",
+            rawTextColor = "black",
+            rawOverlayMode = "manual",
+            rawOverlayOpacity = 68,
+        )
+        assertEquals(
+            NativeBackgroundPreference(
+                mode = HomeBackgroundMode.WALLPAPER,
+                wallpaperTextColor = WallpaperTextColorMode.BLACK,
+                wallpaperOverlayMode = WallpaperOverlayMode.MANUAL,
+                wallpaperOverlayOpacity = 68,
+            ),
+            valid,
+        )
+
+        val validDoubleInt = SystemUiCore.parseBootBackgroundFields(
+            rawMode = "solid",
+            rawTextColor = "white",
+            rawOverlayMode = "auto",
+            rawOverlayOpacity = 0.0,
+        )
+        assertEquals(
+            NativeBackgroundPreference(
+                mode = HomeBackgroundMode.SOLID,
+                wallpaperTextColor = WallpaperTextColorMode.WHITE,
+                wallpaperOverlayMode = WallpaperOverlayMode.AUTO,
+                wallpaperOverlayOpacity = 0,
+            ),
+            validDoubleInt,
+        )
+
+        assertNull(SystemUiCore.parseBootBackgroundFields("invalid", "auto", "auto", 30))
+        assertNull(SystemUiCore.parseBootBackgroundFields("wallpaper", "red", "auto", 30))
+        assertNull(SystemUiCore.parseBootBackgroundFields("wallpaper", "auto", "fixed", 30))
+        assertNull(SystemUiCore.parseBootBackgroundFields("wallpaper", "auto", "manual", -1))
+        assertNull(SystemUiCore.parseBootBackgroundFields("wallpaper", "auto", "manual", 101))
+        assertNull(SystemUiCore.parseBootBackgroundFields("wallpaper", "auto", "manual", 42.5))
+        assertNull(SystemUiCore.parseBootBackgroundFields("wallpaper", "auto", "manual", "42"))
+    }
+
+    @Test
+    fun mergeBootAppearancePreference_updatesAllPersistedWallpaperFieldsForReloadAndPreservesWhenOmitted() {
+        val initialPersisted = NativeAppearancePreference(
+            themeMode = SystemUiThemeMode.DARK,
+            accentColorRgb = 0x3B82F6,
+            background = NativeBackgroundPreference(
+                mode = HomeBackgroundMode.WALLPAPER,
+                wallpaperTextColor = WallpaperTextColorMode.AUTO,
+                wallpaperOverlayMode = WallpaperOverlayMode.AUTO,
+                wallpaperOverlayOpacity = 30,
+            ),
+        )
+
+        // When bootBackground is omitted (e.g. initial load_failed / pending / preview draft not saved),
+        // native keeps its SharedPreferences-loaded background intact.
+        val preserved = SystemUiCore.mergeBootAppearancePreference(
+            current = initialPersisted,
+            themeMode = SystemUiThemeMode.LIGHT,
+            accentColorRgb = 0x42B883,
+            bootBackground = null,
+            bootBackgroundMode = null,
+        )
+        assertEquals(initialPersisted.background, preserved.background)
+
+        // When persisted wallpaper display settings are updated (even without changing mode),
+        // all 4 fields propagate into Document Start Script and Legacy Boot Script for same-Activity reload.
+        val updatedBg = NativeBackgroundPreference(
+            mode = HomeBackgroundMode.WALLPAPER,
+            wallpaperTextColor = WallpaperTextColorMode.BLACK,
+            wallpaperOverlayMode = WallpaperOverlayMode.MANUAL,
+            wallpaperOverlayOpacity = 74,
+        )
+        val merged = SystemUiCore.mergeBootAppearancePreference(
+            current = initialPersisted,
+            themeMode = SystemUiThemeMode.DARK,
+            accentColorRgb = 0x3B82F6,
+            bootBackground = updatedBg,
+        )
+        assertEquals(updatedBg, merged.background)
+
+        val docStartScript = SystemUiCore.buildDocumentStartAppearanceScript(
+            pref = merged,
+            surfaceMode = SystemUiSurfaceMode.WALLPAPER,
+            wallpaperSupported = true,
+        )
+        assertTrue(
+            docStartScript.contains(
+                "background:{mode:\"wallpaper\",wallpaperTextColor:\"black\",wallpaperOverlayMode:\"manual\",wallpaperOverlayOpacity:74}",
+            ),
+        )
+
+        val legacyScript = SystemUiCore.buildLegacyBootAppearanceScript(
+            pref = merged,
+            surfaceMode = SystemUiSurfaceMode.WALLPAPER,
+            wallpaperSupported = true,
+        )
+        assertTrue(
+            legacyScript.contains(
+                "background:{mode:\"wallpaper\",wallpaperTextColor:\"black\",wallpaperOverlayMode:\"manual\",wallpaperOverlayOpacity:74}",
+            ),
+        )
+
+        // Switching mode back to solid preserves wallpaper display settings inside boot scripts too.
+        val solidWithPreservedDisplay = updatedBg.copy(mode = HomeBackgroundMode.SOLID)
+        val mergedSolid = SystemUiCore.mergeBootAppearancePreference(
+            current = merged,
+            themeMode = SystemUiThemeMode.DARK,
+            accentColorRgb = 0x3B82F6,
+            bootBackground = solidWithPreservedDisplay,
+        )
+        val solidScript = SystemUiCore.buildDocumentStartAppearanceScript(
+            pref = mergedSolid,
+            surfaceMode = SystemUiSurfaceMode.SOLID,
+            wallpaperSupported = true,
+        )
+        assertTrue(
+            solidScript.contains(
+                "surface:\"solid\",wallpaperSupported:true,background:{mode:\"solid\",wallpaperTextColor:\"black\",wallpaperOverlayMode:\"manual\",wallpaperOverlayOpacity:74}",
+            ),
+        )
+    }
 }
