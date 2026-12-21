@@ -881,6 +881,28 @@ class LauncherPlugin : Plugin() {
     }
 
     @PluginMethod
+    fun retryWallpaperDisplay(call: PluginCall) {
+        val hostActivity = activity as? MainActivity
+        if (hostActivity == null || hostActivity.isFinishing || hostActivity.isDestroyed) {
+            call.reject("MainActivity is unavailable.", "ACTIVITY_UNAVAILABLE")
+            return
+        }
+        hostActivity.runOnUiThread {
+            if (hostActivity.isFinishing || hostActivity.isDestroyed) {
+                call.reject("MainActivity is unavailable.", "ACTIVITY_UNAVAILABLE")
+                return@runOnUiThread
+            }
+            hostActivity.retryWallpaperDisplay { snapshot ->
+                if (snapshot == null) {
+                    call.reject("Wallpaper state is unavailable.", "WALLPAPER_STATE_UNAVAILABLE")
+                } else {
+                    call.resolve(wallpaperSnapshotToJSObject(snapshot))
+                }
+            }
+        }
+    }
+
+    @PluginMethod
     fun setWallpaperMonitoring(call: PluginCall) {
         val enabled = call.getBoolean("enabled", false) ?: false
         val hostActivity = activity as? MainActivity

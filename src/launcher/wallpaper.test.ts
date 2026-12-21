@@ -1042,4 +1042,74 @@ describe("WallpaperPreviewSessionController (save concurrency, session isolation
     });
     expect(ctrl.getSnapshot().draft?.wallpaperOverlayOpacity).toBe(12);
   });
+
+  it("keeps solid fallback under window_error even if supported wallpaperChanged arrives, and preserves saved settings & draft across explicit retry failure and recovery", () => {
+    const persistedBg = {
+      ...createDefaultBackgroundSettings(),
+      mode: "wallpaper" as const,
+      wallpaperTextColor: "auto" as const,
+      wallpaperOverlayMode: "auto" as const,
+      wallpaperOverlayOpacity: 45,
+    };
+    const previewDraft = {
+      wallpaperTextColor: "black" as const,
+      wallpaperOverlayMode: "manual" as const,
+      wallpaperOverlayOpacity: 64,
+    };
+
+    // 1. Even if a normal wallpaperChanged arrives with supported=true, runtimeWallpaperFailed=true keeps Preview in solid fallback
+    const stillFailed = resolveNativeSurfacePlan(
+      makePlanInput({
+        activeLayer: "wallpaper_preview",
+        background: persistedBg,
+        persistedBackground: persistedBg,
+        previewDraft,
+        wallpaperState: makeSnapshot({ supported: true, unavailableReason: null, seq: 10 }),
+        runtimeWallpaperFailed: true,
+      }),
+    );
+    expect(stillFailed.wallpaperRuntimeAvailable).toBe(false);
+    expect(stillFailed.effectiveFailureReason).toBe("window_error");
+    expect(stillFailed.previewWallpaperVisible).toBe(false);
+    expect(stillFailed.documentSurface).toBe("solid");
+    expect(stillFailed.target.surfaceMode).toBe("solid");
+    expect(stillFailed.target.bootBackground).toEqual(persistedBg);
+
+    // 2. Explicit retry clears runtimeWallpaperFailed -> plan re-requests wallpaper surface keeping persisted bootBackground and previewDraft visuals
+    const retryPlan = resolveNativeSurfacePlan(
+      makePlanInput({
+        activeLayer: "wallpaper_preview",
+        background: persistedBg,
+        persistedBackground: persistedBg,
+        previewDraft,
+        wallpaperState: makeSnapshot({ supported: true, unavailableReason: null, seq: 11 }),
+        runtimeWallpaperFailed: false,
+      }),
+    );
+    expect(retryPlan.wallpaperRuntimeAvailable).toBe(true);
+    expect(retryPlan.previewWallpaperVisible).toBe(true);
+    expect(retryPlan.documentSurface).toBe("wallpaper");
+    expect(retryPlan.target.surfaceMode).toBe("wallpaper");
+    expect(retryPlan.target.bootBackground).toEqual(persistedBg);
+    expect(retryPlan.previewVisual.effectiveTextColor).toBe("black");
+    expect(retryPlan.previewVisual.overlayOpacityPercent).toBe(64);
+
+    // 3. If native re-apply hits window_error again, didNativeFallbackToSolidWallpaper flags fallback immediately
+    expect(
+      didNativeFallbackToSolidWallpaper(retryPlan.target, {
+        effectiveSurfaceMode: "solid",
+        wallpaperSupported: false,
+        unavailableReason: "window_error",
+      }),
+    ).toBe(true);
+
+    // 4. If native re-apply succeeds, didNativeFallbackToSolidWallpaper returns false and wallpaper recovers
+    expect(
+      didNativeFallbackToSolidWallpaper(retryPlan.target, {
+        effectiveSurfaceMode: "wallpaper",
+        wallpaperSupported: true,
+        unavailableReason: null,
+      }),
+    ).toBe(false);
+  });
 });

@@ -215,6 +215,7 @@ export interface LauncherPlugin {
     options: ApplyNativeAppearanceOptions,
   ): Promise<ApplyNativeAppearanceResult>;
   getWallpaperState(options?: { refresh?: boolean }): Promise<WallpaperStateSnapshot>;
+  retryWallpaperDisplay(): Promise<WallpaperStateSnapshot>;
   setWallpaperMonitoring(options: { enabled: boolean }): Promise<void>;
   openWallpaperPicker(): Promise<void>;
   isDefaultHome(): Promise<{ value: boolean }>;

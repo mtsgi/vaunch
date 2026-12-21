@@ -599,3 +599,161 @@ class WallpaperMonitorCoordinator {
         }
     }
 }
+
+/**
+ * Activity 単位の壁紙ランタイム失敗状態（window_error 等）とサポート判定を管理する純粋ステートマシン。
+ *
+ * - ウィンドウ透過失敗（onWindowError）後は、通常の壁紙状態取得・OS からの壁紙変更通知では
+ *   失敗状態を解除せず、一貫して supported=false / WINDOW_ERROR として扱う。
+ * - 失敗状態の解除は、Activity のフォアグラウンド復帰（onActivityStart）または
+ *   ユーザー操作による明示的な再試行（completeExplicitRetry）に限定する。
+ * - 明示的再試行の非同期問い合わせ中に新たな onWindowError が発生した場合は、
+ *   世代番号（failureGen）の変化で検出し、古い再試行結果で失敗状態を上書きしない。
+ */
+class WallpaperRuntimeFailureState {
+    private var windowFailed: Boolean = false
+    private var bootSupported: Boolean? = null
+    private var bootUnavailableReason: WallpaperUnavailableReason? = null
+    private var failureGen: Long = 0L
+    private var lastNotifiedWindowErrorGen: Long = 0L
+
+    fun isWindowFailed(): Boolean = windowFailed
+    fun bootSupported(): Boolean? = bootSupported
+    fun bootUnavailableReason(): WallpaperUnavailableReason? = bootUnavailableReason
+    fun currentFailureGen(): Long = failureGen
+
+    fun canAttemptWallpaperWindow(): Boolean = !windowFailed && bootSupported != false
+
+    fun effectiveWallpaperSupported(): Boolean = !windowFailed && bootSupported != false
+
+    fun effectiveUnavailableReason(): WallpaperUnavailableReason? {
+        return when {
+            windowFailed -> bootUnavailableReason ?: WallpaperUnavailableReason.WINDOW_ERROR
+            bootSupported == false -> bootUnavailableReason ?: WallpaperUnavailableReason.NOT_SUPPORTED
+            else -> null
+        }
+    }
+
+    fun shouldRunSyncSupportProbe(): Boolean = !windowFailed && bootSupported == null
+
+    fun recordSyncSupportProbe(supported: Boolean, reason: WallpaperUnavailableReason?) {
+        if (windowFailed) {
+            return
+        }
+        bootSupported = supported
+        bootUnavailableReason = if (supported) {
+            null
+        } else {
+            reason ?: WallpaperUnavailableReason.NOT_SUPPORTED
+        }
+    }
+
+    fun resetBootProbeForSolidMode() {
+        if (!windowFailed) {
+            bootSupported = null
+            bootUnavailableReason = null
+        }
+    }
+
+    fun onWindowError(reason: WallpaperUnavailableReason = WallpaperUnavailableReason.WINDOW_ERROR) {
+        failureGen += 1L
+        windowFailed = true
+        bootSupported = false
+        bootUnavailableReason = reason
+    }
+
+    /**
+     * Activity のフォアグラウンド復帰時（onStart）に一度だけ再確認できるよう失敗状態を解除する。
+     */
+    fun onActivityStart(): Boolean {
+        if (!windowFailed) {
+            return false
+        }
+        windowFailed = false
+        bootSupported = null
+        bootUnavailableReason = null
+        return true
+    }
+
+    /**
+     * 通常の壁紙状態取得（getWallpaperState）結果を現在のランタイム失敗状態と整合させる。
+     * windowFailed 中は失敗フラグを解除せず、常に supported=false / WINDOW_ERROR へマスクする。
+     */
+    fun reconcileNormalReadSnapshot(snapshot: WallpaperStateSnapshot): WallpaperStateSnapshot {
+        if (windowFailed) {
+            if (lastNotifiedWindowErrorGen < failureGen) {
+                lastNotifiedWindowErrorGen = failureGen
+            }
+            return maskAsWindowError(snapshot)
+        }
+        if (snapshot.supported) {
+            bootSupported = true
+            bootUnavailableReason = null
+        } else if (snapshot.unavailableReason != null) {
+            bootSupported = false
+            bootUnavailableReason = snapshot.unavailableReason
+        }
+        return snapshot
+    }
+
+    /**
+     * OS 壁紙変更通知・ブート先行取得・ランタイムフォールバック通知を整合させる。
+     * - windowFailed 中は失敗フラグを解除しない。
+     * - 現在の失敗世代について初回通知（recordRuntimeFallback 等）のみ WINDOW_ERROR として通し、
+     *   同一失敗世代中の後続 OS 壁紙変更通知は null を返して冗長通知および再試行競合を抑止する。
+     */
+    fun reconcileListenerSnapshot(snapshot: WallpaperStateSnapshot): WallpaperStateSnapshot? {
+        if (windowFailed) {
+            if (lastNotifiedWindowErrorGen < failureGen) {
+                lastNotifiedWindowErrorGen = failureGen
+                return maskAsWindowError(snapshot)
+            }
+            return null
+        }
+        if (snapshot.supported) {
+            bootSupported = true
+            bootUnavailableReason = null
+        } else if (snapshot.unavailableReason != null) {
+            bootSupported = false
+            bootUnavailableReason = snapshot.unavailableReason
+        }
+        return snapshot
+    }
+
+    /**
+     * ユーザー操作による明示的な壁紙表示再試行（retryWallpaperDisplay）の非同期取得結果を確定する。
+     * - 問い合わせ中に新たな onWindowError() が発生していない場合（failureGen == expectedFailureGen）のみ
+     *   ランタイム失敗状態を解除して再評価結果を反映する。
+     * - 問い合わせ中に新たな window_error が発生していた場合は失敗状態を維持し WINDOW_ERROR へマスクする。
+     */
+    fun completeExplicitRetry(
+        expectedFailureGen: Long,
+        snapshot: WallpaperStateSnapshot,
+    ): WallpaperStateSnapshot {
+        if (failureGen != expectedFailureGen) {
+            return maskAsWindowError(snapshot)
+        }
+        windowFailed = false
+        if (snapshot.supported) {
+            bootSupported = true
+            bootUnavailableReason = null
+        } else {
+            bootSupported = false
+            bootUnavailableReason = snapshot.unavailableReason ?: WallpaperUnavailableReason.NOT_SUPPORTED
+        }
+        return snapshot
+    }
+
+    private fun maskAsWindowError(snapshot: WallpaperStateSnapshot): WallpaperStateSnapshot {
+        val reason = bootUnavailableReason ?: WallpaperUnavailableReason.WINDOW_ERROR
+        return if (!snapshot.supported && snapshot.unavailableReason == reason) {
+            snapshot
+        } else {
+            snapshot.copy(
+                supported = false,
+                unavailableReason = reason,
+            )
+        }
+    }
+}
+

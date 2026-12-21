@@ -1539,7 +1539,7 @@ function handleOpenBackgroundSettings(): void {
   wallpaperPickerError.value = null;
   nav.value = openSettingsSubpageState(nav.value, "background");
   if (androidPlatform && !isUnmounted) {
-    void refreshWallpaperState({ refresh: true, clearRuntimeFailure: true });
+    void refreshWallpaperState({ refresh: true });
   }
 }
 
@@ -1638,25 +1638,27 @@ function applyWallpaperSnapshot(
 
 async function refreshWallpaperState(options?: {
   refresh?: boolean;
-  clearRuntimeFailure?: boolean;
+  allowRecoveryWhenSupported?: boolean;
 }): Promise<void> {
   if (!androidPlatform || isUnmounted) {
     return;
   }
-  const recoveryGen = options?.clearRuntimeFailure ? ++wallpaperRecoveryGen : wallpaperRecoveryGen;
+  const recoveryGen = options?.allowRecoveryWhenSupported
+    ? ++wallpaperRecoveryGen
+    : wallpaperRecoveryGen;
   try {
     const snapshot = await Launcher.getWallpaperState({ refresh: options?.refresh ?? true });
     if (isUnmounted) {
       return;
     }
     applyWallpaperSnapshot(snapshot);
-    if (options?.clearRuntimeFailure && recoveryGen === wallpaperRecoveryGen) {
+    if (options?.allowRecoveryWhenSupported && recoveryGen === wallpaperRecoveryGen) {
       if (snapshot.supported) {
         runtimeWallpaperFailed.value = false;
         nativeWallpaperSyncFailedReason.value = null;
         await nextTick();
         if (!isUnmounted && recoveryGen === wallpaperRecoveryGen) {
-          syncNativeAppearanceIfNeeded(true);
+          await syncNativeAppearanceIfNeeded(true);
         }
       } else {
         nativeWallpaperSyncFailedReason.value = null;
@@ -1684,7 +1686,7 @@ async function handleRetryWallpaperDisplay(): Promise<void> {
   const recoveryGen = ++wallpaperRecoveryGen;
   isRetryingWallpaper.value = true;
   try {
-    const snapshot = await Launcher.getWallpaperState({ refresh: true });
+    const snapshot = await Launcher.retryWallpaperDisplay();
     if (isUnmounted || recoveryGen !== wallpaperRecoveryGen) {
       return;
     }
@@ -1694,7 +1696,7 @@ async function handleRetryWallpaperDisplay(): Promise<void> {
       nativeWallpaperSyncFailedReason.value = null;
       await nextTick();
       if (!isUnmounted && recoveryGen === wallpaperRecoveryGen) {
-        syncNativeAppearanceIfNeeded(true);
+        await syncNativeAppearanceIfNeeded(true);
       }
     } else {
       nativeWallpaperSyncFailedReason.value = null;
@@ -1761,7 +1763,7 @@ function handleDismissWallpaperPickerError(): void {
   wallpaperPickerError.value = null;
 }
 
-function syncNativeAppearanceIfNeeded(retryOnSameTarget = false): void {
+async function syncNativeAppearanceIfNeeded(retryOnSameTarget = false): Promise<void> {
   const snapshot = settingsSnapshot.value;
   const target = nativeSurfacePlan.value.target;
   const shouldSync = shouldSyncNativeAppearance({
@@ -1777,9 +1779,15 @@ function syncNativeAppearanceIfNeeded(retryOnSameTarget = false): void {
   if (!androidPlatform || isUnmounted) {
     return;
   }
-  void nativeAppearanceSync.requestSync(target);
+  const beforeInFlight = nativeAppearanceSync.getSnapshot().inFlight;
+  const syncPromise = nativeAppearanceSync.requestSync(target);
+  const startedNow = !beforeInFlight && nativeAppearanceSync.getSnapshot().inFlight;
+  if (startedNow || beforeInFlight) {
+    await syncPromise;
+    return;
+  }
   if (retryOnSameTarget) {
-    void nativeAppearanceSync.retryIfNeeded();
+    await nativeAppearanceSync.retryIfNeeded();
   }
 }
 
@@ -1817,7 +1825,7 @@ watch(
     ] as const,
   (_next, prev) => {
     const phaseChanged = prev !== undefined && prev[1] !== settingsSnapshot.value.hydrationPhase;
-    syncNativeAppearanceIfNeeded(phaseChanged);
+    void syncNativeAppearanceIfNeeded(phaseChanged);
   },
 );
 
@@ -2058,7 +2066,7 @@ async function handleRevertSettings(): Promise<void> {
       );
     }
     if (androidPlatform) {
-      syncNativeAppearanceIfNeeded(true);
+      void syncNativeAppearanceIfNeeded(true);
     }
   } catch (error) {
     if (token) {
@@ -2186,12 +2194,13 @@ function handleNormalReturn(source: "appStateChange" | "visibilitychange"): void
   if (androidPlatform && !isUnmounted) {
     void nativeAppearanceSync.retryIfNeeded();
     // 通常の Activity 復帰ではプレビュードラフトを維持しつつ、壁紙関連画面・壁紙モード・同期失敗時のみ状態を再確認する
+    // （ネイティブ側の runtime failure 解除は onStart() または明示的 retryWallpaperDisplay() のみが行う）
     if (
       shouldMonitorWallpaper.value ||
       runtimeWallpaperFailed.value ||
       nativeWallpaperSyncFailedReason.value !== null
     ) {
-      void refreshWallpaperState({ refresh: true, clearRuntimeFailure: true });
+      void refreshWallpaperState({ refresh: true, allowRecoveryWhenSupported: true });
     }
   }
   const recovery = autoSyncController.onForegroundReturn();

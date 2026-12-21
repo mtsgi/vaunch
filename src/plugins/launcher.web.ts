@@ -107,6 +107,10 @@ export class LauncherWeb extends WebPlugin implements LauncherPlugin {
     };
   }
 
+  async retryWallpaperDisplay(): Promise<WallpaperStateSnapshot> {
+    return this.getWallpaperState();
+  }
+
   async setWallpaperMonitoring(): Promise<void> {
     // Web 環境ではネイティブ壁紙監視は不要
   }

@@ -318,4 +318,141 @@ class WallpaperCoreTest {
         assertFalse(WallpaperCore.hasMeaningfulChange(published2, published2.copy(seq = 99L)))
         assertTrue(WallpaperCore.hasMeaningfulChange(published2, published2.copy(supportsDarkText = false)))
     }
+
+    @Test
+    fun wallpaperRuntimeFailureState_keepsWindowErrorAcrossNormalReadsAndWallpaperChangedUntilExplicitRetry() {
+        val state = WallpaperRuntimeFailureState()
+        val supportedSnap = WallpaperStateSnapshot(
+            supported = true,
+            unavailableReason = null,
+            wallpaperKind = WallpaperKind.STATIC,
+            canOpenWallpaperPicker = true,
+            setWallpaperAllowed = true,
+            touchEventsControlSupported = true,
+            colorSource = WallpaperColorSource.HINTS,
+            supportsDarkText = false,
+            primaryLuminance = 0.14,
+            luminanceSpread = 0.06,
+            seq = 1L,
+        )
+        val runtimeFallbackSnap = supportedSnap.copy(
+            supported = false,
+            unavailableReason = WallpaperUnavailableReason.WINDOW_ERROR,
+            colorSource = WallpaperColorSource.UNAVAILABLE,
+            supportsDarkText = null,
+            primaryLuminance = null,
+            luminanceSpread = null,
+            seq = 2L,
+        )
+
+        // Initially healthy
+        assertFalse(state.isWindowFailed())
+        assertTrue(state.canAttemptWallpaperWindow())
+        assertEquals(supportedSnap, state.reconcileNormalReadSnapshot(supportedSnap))
+        assertEquals(true, state.bootSupported())
+
+        // Real window_error occurs during wallpaper window apply
+        state.onWindowError(WallpaperUnavailableReason.WINDOW_ERROR)
+        assertTrue(state.isWindowFailed())
+        assertFalse(state.canAttemptWallpaperWindow())
+        assertFalse(state.effectiveWallpaperSupported())
+        assertEquals(WallpaperUnavailableReason.WINDOW_ERROR, state.effectiveUnavailableReason())
+
+        // Initial runtime fallback notification passes through once for failureGen=1
+        val dispatchedFallback = state.reconcileListenerSnapshot(runtimeFallbackSnap)
+        assertNotNull(dispatchedFallback)
+        assertFalse(dispatchedFallback!!.supported)
+        assertEquals(WallpaperUnavailableReason.WINDOW_ERROR, dispatchedFallback.unavailableReason)
+
+        // Subsequent OS wallpaperChanged (even with supported=true) MUST NOT clear failure flag or dispatch supported=true
+        assertNull(state.reconcileListenerSnapshot(supportedSnap.copy(seq = 3L)))
+        assertTrue(state.isWindowFailed())
+        assertFalse(state.canAttemptWallpaperWindow())
+        assertEquals(false, state.bootSupported())
+
+        // Normal getWallpaperState / refresh MUST NOT clear failure flag and MUST stay masked as WINDOW_ERROR
+        val normalRead = state.reconcileNormalReadSnapshot(supportedSnap.copy(seq = 4L))
+        assertFalse(normalRead.supported)
+        assertEquals(WallpaperUnavailableReason.WINDOW_ERROR, normalRead.unavailableReason)
+        assertTrue(state.isWindowFailed())
+        assertFalse(state.canAttemptWallpaperWindow())
+
+        // Explicit manual retry WITHOUT Activity restart (onActivityStart NOT called) clears failure and recovers
+        val retryGen1 = state.currentFailureGen()
+        val retryRecovered = state.completeExplicitRetry(retryGen1, supportedSnap.copy(seq = 5L))
+        assertTrue(retryRecovered.supported)
+        assertNull(retryRecovered.unavailableReason)
+        assertFalse(state.isWindowFailed())
+        assertTrue(state.canAttemptWallpaperWindow())
+        assertTrue(state.effectiveWallpaperSupported())
+        assertNull(state.effectiveUnavailableReason())
+        assertEquals(true, state.bootSupported())
+
+        // Subsequent normal OS wallpaperChanged works normally again after recovery
+        val postRecoveryChange = state.reconcileListenerSnapshot(supportedSnap.copy(supportsDarkText = true, seq = 6L))
+        assertNotNull(postRecoveryChange)
+        assertTrue(postRecoveryChange!!.supported)
+        assertEquals(true, postRecoveryChange.supportsDarkText)
+
+        // If retry's window re-apply fails AGAIN, state cleanly returns to window_error and notifies once for failureGen=2
+        state.onWindowError(WallpaperUnavailableReason.WINDOW_ERROR)
+        assertTrue(state.isWindowFailed())
+        assertFalse(state.canAttemptWallpaperWindow())
+        val secondFallback = state.reconcileListenerSnapshot(runtimeFallbackSnap.copy(seq = 7L))
+        assertNotNull(secondFallback)
+        assertEquals(WallpaperUnavailableReason.WINDOW_ERROR, secondFallback!!.unavailableReason)
+        assertNull(state.reconcileListenerSnapshot(supportedSnap.copy(seq = 8L)))
+    }
+
+    @Test
+    fun wallpaperRuntimeFailureState_guardsConcurrentWindowErrorDuringRetryAndSupportsUnsupportedAndActivityStart() {
+        val state = WallpaperRuntimeFailureState()
+        val supportedSnap = WallpaperStateSnapshot(
+            supported = true,
+            unavailableReason = null,
+            wallpaperKind = WallpaperKind.LIVE,
+            canOpenWallpaperPicker = true,
+            setWallpaperAllowed = true,
+            touchEventsControlSupported = true,
+            colorSource = WallpaperColorSource.HINTS,
+            supportsDarkText = false,
+            primaryLuminance = 0.2,
+            luminanceSpread = 0.1,
+            seq = 1L,
+        )
+
+        // (1) Concurrent new window_error while an explicit retry probe is in flight MUST NOT be overwritten
+        state.onWindowError(WallpaperUnavailableReason.WINDOW_ERROR)
+        val startedRetryGen = state.currentFailureGen()
+        state.onWindowError(WallpaperUnavailableReason.WINDOW_ERROR)
+        val staleRetryResult = state.completeExplicitRetry(startedRetryGen, supportedSnap.copy(seq = 2L))
+        assertFalse(staleRetryResult.supported)
+        assertEquals(WallpaperUnavailableReason.WINDOW_ERROR, staleRetryResult.unavailableReason)
+        assertTrue(state.isWindowFailed())
+        assertFalse(state.canAttemptWallpaperWindow())
+
+        // (2) Explicit retry when OS now reports SERVICE_UNAVAILABLE clears windowFailed and records actual reason
+        val latestGen = state.currentFailureGen()
+        val unsupportedSnap = supportedSnap.copy(
+            supported = false,
+            unavailableReason = WallpaperUnavailableReason.SERVICE_UNAVAILABLE,
+            seq = 3L,
+        )
+        val retryUnsupported = state.completeExplicitRetry(latestGen, unsupportedSnap)
+        assertFalse(retryUnsupported.supported)
+        assertEquals(WallpaperUnavailableReason.SERVICE_UNAVAILABLE, retryUnsupported.unavailableReason)
+        assertFalse(state.isWindowFailed())
+        assertFalse(state.canAttemptWallpaperWindow())
+        assertEquals(WallpaperUnavailableReason.SERVICE_UNAVAILABLE, state.effectiveUnavailableReason())
+
+        // (3) onActivityStart resets window_error once on foreground return (existing behavior preserved)
+        state.onWindowError(WallpaperUnavailableReason.WINDOW_ERROR)
+        assertTrue(state.isWindowFailed())
+        assertTrue(state.onActivityStart())
+        assertFalse(state.isWindowFailed())
+        assertNull(state.bootSupported())
+        assertTrue(state.shouldRunSyncSupportProbe())
+        assertFalse(state.onActivityStart())
+    }
 }
+
