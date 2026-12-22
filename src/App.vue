@@ -62,6 +62,7 @@ import {
   openSettingsSubpageState,
   reconcileNavigationWithApps,
   resolveBackAction,
+  resolveWallpaperPreviewRenderPolicy,
   setSearchQueryState,
   type LauncherNavigationState,
   type MetadataReturnTarget,
@@ -474,6 +475,14 @@ const activeWallpaperPreviewDraft = computed<WallpaperDisplaySettings | null>(()
   nav.value.settingsOpen && nav.value.settingsSubpage === "background_preview"
     ? previewSessionSnapshot.value.draft
     : null,
+);
+
+const wallpaperPreviewRenderPolicy = computed(() =>
+  resolveWallpaperPreviewRenderPolicy(nav.value, {
+    hasActionSheetApp: actionSheetApp.value !== null,
+    hasMetadataApp: metadataApp.value !== null,
+    hasPreviewDraft: activeWallpaperPreviewDraft.value !== null,
+  }),
 );
 
 const isWallpaperPreviewSubmitting = computed<boolean>(
@@ -2498,6 +2507,7 @@ onUnmounted(() => {
       :wallpaper-active="nativeSurfacePlan.homeWallpaperVisible"
       :wallpaper-visual="nativeSurfacePlan.homeVisual"
       :active="activeLayer === 'home'"
+      :hidden="wallpaperPreviewRenderPolicy.hideUnderlyingScreens"
       :error-message="activeLayer === 'home' ? errorMessage : null"
       :settings-snapshot="settingsSnapshot"
       :is-loading="isLoading"
@@ -2519,6 +2529,7 @@ onUnmounted(() => {
     <AppsScreen
       :open="nav.drawerOpen"
       :active="activeLayer === 'drawer'"
+      :hidden="wallpaperPreviewRenderPolicy.hideUnderlyingScreens"
       :content-ready="drawerContentReady || nav.drawerOpen"
       :apps="apps"
       :filtered-apps="filteredApps"
@@ -2550,6 +2561,7 @@ onUnmounted(() => {
     <SettingsScreen
       v-if="nav.settingsOpen"
       :active="activeLayer === 'settings'"
+      :hidden="wallpaperPreviewRenderPolicy.hideUnderlyingScreens"
       :android-platform="androidPlatform"
       :is-default-home="isDefaultHome"
       :is-checking-home="isCheckingHome"
@@ -2610,10 +2622,7 @@ onUnmounted(() => {
     />
 
     <BackgroundSettingsScreen
-      v-if="
-        nav.settingsOpen &&
-        (nav.settingsSubpage === 'background' || nav.settingsSubpage === 'background_preview')
-      "
+      v-if="wallpaperPreviewRenderPolicy.showBackgroundSettings"
       :active="activeLayer === 'settings_subpage'"
       :android-platform="androidPlatform"
       :background="backgroundSettings"
@@ -2637,11 +2646,7 @@ onUnmounted(() => {
     />
 
     <WallpaperPreviewScreen
-      v-if="
-        nav.settingsOpen &&
-        nav.settingsSubpage === 'background_preview' &&
-        activeWallpaperPreviewDraft
-      "
+      v-if="wallpaperPreviewRenderPolicy.showWallpaperPreview && activeWallpaperPreviewDraft"
       :active="activeLayer === 'wallpaper_preview'"
       :android-platform="androidPlatform"
       :now="clockNow"

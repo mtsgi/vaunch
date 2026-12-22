@@ -16,6 +16,7 @@ import SettingsStatusBanner from "./SettingsStatusBanner.vue";
 
 const {
   active,
+  hidden = false,
   androidPlatform,
   isDefaultHome,
   isCheckingHome,
@@ -44,6 +45,7 @@ const {
   appVersion,
 } = defineProps<{
   active: boolean;
+  hidden?: boolean;
   androidPlatform: boolean;
   isDefaultHome: boolean | null;
   isCheckingHome: boolean;
@@ -225,8 +227,10 @@ const autoSyncStatusText = computed(() => {
 
 <template>
   <section
+    v-show="!hidden"
     ref="screenRef"
     class="screen-layer settings-screen"
+    :hidden="hidden || undefined"
     :inert="!active"
     :aria-hidden="!active"
     aria-label="設定"

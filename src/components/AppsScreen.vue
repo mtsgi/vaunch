@@ -15,6 +15,7 @@ const FALLBACK_VISIBLE_LIMIT = 24;
 const {
   open,
   active,
+  hidden = false,
   contentReady,
   apps,
   filteredApps,
@@ -29,6 +30,7 @@ const {
 } = defineProps<{
   open: boolean;
   active: boolean;
+  hidden?: boolean;
   contentReady: boolean;
   apps: readonly LauncherApp[];
   filteredApps: readonly LauncherApp[];
@@ -261,9 +263,11 @@ function handleDrawerTransitionEnd(event: TransitionEvent): void {
 
 <template>
   <section
+    v-show="!hidden"
     ref="drawerRef"
     class="screen-layer drawer-screen"
     :class="{ 'is-open': open }"
+    :hidden="hidden || undefined"
     :inert="!active"
     :aria-hidden="!active"
     aria-label="アプリ一覧"

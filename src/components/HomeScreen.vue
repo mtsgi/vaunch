@@ -29,6 +29,7 @@ const {
   wallpaperActive = false,
   wallpaperVisual = null,
   active,
+  hidden = false,
   errorMessage,
   settingsSnapshot,
   isLoading,
@@ -42,6 +43,7 @@ const {
   wallpaperActive?: boolean;
   wallpaperVisual?: ResolvedWallpaperVisual | null;
   active: boolean;
+  hidden?: boolean;
   errorMessage: string | null;
   settingsSnapshot: SettingsPersistenceSnapshot;
   isLoading: boolean;
@@ -338,8 +340,10 @@ function handleContextMenu(event: MouseEvent): void {
 
 <template>
   <main
+    v-show="!hidden"
     ref="homeRef"
     class="screen-layer home-screen"
+    :hidden="hidden || undefined"
     :data-wallpaper-active="wallpaperActive ? 'true' : undefined"
     :data-wallpaper-text="
       wallpaperActive && wallpaperVisual ? wallpaperVisual.effectiveTextColor : undefined
