@@ -463,6 +463,10 @@ class SystemUiController(
                 clearIntermediateBackgrounds(decorView, contentRoot, attachedWebView)
             }
             attachedWebView?.setBackgroundColor(resolved.webViewBackgroundColor)
+            if (resolved.surfaceMode == SystemUiSurfaceMode.WALLPAPER) {
+                attachedWebView?.invalidate()
+                decorView.invalidate()
+            }
         }
 
         lastEffectiveSurfaceMode = resolved.surfaceMode
@@ -524,8 +528,12 @@ class SystemUiController(
      * OS 壁紙を覆い隠さないよう透過（background = null）に揃える。
      */
     private fun clearIntermediateBackgrounds(decorView: View?, root: View?, webView: WebView?) {
-        if (root != null && root !== decorView && root.background != null) {
-            root.background = null
+        var rootNode: View? = root
+        while (rootNode != null && rootNode !== decorView) {
+            if (rootNode.background != null) {
+                rootNode.background = null
+            }
+            rootNode = rootNode.parent as? View
         }
         var parent = webView?.parent
         while (parent is View && parent !== decorView) {

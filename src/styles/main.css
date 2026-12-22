@@ -118,11 +118,14 @@ body,
   background-color: transparent;
 }
 
-/* 実壁紙プレビュー表示中は背面レイヤーをアンマウントせず非表示にし、単色モード起点でも壁紙を透過表示する */
+/* 実壁紙プレビュー表示中は背面レイヤーを確実に非描画とし、単色モード起点でも壁紙を透過表示する */
+.screen-layer[hidden],
 .launcher-root[data-active-layer="wallpaper_preview"] .home-screen,
 .launcher-root[data-active-layer="wallpaper_preview"] .drawer-screen,
 .launcher-root[data-active-layer="wallpaper_preview"] .settings-screen,
-.launcher-root[data-active-layer="wallpaper_preview"] .settings-subpage-screen {
+.launcher-root[data-active-layer="wallpaper_preview"] .settings-subpage-screen,
+.launcher-root[data-active-layer="wallpaper_preview"] .detail-screen {
+  display: none !important;
   visibility: hidden;
   pointer-events: none;
 }

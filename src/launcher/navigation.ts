@@ -92,6 +92,32 @@ export function isAtHomeScreen(
   return getActiveLayer(state, availability) === "home";
 }
 
+export interface WallpaperPreviewRenderPolicy {
+  showBackgroundSettings: boolean;
+  showWallpaperPreview: boolean;
+  hideUnderlyingScreens: boolean;
+}
+
+/**
+ * 壁紙プレビュー表示中かどうかに応じて、背景設定画面のマウント可否と
+ * 背面レイヤー（Home / Drawer / Settings）の明示的な非描画制御を解決する。
+ */
+export function resolveWallpaperPreviewRenderPolicy(
+  state: LauncherNavigationState,
+  options?: ActiveLayerAvailability & { hasPreviewDraft?: boolean },
+): WallpaperPreviewRenderPolicy {
+  const hasPreviewDraft = options?.hasPreviewDraft !== false;
+  const showWallpaperPreview =
+    state.settingsOpen && state.settingsSubpage === "background_preview" && hasPreviewDraft;
+  const hideUnderlyingScreens =
+    getActiveLayer(state, options) === "wallpaper_preview" && showWallpaperPreview;
+  return {
+    showBackgroundSettings: state.settingsOpen && state.settingsSubpage === "background",
+    showWallpaperPreview,
+    hideUnderlyingScreens,
+  };
+}
+
 export function openDrawerState(state: LauncherNavigationState): LauncherNavigationState {
   if (
     state.drawerOpen &&

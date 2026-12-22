@@ -14,6 +14,7 @@ import {
   openSettingsSubpageState,
   reconcileNavigationWithApps,
   resolveBackAction,
+  resolveWallpaperPreviewRenderPolicy,
   setSearchQueryState,
 } from "./navigation";
 
@@ -334,5 +335,51 @@ describe("launcher navigation state machine", () => {
     expect(closedPreview.settingsSubpage).toBe("background");
     const closedBg = closeSettingsSubpageState(closedPreview);
     expect(closedBg.settingsSubpage).toBeNull();
+  });
+
+  it("unmounts background settings and hides underlying screens only while wallpaper preview is active", () => {
+    const home = createInitialNavigationState();
+    expect(resolveWallpaperPreviewRenderPolicy(home, { hasPreviewDraft: false })).toEqual({
+      showBackgroundSettings: false,
+      showWallpaperPreview: false,
+      hideUnderlyingScreens: false,
+    });
+
+    const bgSettings = openSettingsSubpageState(openSettingsState(home), "background");
+    expect(resolveWallpaperPreviewRenderPolicy(bgSettings, { hasPreviewDraft: false })).toEqual({
+      showBackgroundSettings: true,
+      showWallpaperPreview: false,
+      hideUnderlyingScreens: false,
+    });
+
+    const preview = openSettingsSubpageState(bgSettings, "background_preview");
+    expect(resolveWallpaperPreviewRenderPolicy(preview, { hasPreviewDraft: true })).toEqual({
+      showBackgroundSettings: false,
+      showWallpaperPreview: true,
+      hideUnderlyingScreens: true,
+    });
+
+    // If preview draft is absent, underlying screens must not be hidden without a visible preview
+    expect(resolveWallpaperPreviewRenderPolicy(preview, { hasPreviewDraft: false })).toEqual({
+      showBackgroundSettings: false,
+      showWallpaperPreview: false,
+      hideUnderlyingScreens: false,
+    });
+
+    // Closing preview via Back / Cancel / Apply restores BackgroundSettingsScreen and unhides underlying screens
+    const returnedToBg = resolveBackAction(preview).next;
+    expect(resolveWallpaperPreviewRenderPolicy(returnedToBg, { hasPreviewDraft: false })).toEqual({
+      showBackgroundSettings: true,
+      showWallpaperPreview: false,
+      hideUnderlyingScreens: false,
+    });
+
+    // Explicit HOME Intent from preview restores HomeScreen cleanly
+    const returnedHome = applyExplicitHomeIntent(preview, { seq: 30 }).next;
+    expect(resolveWallpaperPreviewRenderPolicy(returnedHome, { hasPreviewDraft: false })).toEqual({
+      showBackgroundSettings: false,
+      showWallpaperPreview: false,
+      hideUnderlyingScreens: false,
+    });
   });
 });
