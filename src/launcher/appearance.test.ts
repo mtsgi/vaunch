@@ -452,13 +452,28 @@ describe("appearance theme resolution, size tokens, HEX validation, and WCAG AA 
         raw: JSON.stringify({ schemaVersion: 3, appearance: ["dark"] }),
         expectedTheme: undefined,
       },
-      // Float schemaVersion or future v4 -> system default
+      // v4 valid
+      {
+        raw: JSON.stringify({
+          schemaVersion: 4,
+          home: {
+            favorites: [],
+            favoritesAlign: "bottom",
+            clockLaunchTarget: { mode: "auto" },
+            dateLaunchTarget: { mode: "disabled" },
+          },
+          appearance: { theme: "dark" },
+          background: { mode: "solid" },
+        }),
+        expectedTheme: "dark",
+      },
+      // Float schemaVersion or future v5 -> system default
       {
         raw: JSON.stringify({ schemaVersion: 2.5, appearance: { theme: "dark" } }),
         expectedTheme: undefined,
       },
       {
-        raw: JSON.stringify({ schemaVersion: 4, appearance: { theme: "dark" } }),
+        raw: JSON.stringify({ schemaVersion: 5, appearance: { theme: "dark" } }),
         expectedTheme: undefined,
       },
     ];

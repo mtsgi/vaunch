@@ -833,9 +833,25 @@ class SystemUiCoreTest {
             SystemUiCore.parseNativeAppearanceFromSettingsJson(v2Partial),
         )
 
-        // Future schemaVersion (v4+) -> falls back to defaults without throwing
-        val v4Raw = """{"schemaVersion":4,"home":{"favorites":[]},"appearance":{"theme":"dark","accentColor":"#FF0000"},"background":{"mode":"wallpaper"}}"""
-        assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson(v4Raw))
+        // v4 settings with home clock/date targets -> extracts appearance & background cleanly
+        val v4Raw = """{"schemaVersion":4,"home":{"favorites":[],"favoritesAlign":"bottom","clockLaunchTarget":{"mode":"auto"},"dateLaunchTarget":{"mode":"disabled"}},"appearance":{"theme":"dark","accentColor":"#FF0000"},"background":{"mode":"wallpaper","wallpaperTextColor":"white","wallpaperOverlayMode":"manual","wallpaperOverlayOpacity":45}}"""
+        assertEquals(
+            NativeAppearancePreference(
+                themeMode = SystemUiThemeMode.DARK,
+                accentColorRgb = 0xFF0000,
+                background = NativeBackgroundPreference(
+                    mode = HomeBackgroundMode.WALLPAPER,
+                    wallpaperTextColor = WallpaperTextColorMode.WHITE,
+                    wallpaperOverlayMode = WallpaperOverlayMode.MANUAL,
+                    wallpaperOverlayOpacity = 45,
+                ),
+            ),
+            SystemUiCore.parseNativeAppearanceFromSettingsJson(v4Raw),
+        )
+
+        // Future schemaVersion (v5+) -> falls back to defaults without throwing
+        val v5Raw = """{"schemaVersion":5,"home":{"favorites":[]},"appearance":{"theme":"dark","accentColor":"#FF0000"},"background":{"mode":"wallpaper"}}"""
+        assertEquals(NativeAppearancePreference(), SystemUiCore.parseNativeAppearanceFromSettingsJson(v5Raw))
 
         // Float schemaVersion or trailing garbage -> rejected safely
         assertEquals(

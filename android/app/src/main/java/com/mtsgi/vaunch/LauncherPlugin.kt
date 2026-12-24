@@ -414,6 +414,56 @@ class LauncherPlugin : Plugin() {
         call.resolve()
     }
 
+    private fun isComponentLaunchable(
+        launcherApps: LauncherApps,
+        component: ComponentName,
+    ): Boolean {
+        val candidates = launcherApps.getActivityList(component.packageName, Process.myUserHandle())
+        return candidates.any { it.componentName == component }
+    }
+
+    private fun startLaunchableComponent(
+        launcherApps: LauncherApps,
+        component: ComponentName,
+        verifyExists: Boolean,
+    ): ComponentLaunchOutcome {
+        val userHandle = Process.myUserHandle()
+        return try {
+            if (verifyExists && !isComponentLaunchable(launcherApps, component)) {
+                return ComponentLaunchOutcome.Failure(
+                    code = "APP_NOT_FOUND",
+                    message = "Target app component was not found.",
+                )
+            }
+            launcherApps.startMainActivity(component, userHandle, null, null)
+            ComponentLaunchOutcome.Success
+        } catch (e: ActivityNotFoundException) {
+            ComponentLaunchOutcome.Failure(
+                code = "APP_NOT_FOUND",
+                message = "Activity not found (${e.javaClass.simpleName}).",
+                errorType = e.javaClass.simpleName,
+            )
+        } catch (e: SecurityException) {
+            ComponentLaunchOutcome.Failure(
+                code = "SECURITY_ERROR",
+                message = "Permission denied to start app (${e.javaClass.simpleName}).",
+                errorType = e.javaClass.simpleName,
+            )
+        } catch (e: IllegalArgumentException) {
+            ComponentLaunchOutcome.Failure(
+                code = "INVALID_COMPONENT",
+                message = "Invalid launch component (${e.javaClass.simpleName}).",
+                errorType = e.javaClass.simpleName,
+            )
+        } catch (e: Exception) {
+            ComponentLaunchOutcome.Failure(
+                code = "LAUNCH_FAILED",
+                message = "Failed to start app (${e.javaClass.simpleName}).",
+                errorType = e.javaClass.simpleName,
+            )
+        }
+    }
+
     @PluginMethod
     fun launchApp(call: PluginCall) {
         val rawComponent = call.getString("componentName")?.trim()
@@ -435,60 +485,109 @@ class LauncherPlugin : Plugin() {
         }
 
         val startedAt = SystemClock.elapsedRealtime()
-        val userHandle = Process.myUserHandle()
         val isWebApk = PerfDiagnostics.isLikelyWebApkPackage(component.packageName)
-        try {
-            val candidates = launcherApps.getActivityList(component.packageName, userHandle)
-            val exists = candidates.any { it.componentName == component }
-            if (!exists) {
+        when (val outcome = startLaunchableComponent(launcherApps, component, verifyExists = true)) {
+            is ComponentLaunchOutcome.Success -> {
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
                 PerfTracker.log(
                     "native.launchApp",
-                    fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "APP_NOT_FOUND", "elapsedMs" to elapsedMs),
+                    fields = arrayOf(
+                        "ok" to true,
+                        "isWebApk" to isWebApk,
+                        "elapsedMs" to elapsedMs,
+                    ),
                 )
-                call.reject("Target app component was not found.", "APP_NOT_FOUND")
-                return
+                call.resolve()
             }
-
-            launcherApps.startMainActivity(component, userHandle, null, null)
-            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            PerfTracker.log(
-                "native.launchApp",
-                fields = arrayOf(
-                    "ok" to true,
+            is ComponentLaunchOutcome.Failure -> {
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                val fields = mutableListOf<Pair<String, Any?>>(
+                    "ok" to false,
                     "isWebApk" to isWebApk,
-                    "elapsedMs" to elapsedMs,
-                ),
-            )
-            call.resolve()
-        } catch (e: ActivityNotFoundException) {
-            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            PerfTracker.log(
-                "native.launchApp",
-                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "APP_NOT_FOUND", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
-            )
-            call.reject("Activity not found (${e.javaClass.simpleName}).", "APP_NOT_FOUND")
-        } catch (e: SecurityException) {
-            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            PerfTracker.log(
-                "native.launchApp",
-                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "SECURITY_ERROR", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
-            )
-            call.reject("Permission denied to start app (${e.javaClass.simpleName}).", "SECURITY_ERROR")
-        } catch (e: IllegalArgumentException) {
-            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            PerfTracker.log(
-                "native.launchApp",
-                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "INVALID_COMPONENT", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
-            )
-            call.reject("Invalid launch component (${e.javaClass.simpleName}).", "INVALID_COMPONENT")
-        } catch (e: Exception) {
-            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            PerfTracker.log(
-                "native.launchApp",
-                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "LAUNCH_FAILED", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
-            )
-            call.reject("Failed to start app (${e.javaClass.simpleName}).", "LAUNCH_FAILED")
+                    "code" to outcome.code,
+                )
+                if (outcome.errorType != null) {
+                    fields.add("error" to outcome.errorType)
+                }
+                fields.add("elapsedMs" to elapsedMs)
+                PerfTracker.log("native.launchApp", fields = fields.toTypedArray())
+                call.reject(outcome.message, outcome.code)
+            }
+        }
+    }
+
+    @PluginMethod
+    fun launchHomeTarget(call: PluginCall) {
+        val kind = HomeTargetKind.fromIdOrNull(call.getString("kind")?.trim())
+        if (kind == null) {
+            call.reject("Valid kind (clock or date) is required.", "INVALID_TARGET_KIND")
+            return
+        }
+
+        val launcherApps = context.getSystemService(LauncherApps::class.java)
+        if (launcherApps == null) {
+            call.reject("LauncherApps service is unavailable.", "SERVICE_UNAVAILABLE")
+            return
+        }
+
+        val preferredComponentName = call.getString("preferredComponentName")?.trim()
+        val startedAt = SystemClock.elapsedRealtime()
+        val outcome = HomeTargetCore.executeHomeTargetLaunchPlan(
+            preferredComponentName = preferredComponentName,
+            isHostEligible = { (activity as? MainActivity)?.isEligibleForUserLaunch() == true },
+            checkComponentExists = { rawComp ->
+                val parsed = ComponentName.unflattenFromString(rawComp)
+                parsed != null && isComponentLaunchable(launcherApps, parsed)
+            },
+            resolveAutoTarget = {
+                HomeTargetResolver.resolveAutoTarget(context, kind, launcherApps)
+            },
+            startComponent = { rawComp ->
+                val parsed = ComponentName.unflattenFromString(rawComp)
+                if (parsed == null) {
+                    ComponentLaunchOutcome.Failure("INVALID_COMPONENT", "Invalid componentName.")
+                } else {
+                    startLaunchableComponent(launcherApps, parsed, verifyExists = false)
+                }
+            },
+        )
+
+        val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+        when (outcome) {
+            is HomeTargetLaunchOutcome.Success -> {
+                PerfTracker.log(
+                    "native.launchHomeTarget",
+                    fields = arrayOf(
+                        "ok" to true,
+                        "kind" to kind.id,
+                        "mode" to outcome.mode.id,
+                        "candidates" to outcome.candidateCount,
+                        "tier" to outcome.signalTier,
+                        "elapsedMs" to elapsedMs,
+                    ),
+                )
+                val result = JSObject().apply {
+                    put("mode", outcome.mode.id)
+                    put("componentName", outcome.componentName)
+                }
+                call.resolve(result)
+            }
+            is HomeTargetLaunchOutcome.Failure -> {
+                val fields = mutableListOf<Pair<String, Any?>>(
+                    "ok" to false,
+                    "kind" to kind.id,
+                    "mode" to outcome.mode.id,
+                    "code" to outcome.code,
+                    "candidates" to outcome.candidateCount,
+                    "tier" to outcome.signalTier,
+                )
+                if (outcome.errorType != null) {
+                    fields.add("error" to outcome.errorType)
+                }
+                fields.add("elapsedMs" to elapsedMs)
+                PerfTracker.log("native.launchHomeTarget", fields = fields.toTypedArray())
+                call.reject(outcome.message, outcome.code)
+            }
         }
     }
 

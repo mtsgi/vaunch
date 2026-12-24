@@ -663,7 +663,7 @@ object SystemUiCore {
     /** ライトモード操作シート背景スクリム（#0F1115 @ 25% -> #BEBFC1、60% 黒アイコンで 4.64:1） */
     const val LIGHT_SHEET_SCRIM_COLOR: Int = 0x400F1115
 
-    const val CURRENT_SETTINGS_SCHEMA_VERSION: Int = 3
+    const val CURRENT_SETTINGS_SCHEMA_VERSION: Int = 4
     const val DEFAULT_ACCENT_RGB: Int = 0x42B883
 
     /** WCAG 2.1 AA 通常テキスト基準 */
@@ -904,7 +904,7 @@ object SystemUiCore {
      * - 空・破損 JSON・不正 schemaVersion・未来バージョン (> CURRENT_SETTINGS_SCHEMA_VERSION) は
      *   安全に既定値（SYSTEM + 既定アクセント + 単色背景）へフォールバックする。
      * - TypeScript (settings.ts) および index.html のスキーマ判定と整合させる
-     *   （v1 は既定外観、v2 は appearance のみ、v3 は appearance と background をフィールド単位でサニタイズ抽出）。
+     *   （v1 は既定外観、v2 は appearance のみ、v3/v4 は appearance と background をフィールド単位でサニタイズ抽出）。
      * - Android フレームワーク非依存の純粋パーサのため JVM 単体テストでもそのまま検証可能。
      */
     fun parseNativeAppearanceFromSettingsJson(raw: String?): NativeAppearancePreference {

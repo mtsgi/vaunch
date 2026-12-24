@@ -6,10 +6,16 @@ const {
   query,
   resultCount,
   disabled = false,
+  submitOnEnter = true,
+  placeholder = "アプリを検索",
+  ariaLabel = "アプリを検索",
 } = defineProps<{
   query: string;
   resultCount: number;
   disabled?: boolean;
+  submitOnEnter?: boolean;
+  placeholder?: string;
+  ariaLabel?: string;
 }>();
 
 const emit = defineEmits<{
@@ -37,7 +43,7 @@ function handleCompositionEnd(): void {
 }
 
 function handleKeyDown(event: KeyboardEvent): void {
-  if (event.key !== "Enter") {
+  if (!submitOnEnter || event.key !== "Enter") {
     return;
   }
   const allowed = shouldLaunchOnEnter({
@@ -93,14 +99,14 @@ defineExpose({
       <input
         ref="inputRef"
         class="search-input"
-        enterkeyhint="go"
+        :enterkeyhint="submitOnEnter ? 'go' : 'search'"
         type="search"
         :value="query"
         :disabled="disabled"
-        aria-label="アプリを検索"
+        :aria-label="ariaLabel"
         autocapitalize="off"
         autocomplete="off"
-        placeholder="アプリを検索"
+        :placeholder="placeholder"
         spellcheck="false"
         @input="handleInput"
         @compositionstart="handleCompositionStart"

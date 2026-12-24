@@ -263,6 +263,7 @@ export interface HomeGestureControllerOptions {
 
 export interface HomeGestureController {
   onPointerDown(sample: PointerSample, options?: { isBlankArea?: boolean }): void;
+  onExternalPointerDown(pointerId: number): void;
   onPointerMove(sample: PointerSample): void;
   onPointerUp(sample: PointerSample): void;
   onPointerLeave(pointerId?: number): void;
@@ -353,6 +354,13 @@ export function createHomeGestureController(
           handled = true;
           options.onBlankLongPress(sample.pointerId);
         }, longPressDelayMs);
+      }
+    },
+
+    onExternalPointerDown(pointerId) {
+      if (activePointerId !== null && pointerId !== activePointerId) {
+        activePointers.clear();
+        reset();
       }
     },
 
@@ -675,4 +683,293 @@ export function armGlobalPostGestureClickGuard(
 export function resetGlobalPostGestureClickGuard(): void {
   globalGhostClickGuard.reset();
   detachGlobalGhostListeners();
+}
+
+export interface SafeTapControllerOptions {
+  longPressCancelMs?: number;
+  moveTolerancePx?: number;
+  swipeUpMinDistancePx?: number;
+  swipeUpVerticalRatio?: number;
+  clickSuppressWindowMs?: number;
+  edgeInsets?: EdgeExclusionInsets;
+  getEdgeInsets?: () => EdgeExclusionInsets;
+  getViewport?: () => ViewportRect;
+  onPressedChange?: (pressed: boolean) => void;
+  onSwipeUp?: (pointerId: number, phase: "move" | "up") => void;
+  onLongPressCancel?: (pointerId: number) => void;
+  onOutsideRelease?: (pointerId: number) => void;
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+}
+
+export interface SafeTapController {
+  onPointerDown(sample: PointerSample): void;
+  onExternalPointerDown(pointerId: number): void;
+  onPointerMove(sample: PointerSample): void;
+  onPointerUp(sample: PointerSample): void;
+  onPointerLeave(pointerId?: number): void;
+  onLostPointerCapture(pointerId?: number): void;
+  onPointerCancel(pointerId?: number): void;
+  consumeClickSuppression(detail?: number): boolean;
+  isPressed(): boolean;
+  hasPendingTimer(): boolean;
+  isTracking(): boolean;
+  cancel(): void;
+  dispose(): void;
+}
+
+/**
+ * 時計・日付などの「短タップのみ有効・長押し機能なし・上スワイプ共存」操作向けコントローラ。
+ * - 長押し (>= 500ms)・移動 (> 10px)・領域外離脱・マルチタッチ（別要素／空白領域またぎ含む）・
+ *   pointercancel・lostpointercapture で押下演出と起動を確実に抑止する。
+ * - OS 端除外領域外からの上スワイプはドロワー開放へ連携しつつ、合成 click を抑止する。
+ * - キーボード (Enter/Space) や TalkBack 由来の非ポインター click (detail === 0) は抑止しない。
+ */
+export function createSafeTapController(options: SafeTapControllerOptions = {}): SafeTapController {
+  const longPressCancelMs = options.longPressCancelMs ?? DEFAULT_LONG_PRESS_MS;
+  const moveTolerancePx = options.moveTolerancePx ?? DEFAULT_MOVE_TOLERANCE_PX;
+  const swipeUpMinDistancePx = options.swipeUpMinDistancePx ?? DEFAULT_SWIPE_UP_MIN_DISTANCE_PX;
+  const swipeUpVerticalRatio = options.swipeUpVerticalRatio ?? DEFAULT_SWIPE_UP_VERTICAL_RATIO;
+  const clickSuppressWindowMs = options.clickSuppressWindowMs ?? DEFAULT_CLICK_SUPPRESS_WINDOW_MS;
+  const edgeInsets = options.edgeInsets ?? DEFAULT_SYSTEM_EDGE_INSETS;
+  const now = options.now ?? (() => Date.now());
+  const setTimer = options.setTimer ?? ((fn, ms) => globalThis.setTimeout(fn, ms));
+  const clearTimer = options.clearTimer ?? ((id) => globalThis.clearTimeout(id));
+
+  let activePointerId: number | null = null;
+  const activePointers = new Set<number>();
+  let startX = 0;
+  let startY = 0;
+  let startedInEdgeZone = false;
+  let pressed = false;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let longPressed = false;
+  let movedBeyondTolerance = false;
+  let leftTarget = false;
+  let multiTouchAborted = false;
+  let swipeHandled = false;
+  let suppressNextClickUntilMs: number | null = null;
+
+  function setPressed(next: boolean): void {
+    if (pressed === next) {
+      return;
+    }
+    pressed = next;
+    options.onPressedChange?.(next);
+  }
+
+  function clearPendingTimer(): void {
+    if (timerId !== null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+  }
+
+  function resetActivePointer(): void {
+    clearPendingTimer();
+    setPressed(false);
+    activePointerId = null;
+    startedInEdgeZone = false;
+    longPressed = false;
+    movedBeyondTolerance = false;
+    leftTarget = false;
+    multiTouchAborted = false;
+    swipeHandled = false;
+  }
+
+  function handleAbort(pointerId?: number): void {
+    if (pointerId !== undefined) {
+      activePointers.delete(pointerId);
+    } else {
+      activePointers.clear();
+    }
+    if (pointerId === undefined || activePointerId === pointerId) {
+      if (activePointerId !== null) {
+        suppressNextClickUntilMs = now() + clickSuppressWindowMs;
+      }
+      resetActivePointer();
+    }
+  }
+
+  function isUpwardSwipe(dx: number, dy: number): boolean {
+    const upwardDistance = -dy;
+    return (
+      upwardDistance >= swipeUpMinDistancePx &&
+      upwardDistance >= Math.abs(dx) * swipeUpVerticalRatio
+    );
+  }
+
+  return {
+    onPointerDown(sample) {
+      if (sample.button !== undefined && sample.button !== 0) {
+        return;
+      }
+
+      const hadActiveBefore = activePointerId !== null || activePointers.size > 0;
+      activePointers.add(sample.pointerId);
+
+      if (hadActiveBefore || activePointers.size > 1 || sample.isPrimary === false) {
+        multiTouchAborted = true;
+        clearPendingTimer();
+        setPressed(false);
+        suppressNextClickUntilMs = now() + clickSuppressWindowMs;
+        return;
+      }
+
+      // 新しい単一タッチ開始時に前回のワンショット抑止を確実にクリアして正常タップへ復帰する
+      suppressNextClickUntilMs = null;
+      resetActivePointer();
+      activePointerId = sample.pointerId;
+      startX = sample.clientX;
+      startY = sample.clientY;
+
+      if (options.getViewport) {
+        const activeEdgeInsets = options.getEdgeInsets ? options.getEdgeInsets() : edgeInsets;
+        startedInEdgeZone = isInSystemEdgeZone(
+          sample.clientX,
+          sample.clientY,
+          options.getViewport(),
+          activeEdgeInsets,
+        );
+      } else {
+        startedInEdgeZone = false;
+      }
+
+      setPressed(true);
+      timerId = setTimer(() => {
+        timerId = null;
+        if (activePointerId !== sample.pointerId) {
+          return;
+        }
+        longPressed = true;
+        setPressed(false);
+        suppressNextClickUntilMs = now() + clickSuppressWindowMs;
+        options.onLongPressCancel?.(sample.pointerId);
+      }, longPressCancelMs);
+    },
+
+    onExternalPointerDown(pointerId) {
+      if (activePointerId !== null && pointerId !== activePointerId) {
+        multiTouchAborted = true;
+        clearPendingTimer();
+        setPressed(false);
+        suppressNextClickUntilMs = now() + clickSuppressWindowMs;
+      }
+    },
+
+    onPointerMove(sample) {
+      if (activePointerId !== sample.pointerId || swipeHandled) {
+        return;
+      }
+      if (sample.isInsideTarget === false) {
+        leftTarget = true;
+        clearPendingTimer();
+        setPressed(false);
+      }
+      const dx = sample.clientX - startX;
+      const dy = sample.clientY - startY;
+      if (Math.hypot(dx, dy) > moveTolerancePx) {
+        movedBeyondTolerance = true;
+        clearPendingTimer();
+        setPressed(false);
+      }
+      if (!multiTouchAborted && !startedInEdgeZone && options.onSwipeUp && isUpwardSwipe(dx, dy)) {
+        swipeHandled = true;
+        suppressNextClickUntilMs = now() + clickSuppressWindowMs;
+        resetActivePointer();
+        options.onSwipeUp(sample.pointerId, "move");
+      }
+    },
+
+    onPointerUp(sample) {
+      activePointers.delete(sample.pointerId);
+      if (activePointerId !== sample.pointerId) {
+        return;
+      }
+
+      const dx = sample.clientX - startX;
+      const dy = sample.clientY - startY;
+      if (
+        !swipeHandled &&
+        !multiTouchAborted &&
+        !longPressed &&
+        !startedInEdgeZone &&
+        options.onSwipeUp &&
+        isUpwardSwipe(dx, dy)
+      ) {
+        swipeHandled = true;
+        suppressNextClickUntilMs = now() + clickSuppressWindowMs;
+        resetActivePointer();
+        options.onSwipeUp(sample.pointerId, "up");
+        return;
+      }
+
+      const didLongPress = longPressed;
+      const didSwipe = swipeHandled;
+      const didMultiTouch = multiTouchAborted;
+      const didMove = movedBeyondTolerance;
+      const releasedOutside = sample.isInsideTarget === false || leftTarget;
+      resetActivePointer();
+
+      if (didLongPress || didSwipe || didMultiTouch || didMove || releasedOutside) {
+        suppressNextClickUntilMs = now() + clickSuppressWindowMs;
+      }
+      if (!didLongPress && !didSwipe && !didMultiTouch && releasedOutside) {
+        options.onOutsideRelease?.(sample.pointerId);
+      }
+    },
+
+    onPointerLeave(pointerId) {
+      if (pointerId === undefined || activePointerId === pointerId) {
+        leftTarget = true;
+        clearPendingTimer();
+        setPressed(false);
+      }
+    },
+
+    onLostPointerCapture(pointerId) {
+      handleAbort(pointerId);
+    },
+
+    onPointerCancel(pointerId) {
+      handleAbort(pointerId);
+    },
+
+    consumeClickSuppression(detail = 1) {
+      // キーボード Enter/Space や TalkBack 等の非ポインター click は抑止しない
+      if (detail === 0) {
+        return false;
+      }
+      if (suppressNextClickUntilMs === null) {
+        return false;
+      }
+      const shouldSuppress = now() <= suppressNextClickUntilMs;
+      suppressNextClickUntilMs = null;
+      return shouldSuppress;
+    },
+
+    isPressed() {
+      return pressed;
+    },
+
+    hasPendingTimer() {
+      return timerId !== null;
+    },
+
+    isTracking() {
+      return activePointerId !== null || activePointers.size > 0;
+    },
+
+    cancel() {
+      activePointers.clear();
+      resetActivePointer();
+    },
+
+    dispose() {
+      activePointers.clear();
+      resetActivePointer();
+      suppressNextClickUntilMs = null;
+    },
+  };
 }

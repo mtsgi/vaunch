@@ -69,6 +69,8 @@ class MainActivity : BridgeActivity() {
     private var pendingRendererDidCrash: Boolean = false
     private var pendingFallbackUi: Boolean = false
     private var isRecoveringRenderer: Boolean = false
+    @Volatile
+    private var windowHasFocus: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val startedAt = SystemClock.elapsedRealtime()
@@ -384,9 +386,20 @@ class MainActivity : BridgeActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        windowHasFocus = hasFocus
         if (hasFocus && !isFinishing && !isDestroyed) {
             systemUiController.syncAppearance(resources.configuration)
         }
+    }
+
+    internal fun isEligibleForUserLaunch(): Boolean {
+        return HomeTargetCore.isHostActivityEligibleForUserLaunch(
+            isAvailable = !isShowingFallbackUi,
+            isFinishing = isFinishing,
+            isDestroyed = isDestroyed,
+            isResumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+            hasWindowFocus = windowHasFocus,
+        )
     }
 
     override fun onPause() {
@@ -401,6 +414,7 @@ class MainActivity : BridgeActivity() {
     }
 
     override fun onStop() {
+        windowHasFocus = false
         lastStopElapsedMs = SystemClock.elapsedRealtime()
         PackageChangeMonitor.onActivityBackground(activityId)
         wallpaperMonitor?.onActivityStop()

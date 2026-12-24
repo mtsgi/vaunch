@@ -7,7 +7,14 @@ import type {
 import { extractPackageNameFromComponent } from "./settings";
 
 export type IconPriority = "high" | "normal";
-export type IconScope = "home" | "drawer" | "sheet" | "metadata" | "favorites_settings";
+export type IconScope =
+  | "home"
+  | "drawer"
+  | "sheet"
+  | "metadata"
+  | "favorites_settings"
+  | "home_target_current"
+  | "home_target_picker";
 
 export interface IconDisplayRef {
   url: string;

@@ -3,6 +3,7 @@ import {
   createGhostClickGuard,
   createHomeGestureController,
   createLongPressController,
+  createSafeTapController,
   isInSystemEdgeZone,
 } from "./gestures";
 
@@ -441,5 +442,198 @@ describe("createGhostClickGuard", () => {
     nowMs += 500;
     expect(guard.isArmed()).toBe(false);
     expect(guard.consumeClickSuppression(1)).toBe(false);
+  });
+});
+
+describe("createHomeGestureController cross-element multi-touch", () => {
+  it("cancels blank long press and swipe when an external pointer starts on another element", () => {
+    const timers = createFakeTimers();
+    let swipeUps = 0;
+    let blankLongPresses = 0;
+
+    const ctrl = createHomeGestureController({
+      getViewport: () => ({ width: 390, height: 844 }),
+      onSwipeUp: () => {
+        swipeUps += 1;
+      },
+      onBlankLongPress: () => {
+        blankLongPresses += 1;
+      },
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onPointerDown(
+      { pointerId: 1, clientX: 200, clientY: 500, button: 0 },
+      { isBlankArea: true },
+    );
+    expect(ctrl.hasPendingTimer()).toBe(true);
+    // Second finger touches Clock/Date outside HomeScreen blank handler
+    ctrl.onExternalPointerDown(2);
+    expect(ctrl.hasPendingTimer()).toBe(false);
+    expect(ctrl.isTracking()).toBe(false);
+    timers.advanceBy(600);
+    expect(blankLongPresses).toBe(0);
+
+    // Moving/releasing the original finger must not open drawer
+    ctrl.onPointerMove({ pointerId: 1, clientX: 200, clientY: 380 });
+    ctrl.onPointerUp({ pointerId: 1, clientX: 200, clientY: 380 });
+    expect(swipeUps).toBe(0);
+
+    // Next single-finger gesture still works cleanly
+    ctrl.onPointerDown(
+      { pointerId: 3, clientX: 200, clientY: 500, button: 0 },
+      { isBlankArea: true },
+    );
+    ctrl.onPointerMove({ pointerId: 3, clientX: 200, clientY: 410 });
+    ctrl.onPointerUp({ pointerId: 3, clientX: 200, clientY: 410 });
+    expect(swipeUps).toBe(1);
+  });
+});
+
+describe("createSafeTapController", () => {
+  it("allows normal short tap, toggles pressed state, and never suppresses keyboard/TalkBack click (detail=0)", () => {
+    const timers = createFakeTimers();
+    const pressedHistory: boolean[] = [];
+
+    const ctrl = createSafeTapController({
+      getViewport: () => ({ width: 390, height: 844 }),
+      onPressedChange: (pressed) => {
+        pressedHistory.push(pressed);
+      },
+      now: timers.now,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onPointerDown({ pointerId: 1, clientX: 80, clientY: 160, button: 0, isPrimary: true });
+    expect(ctrl.isPressed()).toBe(true);
+    timers.advanceBy(120);
+    ctrl.onPointerUp({ pointerId: 1, clientX: 82, clientY: 162, isInsideTarget: true });
+    expect(ctrl.isPressed()).toBe(false);
+    expect(pressedHistory).toEqual([true, false]);
+    expect(ctrl.consumeClickSuppression(1)).toBe(false);
+    expect(ctrl.consumeClickSuppression(0)).toBe(false);
+  });
+
+  it("cancels and suppresses click on long press (>= 500ms) and recovers on the next short tap", () => {
+    const timers = createFakeTimers();
+    let longPressCancels = 0;
+
+    const ctrl = createSafeTapController({
+      longPressCancelMs: 500,
+      getViewport: () => ({ width: 390, height: 844 }),
+      onLongPressCancel: () => {
+        longPressCancels += 1;
+      },
+      now: timers.now,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onPointerDown({ pointerId: 1, clientX: 80, clientY: 160, button: 0, isPrimary: true });
+    expect(ctrl.isPressed()).toBe(true);
+    timers.advanceBy(500);
+    expect(ctrl.isPressed()).toBe(false);
+    expect(longPressCancels).toBe(1);
+
+    ctrl.onPointerUp({ pointerId: 1, clientX: 80, clientY: 160, isInsideTarget: true });
+    expect(ctrl.consumeClickSuppression(1)).toBe(true);
+    expect(ctrl.consumeClickSuppression(1)).toBe(false);
+
+    // Next normal short tap works immediately even if previous synthetic click never fired
+    ctrl.onPointerDown({ pointerId: 2, clientX: 80, clientY: 160, button: 0, isPrimary: true });
+    timers.advanceBy(500);
+    ctrl.onPointerUp({ pointerId: 2, clientX: 80, clientY: 160, isInsideTarget: true });
+    timers.advanceBy(40);
+    ctrl.onPointerDown({ pointerId: 3, clientX: 80, clientY: 160, button: 0, isPrimary: true });
+    timers.advanceBy(80);
+    ctrl.onPointerUp({ pointerId: 3, clientX: 80, clientY: 160, isInsideTarget: true });
+    expect(ctrl.consumeClickSuppression(1)).toBe(false);
+  });
+
+  it("suppresses click on move beyond tolerance, outside release, pointercancel, lostpointercapture, and cross-element multi-touch", () => {
+    const timers = createFakeTimers();
+    let outsideReleases = 0;
+
+    const ctrl = createSafeTapController({
+      moveTolerancePx: 10,
+      getViewport: () => ({ width: 390, height: 844 }),
+      onOutsideRelease: () => {
+        outsideReleases += 1;
+      },
+      now: timers.now,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    // 1. Move outside bounds & release outside
+    ctrl.onPointerDown({ pointerId: 1, clientX: 80, clientY: 160, button: 0, isPrimary: true });
+    ctrl.onPointerMove({ pointerId: 1, clientX: 85, clientY: 160, isInsideTarget: false });
+    expect(ctrl.isPressed()).toBe(false);
+    ctrl.onPointerUp({ pointerId: 1, clientX: 85, clientY: 160, isInsideTarget: false });
+    expect(outsideReleases).toBe(1);
+    expect(ctrl.consumeClickSuppression(1)).toBe(true);
+    expect(ctrl.consumeClickSuppression(0)).toBe(false);
+
+    // 2. Cross-element multi-touch (second finger on Date or Home blank area)
+    ctrl.onPointerDown({ pointerId: 2, clientX: 80, clientY: 160, button: 0, isPrimary: true });
+    expect(ctrl.isPressed()).toBe(true);
+    ctrl.onExternalPointerDown(3);
+    expect(ctrl.isPressed()).toBe(false);
+    expect(ctrl.hasPendingTimer()).toBe(false);
+    ctrl.onPointerUp({ pointerId: 2, clientX: 80, clientY: 160, isInsideTarget: true });
+    expect(ctrl.consumeClickSuppression(1)).toBe(true);
+
+    // 3. pointercancel clears pressed/timer and recovers cleanly on next tap
+    ctrl.onPointerDown({ pointerId: 4, clientX: 80, clientY: 160, button: 0, isPrimary: true });
+    ctrl.onPointerCancel(4);
+    expect(ctrl.isPressed()).toBe(false);
+    expect(ctrl.isTracking()).toBe(false);
+    expect(ctrl.consumeClickSuppression(1)).toBe(true);
+
+    // 4. lostpointercapture clears pressed/timer and suppresses stray click
+    ctrl.onPointerDown({ pointerId: 5, clientX: 80, clientY: 160, button: 0, isPrimary: true });
+    ctrl.onLostPointerCapture(5);
+    expect(ctrl.isPressed()).toBe(false);
+    expect(ctrl.isTracking()).toBe(false);
+    expect(ctrl.consumeClickSuppression(1)).toBe(true);
+
+    // 5. Recovery: next normal tap succeeds
+    ctrl.onPointerDown({ pointerId: 6, clientX: 80, clientY: 160, button: 0, isPrimary: true });
+    timers.advanceBy(60);
+    ctrl.onPointerUp({ pointerId: 6, clientX: 80, clientY: 160, isInsideTarget: true });
+    expect(ctrl.consumeClickSuppression(1)).toBe(false);
+  });
+
+  it("triggers onSwipeUp when swiping upward from clock/date outside OS edge zones and suppresses click", () => {
+    const timers = createFakeTimers();
+    let swipeUps = 0;
+
+    const ctrl = createSafeTapController({
+      getViewport: () => ({ width: 390, height: 844 }),
+      getEdgeInsets: () => ({ left: 24, right: 24, top: 40, bottom: 40 }),
+      onSwipeUp: () => {
+        swipeUps += 1;
+      },
+      now: timers.now,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    // Swipe up starting inside safe zone -> opens drawer once and suppresses click
+    ctrl.onPointerDown({ pointerId: 1, clientX: 120, clientY: 220, button: 0, isPrimary: true });
+    ctrl.onPointerMove({ pointerId: 1, clientX: 122, clientY: 140, isInsideTarget: false });
+    expect(swipeUps).toBe(1);
+    expect(ctrl.isPressed()).toBe(false);
+    ctrl.onPointerUp({ pointerId: 1, clientX: 122, clientY: 130, isInsideTarget: false });
+    expect(swipeUps).toBe(1);
+    expect(ctrl.consumeClickSuppression(1)).toBe(true);
+
+    // Swipe up starting in top OS edge zone -> does NOT open drawer
+    ctrl.onPointerDown({ pointerId: 2, clientX: 120, clientY: 20, button: 0, isPrimary: true });
+    ctrl.onPointerMove({ pointerId: 2, clientX: 120, clientY: -50, isInsideTarget: false });
+    ctrl.onPointerUp({ pointerId: 2, clientX: 120, clientY: -60, isInsideTarget: false });
+    expect(swipeUps).toBe(1);
   });
 });

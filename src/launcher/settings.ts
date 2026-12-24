@@ -1,6 +1,6 @@
 import type { IconMaskShape, LauncherApp } from "../plugins/launcher";
 
-export const SETTINGS_SCHEMA_VERSION = 3;
+export const SETTINGS_SCHEMA_VERSION = 4;
 export const SETTINGS_MIRROR_STORAGE_KEY = "vaunch.settings.mirror.v1";
 
 export type FavoritesAlign = "top" | "center" | "bottom";
@@ -9,6 +9,7 @@ export type ItemSizePreset = "small" | "medium" | "large";
 export type HomeBackgroundMode = "solid" | "wallpaper";
 export type WallpaperTextColorMode = "auto" | "white" | "black";
 export type WallpaperOverlayMode = "auto" | "manual";
+export type HomeLaunchTargetMode = "auto" | "app" | "disabled";
 export type { IconMaskShape };
 
 export const DEFAULT_ACCENT_COLOR = "#42B883";
@@ -23,9 +24,27 @@ export interface FavoriteEntry {
   isWebApk?: boolean;
 }
 
+export type HomeLaunchTarget =
+  | { mode: "auto" }
+  | { mode: "disabled" }
+  | {
+      mode: "app";
+      /** Android ComponentName (flattenToString 形式)。一意識別子。 */
+      componentName: string;
+      /** 利用不可・アンインストール時に設定画面へ表示するフォールバック名（ログ出力禁止）。 */
+      label?: string;
+      /** 利用不可時に WebAPK の WEB タグを補助表示するためのフラグ。 */
+      isWebApk?: boolean;
+    };
+
 export interface HomeSettingsV1 {
   favorites: FavoriteEntry[];
   favoritesAlign: FavoritesAlign;
+}
+
+export interface HomeSettingsV4 extends HomeSettingsV1 {
+  clockLaunchTarget: HomeLaunchTarget;
+  dateLaunchTarget: HomeLaunchTarget;
 }
 
 export interface AppearanceSettingsV2 {
@@ -68,7 +87,14 @@ export interface VaunchSettingsV3 {
   background: BackgroundSettingsV3;
 }
 
-export type VaunchSettings = VaunchSettingsV3;
+export interface VaunchSettingsV4 {
+  schemaVersion: 4;
+  home: HomeSettingsV4;
+  appearance: AppearanceSettingsV2;
+  background: BackgroundSettingsV3;
+}
+
+export type VaunchSettings = VaunchSettingsV4;
 
 export type SettingsParseStatus = "ok" | "empty" | "sanitized" | "corrupt" | "unsupported_version";
 
@@ -130,6 +156,10 @@ export function normalizeStoredOverlayOpacity(raw: unknown): number | null {
   return raw;
 }
 
+export function createDefaultHomeLaunchTarget(): HomeLaunchTarget {
+  return { mode: "auto" };
+}
+
 export function createDefaultAppearanceSettings(): AppearanceSettingsV2 {
   return {
     theme: "system",
@@ -155,6 +185,8 @@ export function createDefaultSettings(): VaunchSettings {
     home: {
       favorites: [],
       favoritesAlign: "bottom",
+      clockLaunchTarget: createDefaultHomeLaunchTarget(),
+      dateLaunchTarget: createDefaultHomeLaunchTarget(),
     },
     appearance: createDefaultAppearanceSettings(),
     background: createDefaultBackgroundSettings(),
@@ -170,6 +202,26 @@ export function cloneFavoriteEntry(entry: FavoriteEntry): FavoriteEntry {
   }
   if (entry.isWebApk !== undefined) {
     cloned.isWebApk = entry.isWebApk;
+  }
+  return cloned;
+}
+
+export function cloneHomeLaunchTarget(target: HomeLaunchTarget): HomeLaunchTarget {
+  if (target.mode === "auto") {
+    return { mode: "auto" };
+  }
+  if (target.mode === "disabled") {
+    return { mode: "disabled" };
+  }
+  const cloned: HomeLaunchTarget = {
+    mode: "app",
+    componentName: target.componentName,
+  };
+  if (target.label !== undefined) {
+    cloned.label = target.label;
+  }
+  if (target.isWebApk !== undefined) {
+    cloned.isWebApk = target.isWebApk;
   }
   return cloned;
 }
@@ -199,10 +251,22 @@ export function cloneSettings(settings: VaunchSettings): VaunchSettings {
     home: {
       favorites: settings.home.favorites.map(cloneFavoriteEntry),
       favoritesAlign: settings.home.favoritesAlign,
+      clockLaunchTarget: cloneHomeLaunchTarget(settings.home.clockLaunchTarget),
+      dateLaunchTarget: cloneHomeLaunchTarget(settings.home.dateLaunchTarget),
     },
     appearance: cloneAppearanceSettings(settings.appearance),
     background: cloneBackgroundSettings(settings.background),
   };
+}
+
+export function areHomeLaunchTargetsEquivalent(a: HomeLaunchTarget, b: HomeLaunchTarget): boolean {
+  if (a.mode !== b.mode) {
+    return false;
+  }
+  if (a.mode === "app" && b.mode === "app") {
+    return a.componentName === b.componentName && a.label === b.label && a.isWebApk === b.isWebApk;
+  }
+  return true;
 }
 
 export function areAppearanceSettingsEquivalent(
@@ -247,6 +311,12 @@ export function areSettingsEquivalent(a: VaunchSettings, b: VaunchSettings): boo
   if (a.home.favoritesAlign !== b.home.favoritesAlign) {
     return false;
   }
+  if (!areHomeLaunchTargetsEquivalent(a.home.clockLaunchTarget, b.home.clockLaunchTarget)) {
+    return false;
+  }
+  if (!areHomeLaunchTargetsEquivalent(a.home.dateLaunchTarget, b.home.dateLaunchTarget)) {
+    return false;
+  }
   if (!areAppearanceSettingsEquivalent(a.appearance, b.appearance)) {
     return false;
   }
@@ -273,7 +343,7 @@ export function serializeSettings(settings: VaunchSettings): string {
 }
 
 /**
- * 段階的マイグレーション（v1 -> v2 -> v3）用エントリポイント。
+ * 段階的マイグレーション（v1 -> v2 -> v3 -> v4）用エントリポイント。
  */
 function migrateRawObjectToCurrent(
   rawObj: Record<string, unknown>,
@@ -303,6 +373,24 @@ function migrateRawObjectToCurrent(
       version = 3;
       continue;
     }
+    if (version === 3) {
+      // v3 -> v4: 時計・日付のタップ動作を初期値（双方とも auto）で補完し、
+      // 既存のお気に入り・外観・壁紙設定をそのまま引き継ぐ
+      const nextHome = isPlainObject(current.home)
+        ? {
+            ...current.home,
+            clockLaunchTarget: createDefaultHomeLaunchTarget(),
+            dateLaunchTarget: createDefaultHomeLaunchTarget(),
+          }
+        : current.home;
+      current = {
+        ...current,
+        schemaVersion: 4,
+        home: nextHome,
+      };
+      version = 4;
+      continue;
+    }
     version += 1;
     current = {
       ...current,
@@ -310,6 +398,56 @@ function migrateRawObjectToCurrent(
     };
   }
   return current;
+}
+
+function sanitizeHomeLaunchTarget(
+  raw: unknown,
+  fieldPath: string,
+  sanitizedFields: Set<string>,
+): HomeLaunchTarget {
+  if (!isPlainObject(raw) || typeof raw.mode !== "string") {
+    sanitizedFields.add(fieldPath);
+    return createDefaultHomeLaunchTarget();
+  }
+  if (raw.mode === "auto") {
+    return { mode: "auto" };
+  }
+  if (raw.mode === "disabled") {
+    return { mode: "disabled" };
+  }
+  if (raw.mode === "app") {
+    if (typeof raw.componentName !== "string") {
+      sanitizedFields.add(fieldPath);
+      return createDefaultHomeLaunchTarget();
+    }
+    const componentName = raw.componentName.trim();
+    if (componentName.length === 0) {
+      sanitizedFields.add(fieldPath);
+      return createDefaultHomeLaunchTarget();
+    }
+    const target: HomeLaunchTarget = {
+      mode: "app",
+      componentName,
+    };
+    if (raw.label !== undefined) {
+      if (typeof raw.label === "string" && raw.label.trim().length > 0) {
+        target.label = raw.label.trim();
+      } else {
+        sanitizedFields.add(fieldPath);
+      }
+    }
+    if (raw.isWebApk !== undefined) {
+      if (typeof raw.isWebApk === "boolean") {
+        target.isWebApk = raw.isWebApk;
+      } else {
+        sanitizedFields.add(fieldPath);
+      }
+    }
+    return target;
+  }
+
+  sanitizedFields.add(fieldPath);
+  return createDefaultHomeLaunchTarget();
 }
 
 /**
@@ -375,6 +513,8 @@ export function parseAndMigrateSettings(raw: string | null): SettingsParseResult
 
   let favoritesAlign: FavoritesAlign = defaults.home.favoritesAlign;
   const favorites: FavoriteEntry[] = [];
+  let clockLaunchTarget: HomeLaunchTarget = defaults.home.clockLaunchTarget;
+  let dateLaunchTarget: HomeLaunchTarget = defaults.home.dateLaunchTarget;
 
   if (!isPlainObject(migrated.home)) {
     sanitizedFields.add("home");
@@ -423,6 +563,17 @@ export function parseAndMigrateSettings(raw: string | null): SettingsParseResult
         favorites.push(entry);
       }
     }
+
+    clockLaunchTarget = sanitizeHomeLaunchTarget(
+      rawHome.clockLaunchTarget,
+      "home.clockLaunchTarget",
+      sanitizedFields,
+    );
+    dateLaunchTarget = sanitizeHomeLaunchTarget(
+      rawHome.dateLaunchTarget,
+      "home.dateLaunchTarget",
+      sanitizedFields,
+    );
   }
 
   const appearance: AppearanceSettingsV2 = createDefaultAppearanceSettings();
@@ -522,6 +673,8 @@ export function parseAndMigrateSettings(raw: string | null): SettingsParseResult
       home: {
         favorites,
         favoritesAlign,
+        clockLaunchTarget,
+        dateLaunchTarget,
       },
       appearance,
       background,
@@ -687,6 +840,85 @@ export function setFavoritesAlign(settings: VaunchSettings, align: FavoritesAlig
     home: {
       ...settings.home,
       favoritesAlign: align,
+    },
+  };
+}
+
+export function createHomeLaunchTargetFromApp(app: LauncherApp): HomeLaunchTarget {
+  const target: HomeLaunchTarget = {
+    mode: "app",
+    componentName: app.componentName,
+    label: app.label,
+  };
+  if (app.isWebApk) {
+    target.isWebApk = true;
+  }
+  return target;
+}
+
+function normalizeHomeLaunchTargetForMutation(target: HomeLaunchTarget): HomeLaunchTarget | null {
+  if (target.mode === "auto") {
+    return { mode: "auto" };
+  }
+  if (target.mode === "disabled") {
+    return { mode: "disabled" };
+  }
+  if (target.mode === "app") {
+    const componentName = target.componentName.trim();
+    if (componentName.length === 0) {
+      return null;
+    }
+    const normalized: HomeLaunchTarget = {
+      mode: "app",
+      componentName,
+    };
+    if (typeof target.label === "string" && target.label.trim().length > 0) {
+      normalized.label = target.label.trim();
+    }
+    if (typeof target.isWebApk === "boolean") {
+      normalized.isWebApk = target.isWebApk;
+    }
+    return normalized;
+  }
+  return null;
+}
+
+export function setClockLaunchTarget(
+  settings: VaunchSettings,
+  target: HomeLaunchTarget,
+): VaunchSettings {
+  const normalized = normalizeHomeLaunchTargetForMutation(target);
+  if (
+    normalized === null ||
+    areHomeLaunchTargetsEquivalent(settings.home.clockLaunchTarget, normalized)
+  ) {
+    return settings;
+  }
+  return {
+    ...settings,
+    home: {
+      ...settings.home,
+      clockLaunchTarget: normalized,
+    },
+  };
+}
+
+export function setDateLaunchTarget(
+  settings: VaunchSettings,
+  target: HomeLaunchTarget,
+): VaunchSettings {
+  const normalized = normalizeHomeLaunchTargetForMutation(target);
+  if (
+    normalized === null ||
+    areHomeLaunchTargetsEquivalent(settings.home.dateLaunchTarget, normalized)
+  ) {
+    return settings;
+  }
+  return {
+    ...settings,
+    home: {
+      ...settings.home,
+      dateLaunchTarget: normalized,
     },
   };
 }

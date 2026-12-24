@@ -7,7 +7,13 @@ export type ActiveLayer =
   | "metadata"
   | "sheet";
 
-export type SettingsSubpage = "favorites" | "appearance" | "background" | "background_preview";
+export type SettingsSubpage =
+  | "favorites"
+  | "appearance"
+  | "background"
+  | "background_preview"
+  | "clock_target"
+  | "date_target";
 
 export type MetadataReturnTarget = "home" | "drawer";
 

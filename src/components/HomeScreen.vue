@@ -5,6 +5,7 @@ import {
   createHomeGestureController,
   type EdgeExclusionInsets,
 } from "../launcher/gestures";
+import type { HomeTargetErrorBannerState, ResolvedHomeLaunchTarget } from "../launcher/homeTargets";
 import type { IconDisplayMap } from "../launcher/iconLoader";
 import type { SettingsPersistenceSnapshot } from "../launcher/settingsSync";
 import {
@@ -14,7 +15,7 @@ import {
   VAUNCH_INSETS_EVENT,
 } from "../launcher/viewport";
 import type { ResolvedWallpaperVisual } from "../launcher/wallpaper";
-import type { LauncherApp } from "../plugins/launcher";
+import type { HomeTargetKind, LauncherApp } from "../plugins/launcher";
 import type { AppIconEventPayload } from "./AppIcon.vue";
 import AppRow from "./AppRow.vue";
 import ClockDisplay from "./ClockDisplay.vue";
@@ -28,9 +29,14 @@ const {
   homeItemSize = "medium",
   wallpaperActive = false,
   wallpaperVisual = null,
+  clockInteractive = false,
+  dateInteractive = false,
+  clockResolved = null,
+  dateResolved = null,
   active,
   hidden = false,
   errorMessage,
+  homeTargetError = null,
   settingsSnapshot,
   isLoading,
   androidPlatform,
@@ -42,9 +48,14 @@ const {
   homeItemSize?: "small" | "medium" | "large";
   wallpaperActive?: boolean;
   wallpaperVisual?: ResolvedWallpaperVisual | null;
+  clockInteractive?: boolean;
+  dateInteractive?: boolean;
+  clockResolved?: ResolvedHomeLaunchTarget | null;
+  dateResolved?: ResolvedHomeLaunchTarget | null;
   active: boolean;
   hidden?: boolean;
   errorMessage: string | null;
+  homeTargetError?: HomeTargetErrorBannerState | null;
   settingsSnapshot: SettingsPersistenceSnapshot;
   isLoading: boolean;
   androidPlatform: boolean;
@@ -53,6 +64,10 @@ const {
 const emit = defineEmits<{
   openDrawer: [];
   openSettings: [];
+  tapClock: [];
+  tapDate: [];
+  openHomeTargetSettings: [kind: HomeTargetKind];
+  dismissHomeTargetError: [];
   launchApp: [app: LauncherApp];
   openActionSheet: [app: LauncherApp];
   refreshApps: [];
@@ -81,16 +96,19 @@ function handleNativeInsetsUpdate(event: Event): void {
   }
 }
 
+function getDynamicEdgeInsets(): EdgeExclusionInsets {
+  return resolveDynamicEdgeExclusionInsets(nativeGestureInsets, {
+    width: typeof window !== "undefined" ? window.innerWidth : 0,
+    height: typeof window !== "undefined" ? window.innerHeight : 0,
+  });
+}
+
 const homeGesture = createHomeGestureController({
   getViewport: () => ({
     width: typeof window !== "undefined" ? window.innerWidth : 0,
     height: typeof window !== "undefined" ? window.innerHeight : 0,
   }),
-  getEdgeInsets: () =>
-    resolveDynamicEdgeExclusionInsets(nativeGestureInsets, {
-      width: typeof window !== "undefined" ? window.innerWidth : 0,
-      height: typeof window !== "undefined" ? window.innerHeight : 0,
-    }),
+  getEdgeInsets: getDynamicEdgeInsets,
   onSwipeUp: () => {
     releaseCaptureIfNeeded();
     detachWindowListeners();
@@ -135,6 +153,7 @@ function detachWindowListeners(): void {
     return;
   }
   windowListenersAttached = false;
+  window.removeEventListener("pointerdown", handleWindowPointerDown, true);
   window.removeEventListener("pointerup", handleWindowPointerUp, true);
   window.removeEventListener("pointercancel", handleWindowPointerCancel, true);
   window.removeEventListener("blur", handleWindowBlur);
@@ -145,6 +164,7 @@ function attachWindowListeners(): void {
     return;
   }
   windowListenersAttached = true;
+  window.addEventListener("pointerdown", handleWindowPointerDown, true);
   window.addEventListener("pointerup", handleWindowPointerUp, true);
   window.addEventListener("pointercancel", handleWindowPointerCancel, true);
   window.addEventListener("blur", handleWindowBlur);
@@ -155,6 +175,12 @@ function syncTrackingCleanup(pointerId?: number): void {
     releaseCaptureIfNeeded(pointerId);
     detachWindowListeners();
   }
+}
+
+function handleWindowPointerDown(event: PointerEvent): void {
+  // 空白領域を押下中に時計・日付等の別要素へ 2 本目の指が触れたマルチタッチを即時キャンセルする
+  homeGesture.onExternalPointerDown(event.pointerId);
+  syncTrackingCleanup(event.pointerId);
 }
 
 function handleWindowPointerUp(event: PointerEvent): void {
@@ -406,7 +432,12 @@ function handleContextMenu(event: MouseEvent): void {
         @reset-unsupported="emit('resetUnsupportedSettings')"
       />
 
-      <div v-if="errorMessage" class="inline-banner inline-banner--error" role="alert">
+      <div
+        v-if="errorMessage"
+        class="inline-banner inline-banner--error"
+        data-home-non-blank
+        role="alert"
+      >
         <span class="inline-banner-text">{{ errorMessage }}</span>
         <div class="inline-banner-actions">
           <button
@@ -422,9 +453,42 @@ function handleContextMenu(event: MouseEvent): void {
         </div>
       </div>
 
+      <div
+        v-if="homeTargetError"
+        class="inline-banner inline-banner--error"
+        data-home-non-blank
+        data-home-target-error
+        role="alert"
+      >
+        <span class="inline-banner-text">{{ homeTargetError.message }}</span>
+        <div class="inline-banner-actions">
+          <button
+            type="button"
+            class="text-btn"
+            @click="emit('openHomeTargetSettings', homeTargetError.kind)"
+          >
+            設定を開く
+          </button>
+          <button type="button" class="text-btn" @click="emit('dismissHomeTargetError')">
+            閉じる
+          </button>
+        </div>
+      </div>
+
       <div class="home-body">
         <div class="home-clock-column" data-home-non-blank>
-          <ClockDisplay :now="now" />
+          <ClockDisplay
+            :now="now"
+            :active="active"
+            :clock-interactive="clockInteractive"
+            :date-interactive="dateInteractive"
+            :clock-resolved="clockResolved"
+            :date-resolved="dateResolved"
+            :get-edge-insets="getDynamicEdgeInsets"
+            @tap-clock="emit('tapClock')"
+            @tap-date="emit('tapDate')"
+            @swipe-up="emit('openDrawer')"
+          />
         </div>
 
         <div

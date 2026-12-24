@@ -382,4 +382,45 @@ describe("launcher navigation state machine", () => {
       hideUnderlyingScreens: false,
     });
   });
+
+  it("supports clock_target and date_target subpages with Back, HOME reset, launch reset, and wallpaper preview non-interference", () => {
+    for (const subpage of ["clock_target", "date_target"] as const) {
+      let state = openSettingsState(createInitialNavigationState());
+      const seqBefore = state.userNavigationSeq;
+      state = openSettingsSubpageState(state, subpage);
+      expect(getActiveLayer(state)).toBe("settings_subpage");
+      expect(state.settingsSubpage).toBe(subpage);
+      expect(state.userNavigationSeq).toBeGreaterThan(seqBefore);
+      expect(resolveWallpaperPreviewRenderPolicy(state, { hasPreviewDraft: false })).toEqual({
+        showBackgroundSettings: false,
+        showWallpaperPreview: false,
+        hideUnderlyingScreens: false,
+      });
+
+      // Back 1 -> settings top
+      const back1 = resolveBackAction(state);
+      expect(back1.outcome).toBe("closed_settings_subpage");
+      expect(getActiveLayer(back1.next)).toBe("settings");
+      expect(back1.next.settingsSubpage).toBeNull();
+
+      // Back 2 -> home
+      const back2 = resolveBackAction(back1.next);
+      expect(back2.outcome).toBe("closed_settings");
+      expect(getActiveLayer(back2.next)).toBe("home");
+
+      // Explicit HOME Intent from target subpage -> home
+      const reopened = openSettingsSubpageState(openSettingsState(back2.next), subpage);
+      const homeReset = applyExplicitHomeIntent(reopened, { seq: 40 });
+      expect(homeReset.applied).toBe(true);
+      expect(getActiveLayer(homeReset.next)).toBe("home");
+      expect(homeReset.next.settingsOpen).toBe(false);
+      expect(homeReset.next.settingsSubpage).toBeNull();
+
+      // applyLaunchSuccessReset from target subpage -> home
+      const launchReset = applyLaunchSuccessReset(reopened);
+      expect(getActiveLayer(launchReset)).toBe("home");
+      expect(launchReset.settingsOpen).toBe(false);
+      expect(launchReset.settingsSubpage).toBeNull();
+    }
+  });
 });

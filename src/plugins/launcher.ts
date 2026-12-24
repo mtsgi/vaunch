@@ -194,6 +194,20 @@ export interface ApplyNativeAppearanceResult {
   unavailableReason: WallpaperUnavailableReason;
 }
 
+export type HomeTargetKind = "clock" | "date";
+
+export type HomeTargetLaunchMode = "manual" | "auto" | "fallback_auto";
+
+export interface LaunchHomeTargetOptions {
+  kind: HomeTargetKind;
+  preferredComponentName?: string;
+}
+
+export interface LaunchHomeTargetResult {
+  mode: HomeTargetLaunchMode;
+  componentName: string;
+}
+
 export interface LauncherPlugin {
   getApps(options?: GetAppsOptions): Promise<GetAppsResult>;
   getAppIcons(options: GetAppIconsOptions): Promise<GetAppIconsResult>;
@@ -204,6 +218,7 @@ export interface LauncherPlugin {
     packageNames: string[];
   }): Promise<{ entries: Record<string, WebApkSummaryEntry> }>;
   launchApp(options: { componentName: string }): Promise<void>;
+  launchHomeTarget(options: LaunchHomeTargetOptions): Promise<LaunchHomeTargetResult>;
   openAppInfo(options: { componentName?: string; packageName: string }): Promise<void>;
   openHomeSettings(): Promise<void>;
   consumePendingHomeIntent(): Promise<PendingHomeIntentResult>;
