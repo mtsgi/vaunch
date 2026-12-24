@@ -1435,6 +1435,23 @@ async function handleLaunchApp(app: LauncherApp): Promise<void> {
   }
 }
 
+function cancelPendingHomeTargetLaunch(): void {
+  const cancelledRequestId = appLaunchCoordinator.cancelInFlightHomeTarget();
+  if (cancelledRequestId !== null && androidPlatform) {
+    void Launcher.cancelHomeTargetLaunch({ requestId: cancelledRequestId }).catch(() => {
+      // キャンセル通知失敗でもネイティブ側のライフサイクル判定および JS 側トークン検証で保護する
+    });
+  }
+}
+
+watch(
+  () => [nav.value.userNavigationSeq, activeLayer.value] as const,
+  () => {
+    cancelPendingHomeTargetLaunch();
+  },
+  { flush: "sync" },
+);
+
 async function handleTapHomeTarget(kind: HomeTargetKind): Promise<void> {
   const target = kind === "clock" ? clockLaunchTarget.value : dateLaunchTarget.value;
   if (target.mode === "disabled" || activeLayer.value !== "home") {
@@ -1457,7 +1474,9 @@ async function handleTapHomeTarget(kind: HomeTargetKind): Promise<void> {
     // 手動指定時は JS 側の available / unavailable / unknown 状態にかかわらず常に
     // preferredComponentName をネイティブ側へ渡し、LauncherApps を最終正本として判定する
     const result = await Launcher.launchHomeTarget(
-      target.mode === "app" ? { kind, preferredComponentName: target.componentName } : { kind },
+      target.mode === "app"
+        ? { kind, preferredComponentName: target.componentName, requestId: token.id }
+        : { kind, requestId: token.id },
     );
     appLaunchCoordinator.finish(token, true);
     emitPerf(
@@ -2381,6 +2400,9 @@ function handleHomeIntentEvent(
     fromPendingSync,
     expectedUserNavigationSeq,
   });
+  if (reason === "reset_to_home" || reason === "already_home") {
+    cancelPendingHomeTargetLaunch();
+  }
   if (applied) {
     previewAccentColor.value = null;
     previewSessionController.close();
@@ -2666,6 +2688,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   isUnmounted = true;
+  cancelPendingHomeTargetLaunch();
   appLaunchCoordinator.dispose();
   drawerTransitionController.dispose();
   iconLoader.dispose();

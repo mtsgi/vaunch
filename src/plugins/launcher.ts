@@ -201,6 +201,7 @@ export type HomeTargetLaunchMode = "manual" | "auto" | "fallback_auto";
 export interface LaunchHomeTargetOptions {
   kind: HomeTargetKind;
   preferredComponentName?: string;
+  requestId?: number;
 }
 
 export interface LaunchHomeTargetResult {
@@ -219,6 +220,7 @@ export interface LauncherPlugin {
   }): Promise<{ entries: Record<string, WebApkSummaryEntry> }>;
   launchApp(options: { componentName: string }): Promise<void>;
   launchHomeTarget(options: LaunchHomeTargetOptions): Promise<LaunchHomeTargetResult>;
+  cancelHomeTargetLaunch(options?: { requestId?: number }): Promise<void>;
   openAppInfo(options: { componentName?: string; packageName: string }): Promise<void>;
   openHomeSettings(): Promise<void>;
   consumePendingHomeIntent(): Promise<PendingHomeIntentResult>;

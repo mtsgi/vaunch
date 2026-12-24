@@ -61,6 +61,11 @@ export interface AppLaunchCoordinator {
     activeLayer: ActiveLayer;
   }): LaunchAttemptToken | null;
   finish(token: LaunchAttemptToken, succeeded: boolean): boolean;
+  /**
+   * 進行中の時計／日付起動をキャンセル済みとしてマークし、ネイティブ側へ通知すべき requestId を返す。
+   * 単一フライト制御 (inFlightToken) はネイティブ応答の finish() まで維持する。
+   */
+  cancelInFlightHomeTarget(): number | null;
   isInFlight(): boolean;
   isBusy(): boolean;
   /**
@@ -70,7 +75,7 @@ export interface AppLaunchCoordinator {
   onActivityResume(): void;
   /**
    * 非同期起動の完了時に、画面リセットやエラー表示を行ってよいか判定する。
-   * 開始後にユーザー画面遷移（userNavigationSeq 変化）やレイヤー変更、アンマウントが
+   * 開始後にキャンセル・ユーザー画面遷移（userNavigationSeq 変化）・レイヤー変更・アンマウントが
    * 起きていた場合は遅延応答による意図しない画面操作を防ぐ。
    */
   shouldApplyOutcome(
@@ -187,8 +192,8 @@ export function formatHomeTargetAriaLabel(
 
 /**
  * 時計・日付の起動失敗をインラインバナー向けに整形する。
- * ホスト Activity のフォーカス喪失・非アクティブによる抑止 (ACTIVITY_NOT_FOREGROUND) は
- * ユーザー操作の競合保護のため null を返し、不要なエラー表示を行わない。
+ * ホスト Activity のフォーカス喪失・非アクティブによる抑止 (ACTIVITY_NOT_FOREGROUND) や
+ * ユーザー操作による明示キャンセル (LAUNCH_CANCELLED) は不要なエラー表示を行わないため null を返す。
  */
 export function formatHomeTargetLaunchError(
   kind: HomeTargetKind,
@@ -199,7 +204,7 @@ export function formatHomeTargetLaunchError(
   },
 ): FormattedHomeTargetLaunchError | null {
   const code = getPluginErrorCode(error);
-  if (code === "ACTIVITY_NOT_FOREGROUND") {
+  if (code === "ACTIVITY_NOT_FOREGROUND" || code === "LAUNCH_CANCELLED") {
     return null;
   }
 
@@ -246,6 +251,7 @@ export function createAppLaunchCoordinator(
   let nextId = 0;
   let inFlightToken: LaunchAttemptToken | null = null;
   let cooldownUntilMs: number | null = null;
+  const cancelledTokenIds = new Set<number>();
 
   return {
     tryBegin(context) {
@@ -259,6 +265,14 @@ export function createAppLaunchCoordinator(
         cooldownUntilMs = null;
       }
       nextId += 1;
+      if (cancelledTokenIds.size > 16) {
+        const pruneBefore = nextId - 8;
+        for (const id of cancelledTokenIds) {
+          if (id < pruneBefore) {
+            cancelledTokenIds.delete(id);
+          }
+        }
+      }
       const token: LaunchAttemptToken = {
         id: nextId,
         kind: context.kind,
@@ -274,8 +288,23 @@ export function createAppLaunchCoordinator(
         return false;
       }
       inFlightToken = null;
-      cooldownUntilMs = succeeded && cooldownMs > 0 ? now() + cooldownMs : null;
+      const wasCancelled = cancelledTokenIds.has(token.id);
+      cooldownUntilMs = succeeded && !wasCancelled && cooldownMs > 0 ? now() + cooldownMs : null;
       return true;
+    },
+
+    cancelInFlightHomeTarget() {
+      if (
+        inFlightToken === null ||
+        (inFlightToken.kind !== "clock" && inFlightToken.kind !== "date")
+      ) {
+        return null;
+      }
+      if (cancelledTokenIds.has(inFlightToken.id)) {
+        return null;
+      }
+      cancelledTokenIds.add(inFlightToken.id);
+      return inFlightToken.id;
     },
 
     isInFlight() {
@@ -301,7 +330,7 @@ export function createAppLaunchCoordinator(
     },
 
     shouldApplyOutcome(token, current) {
-      if (current.isUnmounted) {
+      if (current.isUnmounted || cancelledTokenIds.has(token.id)) {
         return false;
       }
       return current.navSeq === token.navSeq && current.activeLayer === token.activeLayer;
@@ -310,6 +339,7 @@ export function createAppLaunchCoordinator(
     dispose() {
       inFlightToken = null;
       cooldownUntilMs = null;
+      cancelledTokenIds.clear();
     },
   };
 }

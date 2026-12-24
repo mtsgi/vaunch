@@ -95,11 +95,18 @@ describe("resolveHomeLaunchTarget & formatting", () => {
     expect(restoredRes.displayLabel).toBe("My Clock Restored");
   });
 
-  it("formats launch errors appropriately and suppresses ACTIVITY_NOT_FOREGROUND", () => {
+  it("formats launch errors appropriately and suppresses ACTIVITY_NOT_FOREGROUND and LAUNCH_CANCELLED", () => {
     expect(
       formatHomeTargetLaunchError(
         "clock",
         { code: "ACTIVITY_NOT_FOREGROUND", message: "Not focused" },
+        { androidPlatform: true },
+      ),
+    ).toBeNull();
+    expect(
+      formatHomeTargetLaunchError(
+        "date",
+        { code: "LAUNCH_CANCELLED", message: "Cancelled" },
         { androidPlatform: true },
       ),
     ).toBeNull();
@@ -124,6 +131,14 @@ describe("resolveHomeLaunchTarget & formatting", () => {
       message: "「Custom Clock」を起動できませんでした。設定から起動するアプリを変更できます。",
       shouldRefreshApps: true,
     });
+
+    const checkFailed = formatHomeTargetLaunchError(
+      "clock",
+      { code: "TARGET_CHECK_FAILED", message: "Failed to verify target app availability." },
+      { androidPlatform: true, manualLabel: "Custom Clock" },
+    );
+    expect(checkFailed?.shouldRefreshApps).toBe(false);
+    expect(checkFailed?.message).toContain("「Custom Clock」を起動できませんでした");
 
     const webErr = formatHomeTargetLaunchError(
       "clock",
@@ -177,6 +192,35 @@ describe("createAppLaunchCoordinator", () => {
     nowMs += 600;
     expect(coord.isBusy()).toBe(false);
     expect(coord.tryBegin({ kind: "date", navSeq: 2, activeLayer: "home" })).not.toBeNull();
+  });
+
+  it("cancels in-flight home target once while keeping single-flight lock until finish, and blocks delayed outcome even when navSeq is unchanged", () => {
+    const coord = createAppLaunchCoordinator({ cooldownMs: 600 });
+    const clockToken = coord.tryBegin({ kind: "clock", navSeq: 4, activeLayer: "home" })!;
+
+    // First cancel returns requestId; subsequent cancel is idempotent (null)
+    expect(coord.cancelInFlightHomeTarget()).toBe(clockToken.id);
+    expect(coord.cancelInFlightHomeTarget()).toBeNull();
+
+    // Single-flight lock remains active until native call finishes, even after onActivityResume()
+    expect(coord.isInFlight()).toBe(true);
+    coord.onActivityResume();
+    expect(coord.tryBegin({ kind: "date", navSeq: 4, activeLayer: "home" })).toBeNull();
+
+    // Even if navSeq and activeLayer stayed identical (e.g. explicit HOME while already on home),
+    // cancelled token must NOT apply outcome or enter post-success cooldown
+    expect(coord.finish(clockToken, true)).toBe(true);
+    expect(coord.isBusy()).toBe(false);
+    expect(
+      coord.shouldApplyOutcome(clockToken, { isUnmounted: false, navSeq: 4, activeLayer: "home" }),
+    ).toBe(false);
+
+    // Regular app launches are not cancelled by cancelInFlightHomeTarget()
+    const appToken = coord.tryBegin({ kind: "app", navSeq: 5, activeLayer: "drawer" })!;
+    expect(coord.cancelInFlightHomeTarget()).toBeNull();
+    expect(
+      coord.shouldApplyOutcome(appToken, { isUnmounted: false, navSeq: 5, activeLayer: "drawer" }),
+    ).toBe(true);
   });
 
   it("blocks delayed outcome application when userNavigationSeq, activeLayer, or mount state changed", () => {

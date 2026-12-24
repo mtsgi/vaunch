@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { formatClock } from "../launcher/clock";
 import {
   armGlobalPostGestureClickGuard,
+  computeExpandedHitRect,
   createSafeTapController,
   type EdgeExclusionInsets,
 } from "../launcher/gestures";
@@ -61,6 +62,14 @@ function getViewportRect(): { width: number; height: number } {
   };
 }
 
+function parseCssPx(value: string): number {
+  if (!value || value === "auto") {
+    return 0;
+  }
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 function isInsideElementBounds(el: HTMLElement | null, clientX: number, clientY: number): boolean {
   if (!el) {
     return true;
@@ -69,8 +78,32 @@ function isInsideElementBounds(el: HTMLElement | null, clientX: number, clientY:
   if (rect.width === 0 && rect.height === 0) {
     return true;
   }
+  let bounds = {
+    left: rect.left,
+    right: rect.right,
+    top: rect.top,
+    bottom: rect.bottom,
+  };
+  if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+    const afterStyle = window.getComputedStyle(el, "::after");
+    if (
+      afterStyle.position === "absolute" &&
+      afterStyle.content !== "none" &&
+      afterStyle.content !== "normal"
+    ) {
+      bounds = computeExpandedHitRect(bounds, {
+        top: parseCssPx(afterStyle.top),
+        right: parseCssPx(afterStyle.right),
+        bottom: parseCssPx(afterStyle.bottom),
+        left: parseCssPx(afterStyle.left),
+      });
+    }
+  }
   return (
-    clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom
+    clientX >= bounds.left &&
+    clientX <= bounds.right &&
+    clientY >= bounds.top &&
+    clientY <= bounds.bottom
   );
 }
 

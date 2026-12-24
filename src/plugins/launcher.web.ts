@@ -52,6 +52,10 @@ export class LauncherWeb extends WebPlugin implements LauncherPlugin {
     throw this.unavailable("時計・カレンダーアプリの起動は Android 環境専用です。");
   }
 
+  async cancelHomeTargetLaunch(): Promise<void> {
+    // Web 環境ではネイティブ起動を行わないため no-op
+  }
+
   async openAppInfo(): Promise<void> {
     throw this.unavailable("Launcher プラグインは Android 環境専用です。");
   }

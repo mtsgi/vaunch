@@ -31,6 +31,7 @@ object HomeTargetResolver {
         context: Context,
         kind: HomeTargetKind,
         launcherApps: LauncherApps,
+        isCancelled: () -> Boolean = { false },
     ): AutoTargetResolution {
         val packageManager = context.packageManager
         val selfPackage = context.packageName
@@ -45,7 +46,13 @@ object HomeTargetResolver {
 
         val collected = ArrayList<ResolvedTargetCandidate>()
         for (group in signalGroups) {
+            if (isCancelled()) {
+                return AutoTargetResolution(selected = null, candidateCount = 0)
+            }
             for (signal in group) {
+                if (isCancelled()) {
+                    return AutoTargetResolution(selected = null, candidateCount = 0)
+                }
                 val defaultMatch = resolveDefaultActivity(packageManager, signal.intent)
                 val defaultComponentKey = defaultMatch?.activityInfo?.let { info ->
                     if (

@@ -36,6 +36,18 @@ data class AutoTargetResolution(
     val candidateCount: Int,
 )
 
+sealed class ComponentExistenceCheckOutcome {
+    data object Exists : ComponentExistenceCheckOutcome()
+
+    data object NotFound : ComponentExistenceCheckOutcome()
+
+    data class Error(
+        val code: String,
+        val message: String,
+        val errorType: String? = null,
+    ) : ComponentExistenceCheckOutcome()
+}
+
 sealed class ComponentLaunchOutcome {
     data object Success : ComponentLaunchOutcome()
 
@@ -65,7 +77,44 @@ sealed class HomeTargetLaunchOutcome {
 }
 
 /**
- * 時計・カレンダー自動候補の決定論的選択・ホスト適格判定・最大 1 回自動フォールバックを司る純粋ロジック。
+ * 候補解決〜起動確定の間に発生した画面遷移・明示的 HOME・破棄イベントで、
+ * 進行中の時計／日付外部アプリ起動をネイティブ側で確実にキャンセルするためのスレッドセーフなゲート。
+ */
+class HomeTargetLaunchCancelGate {
+    private var epoch: Long = 0L
+    private var cancelledUpToRequestId: Long = 0L
+
+    @Synchronized
+    fun snapshotEpoch(): Long = epoch
+
+    @Synchronized
+    fun cancelAll(): Long {
+        epoch += 1L
+        return epoch
+    }
+
+    @Synchronized
+    fun cancelUpTo(requestId: Long) {
+        if (requestId > 0L) {
+            if (requestId > cancelledUpToRequestId) {
+                cancelledUpToRequestId = requestId
+            }
+        } else {
+            epoch += 1L
+        }
+    }
+
+    @Synchronized
+    fun isCancelled(requestId: Long, startEpoch: Long): Boolean {
+        if (epoch != startEpoch) {
+            return true
+        }
+        return requestId > 0L && requestId <= cancelledUpToRequestId
+    }
+}
+
+/**
+ * 時計・カレンダー自動候補の決定論的選択・ホスト適格判定・キャンセル保護・最大 1 回自動フォールバックを司る純粋ロジック。
  * Android フレームワーク非依存のため JVM 単体テストで全分岐を検証可能。
  */
 object HomeTargetCore {
@@ -215,68 +264,113 @@ object HomeTargetCore {
     }
 
     /**
-     * 手動指定の最終確認と、利用不可（存在確認不在または起動直前の APP_NOT_FOUND）時の
+     * 手動指定の最終確認・キャンセル確認・および消失確定時（NotFound または起動直前の APP_NOT_FOUND）の
      * 最大 1 回の自動フォールバックを一貫実行する。
+     * - 存在確認で SecurityException やシステムエラーが発生した場合は不在とみなさず、
+     *   自動フォールバックせずにエラーを返す。
      */
     fun executeHomeTargetLaunchPlan(
         preferredComponentName: String?,
         isHostEligible: () -> Boolean,
-        checkComponentExists: (componentName: String) -> Boolean,
+        checkComponentExists: (componentName: String) -> ComponentExistenceCheckOutcome,
         resolveAutoTarget: () -> AutoTargetResolution,
         startComponent: (componentName: String) -> ComponentLaunchOutcome,
+        isCancelled: () -> Boolean = { false },
     ): HomeTargetLaunchOutcome {
         val preferred = preferredComponentName?.trim().orEmpty()
         var fallbackToAuto = false
 
+        if (isCancelled()) {
+            return cancelledOutcome(
+                mode = if (preferred.isNotEmpty()) HomeTargetLaunchMode.MANUAL else HomeTargetLaunchMode.AUTO,
+                candidateCount = if (preferred.isNotEmpty()) 1 else 0,
+                signalTier = -1,
+            )
+        }
+
         if (preferred.isNotEmpty()) {
-            val exists = try {
+            val checkOutcome = try {
                 checkComponentExists(preferred)
-            } catch (_: Exception) {
-                false
+            } catch (e: SecurityException) {
+                ComponentExistenceCheckOutcome.Error(
+                    code = "SECURITY_ERROR",
+                    message = "Permission denied to verify target app (${e.javaClass.simpleName}).",
+                    errorType = e.javaClass.simpleName,
+                )
+            } catch (e: Exception) {
+                ComponentExistenceCheckOutcome.Error(
+                    code = "TARGET_CHECK_FAILED",
+                    message = "Failed to verify target app availability (${e.javaClass.simpleName}).",
+                    errorType = e.javaClass.simpleName,
+                )
             }
 
-            if (exists) {
-                if (!isHostEligible()) {
-                    return HomeTargetLaunchOutcome.Failure(
-                        code = "ACTIVITY_NOT_FOREGROUND",
-                        message = "Host activity is not active or focused.",
-                        mode = HomeTargetLaunchMode.MANUAL,
-                        candidateCount = 1,
-                        signalTier = -1,
-                    )
-                }
+            if (isCancelled()) {
+                return cancelledOutcome(
+                    mode = HomeTargetLaunchMode.MANUAL,
+                    candidateCount = if (checkOutcome is ComponentExistenceCheckOutcome.Exists) 1 else 0,
+                    signalTier = -1,
+                )
+            }
 
-                return when (val manualResult = startComponent(preferred)) {
-                    is ComponentLaunchOutcome.Success -> HomeTargetLaunchOutcome.Success(
-                        mode = HomeTargetLaunchMode.MANUAL,
-                        componentName = preferred,
-                        candidateCount = 1,
-                        signalTier = -1,
-                    )
-                    is ComponentLaunchOutcome.Failure -> {
-                        if (manualResult.code == "APP_NOT_FOUND") {
-                            // 存在確認〜起動の間にアプリが消失したケースのみ最大 1 回自動選択へフォールバックする
-                            fallbackToAuto = true
-                            executeAutoOnly(
-                                mode = HomeTargetLaunchMode.FALLBACK_AUTO,
-                                isHostEligible = isHostEligible,
-                                resolveAutoTarget = resolveAutoTarget,
-                                startComponent = startComponent,
-                            )
-                        } else {
-                            HomeTargetLaunchOutcome.Failure(
-                                code = manualResult.code,
-                                message = manualResult.message,
-                                mode = HomeTargetLaunchMode.MANUAL,
-                                candidateCount = 1,
-                                signalTier = -1,
-                                errorType = manualResult.errorType,
-                            )
+            when (checkOutcome) {
+                is ComponentExistenceCheckOutcome.Exists -> {
+                    if (!isHostEligible()) {
+                        return HomeTargetLaunchOutcome.Failure(
+                            code = "ACTIVITY_NOT_FOREGROUND",
+                            message = "Host activity is not active or focused.",
+                            mode = HomeTargetLaunchMode.MANUAL,
+                            candidateCount = 1,
+                            signalTier = -1,
+                        )
+                    }
+
+                    return when (val manualResult = startComponent(preferred)) {
+                        is ComponentLaunchOutcome.Success -> HomeTargetLaunchOutcome.Success(
+                            mode = HomeTargetLaunchMode.MANUAL,
+                            componentName = preferred,
+                            candidateCount = 1,
+                            signalTier = -1,
+                        )
+                        is ComponentLaunchOutcome.Failure -> {
+                            if (manualResult.code == "APP_NOT_FOUND") {
+                                // 存在確認〜起動の間にアプリが消失したケースのみ最大 1 回自動選択へフォールバックする
+                                fallbackToAuto = true
+                                executeAutoOnly(
+                                    mode = HomeTargetLaunchMode.FALLBACK_AUTO,
+                                    isHostEligible = isHostEligible,
+                                    isCancelled = isCancelled,
+                                    resolveAutoTarget = resolveAutoTarget,
+                                    startComponent = startComponent,
+                                )
+                            } else {
+                                HomeTargetLaunchOutcome.Failure(
+                                    code = manualResult.code,
+                                    message = manualResult.message,
+                                    mode = HomeTargetLaunchMode.MANUAL,
+                                    candidateCount = 1,
+                                    signalTier = -1,
+                                    errorType = manualResult.errorType,
+                                )
+                            }
                         }
                     }
                 }
-            } else {
-                fallbackToAuto = true
+                is ComponentExistenceCheckOutcome.NotFound -> {
+                    // 手動指定先が実際に不在であることを確認できた場合のみ自動選択へフォールバックする
+                    fallbackToAuto = true
+                }
+                is ComponentExistenceCheckOutcome.Error -> {
+                    // SecurityException や一時的なシステムエラーは不在と区別し、フォールバックせずエラーを返す
+                    return HomeTargetLaunchOutcome.Failure(
+                        code = checkOutcome.code,
+                        message = checkOutcome.message,
+                        mode = HomeTargetLaunchMode.MANUAL,
+                        candidateCount = 0,
+                        signalTier = -1,
+                        errorType = checkOutcome.errorType,
+                    )
+                }
             }
         }
 
@@ -288,6 +382,7 @@ object HomeTargetCore {
         return executeAutoOnly(
             mode = effectiveMode,
             isHostEligible = isHostEligible,
+            isCancelled = isCancelled,
             resolveAutoTarget = resolveAutoTarget,
             startComponent = startComponent,
         )
@@ -296,10 +391,23 @@ object HomeTargetCore {
     private fun executeAutoOnly(
         mode: HomeTargetLaunchMode,
         isHostEligible: () -> Boolean,
+        isCancelled: () -> Boolean,
         resolveAutoTarget: () -> AutoTargetResolution,
         startComponent: (componentName: String) -> ComponentLaunchOutcome,
     ): HomeTargetLaunchOutcome {
+        if (isCancelled()) {
+            return cancelledOutcome(mode = mode, candidateCount = 0, signalTier = -1)
+        }
+
         val resolution = resolveAutoTarget()
+        if (isCancelled()) {
+            return cancelledOutcome(
+                mode = mode,
+                candidateCount = resolution.candidateCount,
+                signalTier = resolution.selected?.signalTier ?: -1,
+            )
+        }
+
         val selected = resolution.selected ?: return HomeTargetLaunchOutcome.Failure(
             code = "NO_CANDIDATE",
             message = "No launchable candidate was found.",
@@ -334,5 +442,19 @@ object HomeTargetCore {
                 errorType = autoResult.errorType,
             )
         }
+    }
+
+    private fun cancelledOutcome(
+        mode: HomeTargetLaunchMode,
+        candidateCount: Int,
+        signalTier: Int,
+    ): HomeTargetLaunchOutcome.Failure {
+        return HomeTargetLaunchOutcome.Failure(
+            code = "LAUNCH_CANCELLED",
+            message = "Home target launch was cancelled.",
+            mode = mode,
+            candidateCount = candidateCount,
+            signalTier = signalTier,
+        )
     }
 }

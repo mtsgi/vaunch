@@ -201,7 +201,13 @@ class HomeTargetCoreTest {
         val manualOk = HomeTargetCore.executeHomeTargetLaunchPlan(
             preferredComponentName = "com.custom.clock/.Main",
             isHostEligible = { true },
-            checkComponentExists = { it == "com.custom.clock/.Main" },
+            checkComponentExists = {
+                if (it == "com.custom.clock/.Main") {
+                    ComponentExistenceCheckOutcome.Exists
+                } else {
+                    ComponentExistenceCheckOutcome.NotFound
+                }
+            },
             resolveAutoTarget = {
                 autoResolveCalls += 1
                 AutoTargetResolution(null, 0)
@@ -223,13 +229,13 @@ class HomeTargetCoreTest {
         assertEquals(listOf("com.custom.clock/.Main"), launched)
         assertEquals(0, autoResolveCalls)
 
-        // 2. Manual component missing at check time -> single fallback to auto
+        // 2. Manual component confirmed missing (NotFound) at check time -> single fallback to auto
         launched.clear()
         autoResolveCalls = 0
         val missingFallback = HomeTargetCore.executeHomeTargetLaunchPlan(
             preferredComponentName = "com.removed.clock/.Main",
             isHostEligible = { true },
-            checkComponentExists = { false },
+            checkComponentExists = { ComponentExistenceCheckOutcome.NotFound },
             resolveAutoTarget = {
                 autoResolveCalls += 1
                 AutoTargetResolution(
@@ -260,7 +266,7 @@ class HomeTargetCoreTest {
         val raceFallback = HomeTargetCore.executeHomeTargetLaunchPlan(
             preferredComponentName = "com.raced.clock/.Main",
             isHostEligible = { true },
-            checkComponentExists = { true },
+            checkComponentExists = { ComponentExistenceCheckOutcome.Exists },
             resolveAutoTarget = {
                 autoResolveCalls += 1
                 AutoTargetResolution(
@@ -294,7 +300,7 @@ class HomeTargetCoreTest {
         val doubleNotFound = HomeTargetCore.executeHomeTargetLaunchPlan(
             preferredComponentName = "com.raced.clock/.Main",
             isHostEligible = { true },
-            checkComponentExists = { true },
+            checkComponentExists = { ComponentExistenceCheckOutcome.Exists },
             resolveAutoTarget = {
                 autoResolveCalls += 1
                 AutoTargetResolution(
@@ -316,7 +322,7 @@ class HomeTargetCoreTest {
         val securityErr = HomeTargetCore.executeHomeTargetLaunchPlan(
             preferredComponentName = "com.locked.clock/.Main",
             isHostEligible = { true },
-            checkComponentExists = { true },
+            checkComponentExists = { ComponentExistenceCheckOutcome.Exists },
             resolveAutoTarget = {
                 autoResolveCalls += 1
                 AutoTargetResolution(
@@ -338,7 +344,7 @@ class HomeTargetCoreTest {
         val unfocused = HomeTargetCore.executeHomeTargetLaunchPlan(
             preferredComponentName = null,
             isHostEligible = { false },
-            checkComponentExists = { false },
+            checkComponentExists = { ComponentExistenceCheckOutcome.NotFound },
             resolveAutoTarget = {
                 AutoTargetResolution(
                     selected = ResolvedTargetCandidate("com.sys.clock", "com.sys.clock/.Main", 0, true, true),
@@ -358,12 +364,157 @@ class HomeTargetCoreTest {
         val noCandidate = HomeTargetCore.executeHomeTargetLaunchPlan(
             preferredComponentName = null,
             isHostEligible = { true },
-            checkComponentExists = { false },
+            checkComponentExists = { ComponentExistenceCheckOutcome.NotFound },
             resolveAutoTarget = { AutoTargetResolution(null, 0) },
             startComponent = { ComponentLaunchOutcome.Success },
         )
         assertTrue(noCandidate is HomeTargetLaunchOutcome.Failure)
         assertEquals("NO_CANDIDATE", (noCandidate as HomeTargetLaunchOutcome.Failure).code)
         assertEquals(HomeTargetLaunchMode.AUTO, noCandidate.mode)
+    }
+
+    @Test
+    fun executeHomeTargetLaunchPlan_doesNotFallbackWhenExistenceCheckErrorsOrThrows() {
+        var autoResolveCalls = 0
+        val launched = mutableListOf<String>()
+
+        // 1. Explicit SecurityException error outcome from checkComponentExists -> SECURITY_ERROR, no fallback
+        val explicitSecErr = HomeTargetCore.executeHomeTargetLaunchPlan(
+            preferredComponentName = "com.custom.clock/.Main",
+            isHostEligible = { true },
+            checkComponentExists = {
+                ComponentExistenceCheckOutcome.Error(
+                    code = "SECURITY_ERROR",
+                    message = "Permission denied (SecurityException).",
+                    errorType = "SecurityException",
+                )
+            },
+            resolveAutoTarget = {
+                autoResolveCalls += 1
+                AutoTargetResolution(
+                    selected = ResolvedTargetCandidate("com.sys.clock", "com.sys.clock/.Main", 0, true, true),
+                    candidateCount = 1,
+                )
+            },
+            startComponent = { comp ->
+                launched.add(comp)
+                ComponentLaunchOutcome.Success
+            },
+        )
+        assertEquals(0, autoResolveCalls)
+        assertTrue(launched.isEmpty())
+        assertTrue(explicitSecErr is HomeTargetLaunchOutcome.Failure)
+        assertEquals("SECURITY_ERROR", (explicitSecErr as HomeTargetLaunchOutcome.Failure).code)
+        assertEquals(HomeTargetLaunchMode.MANUAL, explicitSecErr.mode)
+        assertEquals("SecurityException", explicitSecErr.errorType)
+
+        // 2. Direct SecurityException thrown by checkComponentExists -> SECURITY_ERROR, no fallback
+        val thrownSecErr = HomeTargetCore.executeHomeTargetLaunchPlan(
+            preferredComponentName = "com.custom.clock/.Main",
+            isHostEligible = { true },
+            checkComponentExists = { throw SecurityException("restricted profile") },
+            resolveAutoTarget = {
+                autoResolveCalls += 1
+                AutoTargetResolution(null, 0)
+            },
+            startComponent = { comp ->
+                launched.add(comp)
+                ComponentLaunchOutcome.Success
+            },
+        )
+        assertEquals(0, autoResolveCalls)
+        assertTrue(launched.isEmpty())
+        assertTrue(thrownSecErr is HomeTargetLaunchOutcome.Failure)
+        assertEquals("SECURITY_ERROR", (thrownSecErr as HomeTargetLaunchOutcome.Failure).code)
+        assertEquals(HomeTargetLaunchMode.MANUAL, thrownSecErr.mode)
+
+        // 3. Transient system error thrown by checkComponentExists -> TARGET_CHECK_FAILED, no fallback
+        val thrownSystemErr = HomeTargetCore.executeHomeTargetLaunchPlan(
+            preferredComponentName = "com.custom.clock/.Main",
+            isHostEligible = { true },
+            checkComponentExists = { throw IllegalStateException("binder busy") },
+            resolveAutoTarget = {
+                autoResolveCalls += 1
+                AutoTargetResolution(null, 0)
+            },
+            startComponent = { comp ->
+                launched.add(comp)
+                ComponentLaunchOutcome.Success
+            },
+        )
+        assertEquals(0, autoResolveCalls)
+        assertTrue(launched.isEmpty())
+        assertTrue(thrownSystemErr is HomeTargetLaunchOutcome.Failure)
+        assertEquals("TARGET_CHECK_FAILED", (thrownSystemErr as HomeTargetLaunchOutcome.Failure).code)
+        assertEquals(HomeTargetLaunchMode.MANUAL, thrownSystemErr.mode)
+        assertEquals("IllegalStateException", thrownSystemErr.errorType)
+    }
+
+    @Test
+    fun cancelGateAndLaunchPlan_abortBeforeStartingExternalActivityWhenCancelled() {
+        val gate = HomeTargetLaunchCancelGate()
+        val epoch0 = gate.snapshotEpoch()
+
+        assertFalse(gate.isCancelled(requestId = 1L, startEpoch = epoch0))
+        // Cancelling request 1 cancels request 1 even if checked later, without cancelling request 2
+        gate.cancelUpTo(1L)
+        assertTrue(gate.isCancelled(requestId = 1L, startEpoch = epoch0))
+        assertFalse(gate.isCancelled(requestId = 2L, startEpoch = epoch0))
+
+        // Native cancelAll (e.g. explicit HOME Intent) cancels in-flight epoch0 request 2
+        gate.cancelAll()
+        assertTrue(gate.isCancelled(requestId = 2L, startEpoch = epoch0))
+        val epoch1 = gate.snapshotEpoch()
+        assertFalse(gate.isCancelled(requestId = 3L, startEpoch = epoch1))
+
+        // Plan cancelled during auto candidate resolution -> NEVER invokes startComponent
+        val launched = mutableListOf<String>()
+        var cancelledMidFlight = false
+        val cancelledAuto = HomeTargetCore.executeHomeTargetLaunchPlan(
+            preferredComponentName = null,
+            isHostEligible = { true },
+            isCancelled = { cancelledMidFlight },
+            checkComponentExists = { ComponentExistenceCheckOutcome.NotFound },
+            resolveAutoTarget = {
+                // Simulate user opening Settings / Drawer / HOME while resolving candidates
+                cancelledMidFlight = true
+                AutoTargetResolution(
+                    selected = ResolvedTargetCandidate("com.sys.clock", "com.sys.clock/.Main", 0, true, true),
+                    candidateCount = 1,
+                )
+            },
+            startComponent = { comp ->
+                launched.add(comp)
+                ComponentLaunchOutcome.Success
+            },
+        )
+        assertTrue(launched.isEmpty())
+        assertTrue(cancelledAuto is HomeTargetLaunchOutcome.Failure)
+        assertEquals("LAUNCH_CANCELLED", (cancelledAuto as HomeTargetLaunchOutcome.Failure).code)
+
+        // Plan cancelled during manual existence check -> NEVER invokes startComponent or auto fallback
+        var manualCancelledMidFlight = false
+        var autoResolveCalls = 0
+        val cancelledManual = HomeTargetCore.executeHomeTargetLaunchPlan(
+            preferredComponentName = "com.custom.clock/.Main",
+            isHostEligible = { true },
+            isCancelled = { manualCancelledMidFlight },
+            checkComponentExists = {
+                manualCancelledMidFlight = true
+                ComponentExistenceCheckOutcome.Exists
+            },
+            resolveAutoTarget = {
+                autoResolveCalls += 1
+                AutoTargetResolution(null, 0)
+            },
+            startComponent = { comp ->
+                launched.add(comp)
+                ComponentLaunchOutcome.Success
+            },
+        )
+        assertEquals(0, autoResolveCalls)
+        assertTrue(launched.isEmpty())
+        assertTrue(cancelledManual is HomeTargetLaunchOutcome.Failure)
+        assertEquals("LAUNCH_CANCELLED", (cancelledManual as HomeTargetLaunchOutcome.Failure).code)
     }
 }

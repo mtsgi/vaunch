@@ -973,3 +973,42 @@ export function createSafeTapController(options: SafeTapControllerOptions = {}):
     },
   };
 }
+
+export interface HitBoundsRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export interface PseudoBoxOffsets {
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
+}
+
+/**
+ * position: absolute な擬似要素 (::after 等) で透過タップ領域を拡張した要素について、
+ * 要素本体の矩形と擬似要素の拡張領域を統合した実効ヒット判定矩形を計算する。
+ * CSS の top/right/bottom/left の符号規約（負値で外側へ拡張）に従う。
+ */
+export function computeExpandedHitRect(
+  baseRect: HitBoundsRect,
+  pseudoOffsets?: PseudoBoxOffsets | null,
+): HitBoundsRect {
+  if (!pseudoOffsets) {
+    return baseRect;
+  }
+  const topOffset = Number.isFinite(pseudoOffsets.top) ? (pseudoOffsets.top as number) : 0;
+  const rightOffset = Number.isFinite(pseudoOffsets.right) ? (pseudoOffsets.right as number) : 0;
+  const bottomOffset = Number.isFinite(pseudoOffsets.bottom) ? (pseudoOffsets.bottom as number) : 0;
+  const leftOffset = Number.isFinite(pseudoOffsets.left) ? (pseudoOffsets.left as number) : 0;
+
+  return {
+    left: Math.min(baseRect.left, baseRect.left + leftOffset),
+    right: Math.max(baseRect.right, baseRect.right - rightOffset),
+    top: Math.min(baseRect.top, baseRect.top + topOffset),
+    bottom: Math.max(baseRect.bottom, baseRect.bottom - bottomOffset),
+  };
+}

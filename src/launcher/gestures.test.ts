@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  computeExpandedHitRect,
   createGhostClickGuard,
   createHomeGestureController,
   createLongPressController,
@@ -635,5 +636,29 @@ describe("createSafeTapController", () => {
     ctrl.onPointerMove({ pointerId: 2, clientX: 120, clientY: -50, isInsideTarget: false });
     ctrl.onPointerUp({ pointerId: 2, clientX: 120, clientY: -60, isInsideTarget: false });
     expect(swipeUps).toBe(1);
+  });
+});
+
+describe("computeExpandedHitRect", () => {
+  it("unions base rect with negative ::after CSS offsets while never shrinking base rect or overlapping upward when top is 0", () => {
+    const base = { left: 24, right: 140, top: 180, bottom: 200 };
+    expect(computeExpandedHitRect(base, null)).toEqual(base);
+
+    // Matches .clock-trigger--date::after { top: 0; right: -8px; bottom: -12px; left: -8px; }
+    const expanded = computeExpandedHitRect(base, {
+      top: 0,
+      right: -8,
+      bottom: -12,
+      left: -8,
+    });
+    expect(expanded).toEqual({
+      left: 16,
+      right: 148,
+      top: 180,
+      bottom: 212,
+    });
+
+    // Positive insets (shrinking) never shrink below base rect
+    expect(computeExpandedHitRect(base, { top: 4, right: 4, bottom: 4, left: 4 })).toEqual(base);
   });
 });
