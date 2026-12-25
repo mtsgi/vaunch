@@ -10,6 +10,7 @@ import AppsScreen from "./components/AppsScreen.vue";
 import BackgroundSettingsScreen from "./components/BackgroundSettingsScreen.vue";
 import FavoritesSettingsScreen from "./components/FavoritesSettingsScreen.vue";
 import HomeScreen from "./components/HomeScreen.vue";
+import HomeTargetSettingsScreen from "./components/HomeTargetSettingsScreen.vue";
 import SettingsScreen from "./components/SettingsScreen.vue";
 import WallpaperPreviewScreen from "./components/WallpaperPreviewScreen.vue";
 import {
@@ -31,6 +32,14 @@ import {
   shouldPersistAppsCache,
 } from "./launcher/cache";
 import { getMsUntilNextMinute } from "./launcher/clock";
+import {
+  createAppLaunchCoordinator,
+  formatHomeTargetLaunchError,
+  formatHomeTargetSummary,
+  resolveHomeLaunchTarget,
+  type HomeTargetErrorBannerState,
+  type ResolvedHomeLaunchTarget,
+} from "./launcher/homeTargets";
 import { IconLoader, type IconDisplayMap } from "./launcher/iconLoader";
 import {
   filterApps,
@@ -78,6 +87,8 @@ import {
   resetAppearanceSettings,
   resolveFavoriteItems,
   setAccentColor,
+  setClockLaunchTarget,
+  setDateLaunchTarget,
   setDrawerItemSize,
   setFavoritesAlign,
   setHomeBackgroundMode,
@@ -89,6 +100,7 @@ import {
   type BackgroundSettingsV3,
   type FavoritesAlign,
   type HomeBackgroundMode,
+  type HomeLaunchTarget,
   type IconMaskShape,
   type ItemSizePreset,
   type ResolvedFavoriteItem,
@@ -132,6 +144,7 @@ import {
   type AppMetadataResult,
   type AppsChangedPayload,
   type GetAppsResult,
+  type HomeTargetKind,
   type IconCacheStats,
   type LauncherApp,
   type MetadataErrorInfo,
@@ -150,12 +163,14 @@ const initialCache = androidPlatform
 
 // 共有状態（画面切替・画面サイズ変更で再初期化しない）
 const apps = ref<LauncherApp[]>(initialCache.apps);
+const hasAuthoritativeAppList = ref(false);
 const isLoading = ref(false);
 const isCheckingHome = ref(false);
 const isRequestingHome = ref(false);
 const isDefaultHome = ref<boolean | null>(null);
 const roleUnavailable = ref(false);
 const errorMessage = ref<string | null>(null);
+const homeTargetError = ref<HomeTargetErrorBannerState | null>(null);
 const lastFetchMs = ref<number | null>(null);
 const detailsByPackage = ref<Record<string, AppMetadataResult>>({});
 const loadingMetadataPackage = ref<string | null>(null);
@@ -166,6 +181,7 @@ const isClearingIconCache = ref(false);
 const autoSyncMonitoring = ref<boolean | null>(null);
 const autoSyncCount = ref(0);
 const autoSyncHasPendingError = ref(false);
+const appLaunchCoordinator = createAppLaunchCoordinator();
 
 let vueMountId = 0;
 let favoritesIconsReadyReported = false;
@@ -406,6 +422,49 @@ const appByComponentMap = computed(() => {
 const favoritesAlign = computed<FavoritesAlign>(
   () => settingsSnapshot.value.settings.home.favoritesAlign,
 );
+
+const clockLaunchTarget = computed<HomeLaunchTarget>(
+  () => settingsSnapshot.value.settings.home.clockLaunchTarget,
+);
+
+const dateLaunchTarget = computed<HomeLaunchTarget>(
+  () => settingsSnapshot.value.settings.home.dateLaunchTarget,
+);
+
+const resolvedClockTarget = computed<ResolvedHomeLaunchTarget>(() =>
+  resolveHomeLaunchTarget(
+    clockLaunchTarget.value,
+    appByComponentMap.value,
+    hasAuthoritativeAppList.value,
+  ),
+);
+
+const resolvedDateTarget = computed<ResolvedHomeLaunchTarget>(() =>
+  resolveHomeLaunchTarget(
+    dateLaunchTarget.value,
+    appByComponentMap.value,
+    hasAuthoritativeAppList.value,
+  ),
+);
+
+const clockTargetSummary = computed(() =>
+  formatHomeTargetSummary("clock", resolvedClockTarget.value),
+);
+
+const dateTargetSummary = computed(() => formatHomeTargetSummary("date", resolvedDateTarget.value));
+
+const activeHomeTargetSubpageKind = computed<HomeTargetKind | null>(() => {
+  if (!nav.value.settingsOpen) {
+    return null;
+  }
+  if (nav.value.settingsSubpage === "clock_target") {
+    return "clock";
+  }
+  if (nav.value.settingsSubpage === "date_target") {
+    return "date";
+  }
+  return null;
+});
 
 const appearanceSettings = computed<AppearanceSettingsV2>(
   () => settingsSnapshot.value.settings.appearance,
@@ -1066,6 +1125,7 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
     if (changed) {
       apps.value = sortedFresh;
     }
+    hasAuthoritativeAppList.value = true;
     if (apps.value.length > 0 && currentListSource === "empty") {
       currentListSource = "native";
     }
@@ -1335,16 +1395,146 @@ async function handleLaunchApp(app: LauncherApp): Promise<void> {
   if (!androidPlatform) {
     return;
   }
+  const token = appLaunchCoordinator.tryBegin({
+    kind: "app",
+    navSeq: nav.value.userNavigationSeq,
+    activeLayer: activeLayer.value,
+  });
+  if (!token) {
+    return;
+  }
   errorMessage.value = null;
+  homeTargetError.value = null;
   try {
     await Launcher.launchApp({ componentName: app.componentName });
-    // 外部アプリ起動成功後はホーム画面へ戻し、ドロワー・検索・スクロール・プレビュードラフトをリセットする
-    previewAccentColor.value = null;
-    previewSessionController.close();
-    nav.value = applyLaunchSuccessReset(nav.value);
+    appLaunchCoordinator.finish(token, true);
+    if (
+      appLaunchCoordinator.shouldApplyOutcome(token, {
+        isUnmounted,
+        navSeq: nav.value.userNavigationSeq,
+        activeLayer: activeLayer.value,
+      })
+    ) {
+      // 外部アプリ起動成功後はホーム画面へ戻し、ドロワー・検索・スクロール・プレビュードラフトをリセットする
+      previewAccentColor.value = null;
+      previewSessionController.close();
+      nav.value = applyLaunchSuccessReset(nav.value);
+    }
   } catch (error) {
-    errorMessage.value = `「${app.label}」を起動できませんでした（${getPluginErrorMessage(error)}）。一覧を更新します。`;
-    await fetchApps(true, { preserveError: true });
+    appLaunchCoordinator.finish(token, false);
+    if (
+      appLaunchCoordinator.shouldApplyOutcome(token, {
+        isUnmounted,
+        navSeq: nav.value.userNavigationSeq,
+        activeLayer: activeLayer.value,
+      })
+    ) {
+      errorMessage.value = `「${app.label}」を起動できませんでした（${getPluginErrorMessage(error)}）。一覧を更新します。`;
+      await fetchApps(true, { preserveError: true });
+    }
+  }
+}
+
+function cancelPendingHomeTargetLaunch(): void {
+  const cancelledRequestId = appLaunchCoordinator.cancelInFlightHomeTarget();
+  if (cancelledRequestId !== null && androidPlatform) {
+    void Launcher.cancelHomeTargetLaunch({ requestId: cancelledRequestId }).catch(() => {
+      // キャンセル通知失敗でもネイティブ側のライフサイクル判定および JS 側トークン検証で保護する
+    });
+  }
+}
+
+watch(
+  () => [nav.value.userNavigationSeq, activeLayer.value] as const,
+  () => {
+    cancelPendingHomeTargetLaunch();
+  },
+  { flush: "sync" },
+);
+
+async function handleTapHomeTarget(kind: HomeTargetKind): Promise<void> {
+  const target = kind === "clock" ? clockLaunchTarget.value : dateLaunchTarget.value;
+  if (target.mode === "disabled" || activeLayer.value !== "home") {
+    return;
+  }
+  const token = appLaunchCoordinator.tryBegin({
+    kind,
+    navSeq: nav.value.userNavigationSeq,
+    activeLayer: activeLayer.value,
+  });
+  if (!token) {
+    return;
+  }
+  errorMessage.value = null;
+  homeTargetError.value = null;
+  const resolved = kind === "clock" ? resolvedClockTarget.value : resolvedDateTarget.value;
+  const startedAt = performance.now();
+
+  try {
+    // 手動指定時は JS 側の available / unavailable / unknown 状態にかかわらず常に
+    // preferredComponentName をネイティブ側へ渡し、LauncherApps を最終正本として判定する
+    const result = await Launcher.launchHomeTarget(
+      target.mode === "app"
+        ? { kind, preferredComponentName: target.componentName, requestId: token.id }
+        : { kind, requestId: token.id },
+    );
+    appLaunchCoordinator.finish(token, true);
+    emitPerf(
+      "homeTargetLaunch",
+      {
+        kind,
+        ok: true,
+        mode: result.mode,
+        elapsedMs: Math.round(performance.now() - startedAt),
+      },
+      vueMountId,
+    );
+    if (
+      appLaunchCoordinator.shouldApplyOutcome(token, {
+        isUnmounted,
+        navSeq: nav.value.userNavigationSeq,
+        activeLayer: activeLayer.value,
+      })
+    ) {
+      previewAccentColor.value = null;
+      previewSessionController.close();
+      nav.value = applyLaunchSuccessReset(nav.value);
+    }
+  } catch (error) {
+    appLaunchCoordinator.finish(token, false);
+    const code = getSafeErrorLogCode(error);
+    emitPerf(
+      "homeTargetLaunch",
+      {
+        kind,
+        ok: false,
+        code,
+        elapsedMs: Math.round(performance.now() - startedAt),
+      },
+      vueMountId,
+    );
+    if (
+      !appLaunchCoordinator.shouldApplyOutcome(token, {
+        isUnmounted,
+        navSeq: nav.value.userNavigationSeq,
+        activeLayer: activeLayer.value,
+      })
+    ) {
+      return;
+    }
+    const formatted = formatHomeTargetLaunchError(kind, error, {
+      androidPlatform,
+      manualLabel: target.mode === "app" ? resolved.displayLabel : null,
+    });
+    if (formatted !== null) {
+      homeTargetError.value = {
+        kind,
+        message: formatted.message,
+      };
+      if (formatted.shouldRefreshApps && androidPlatform) {
+        await fetchApps(true, { preserveError: true });
+      }
+    }
   }
 }
 
@@ -1443,6 +1633,20 @@ function syncSecondaryIconScopes(): void {
   } else {
     iconLoader.clearScope("favorites_settings");
   }
+
+  const targetKind = activeHomeTargetSubpageKind.value;
+  if (targetKind !== null) {
+    const activeResolved =
+      targetKind === "clock" ? resolvedClockTarget.value : resolvedDateTarget.value;
+    iconLoader.setScopeTargets(
+      "home_target_current",
+      activeResolved.app ? [activeResolved.app.componentName] : [],
+      "high",
+    );
+  } else {
+    iconLoader.clearScope("home_target_current");
+    iconLoader.clearScope("home_target_picker");
+  }
 }
 
 async function refreshIconCacheStats(): Promise<void> {
@@ -1506,6 +1710,17 @@ function handleDrawerVisibleComponentsChange(componentNames: string[]): void {
   iconLoader.setScopeTargets("drawer", nav.value.drawerOpen ? componentNames : [], "normal");
 }
 
+function handleHomeTargetPickerVisibleComponentsChange(componentNames: string[]): void {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  iconLoader.setScopeTargets(
+    "home_target_picker",
+    activeHomeTargetSubpageKind.value !== null ? componentNames : [],
+    "normal",
+  );
+}
+
 function handleIconLoad(payload: AppIconEventPayload): void {
   iconLoader.reportImageLoad(payload.componentName, payload.url, payload.token);
 }
@@ -1542,6 +1757,32 @@ function handleCloseSettings(): void {
 
 function handleOpenFavoritesManage(): void {
   nav.value = openSettingsSubpageState(nav.value, "favorites");
+}
+
+function handleOpenHomeTargetSettings(kind: HomeTargetKind): void {
+  homeTargetError.value = null;
+  nav.value = openSettingsSubpageState(
+    nav.value,
+    kind === "clock" ? "clock_target" : "date_target",
+  );
+}
+
+function handleDismissHomeTargetError(): void {
+  homeTargetError.value = null;
+}
+
+function handleUpdateHomeTarget(kind: HomeTargetKind, nextTarget: HomeLaunchTarget): void {
+  if (isSettingsWriteBlocked.value) {
+    return;
+  }
+  if (homeTargetError.value?.kind === kind) {
+    homeTargetError.value = null;
+  }
+  void settingsController.mutate((current) =>
+    kind === "clock"
+      ? setClockLaunchTarget(current, nextTarget)
+      : setDateLaunchTarget(current, nextTarget),
+  );
 }
 
 function handleOpenBackgroundSettings(): void {
@@ -1859,6 +2100,8 @@ watch(
     nav.value.settingsOpen,
     nav.value.settingsSubpage,
     resolvedFavoriteItems.value.map((item) => item.app?.componentName ?? "").join("\n"),
+    resolvedClockTarget.value.app?.componentName ?? "",
+    resolvedDateTarget.value.app?.componentName ?? "",
   ],
   () => {
     syncSecondaryIconScopes();
@@ -2157,6 +2400,9 @@ function handleHomeIntentEvent(
     fromPendingSync,
     expectedUserNavigationSeq,
   });
+  if (reason === "reset_to_home" || reason === "already_home") {
+    cancelPendingHomeTargetLaunch();
+  }
   if (applied) {
     previewAccentColor.value = null;
     previewSessionController.close();
@@ -2200,6 +2446,7 @@ let wallpaperChangedListener: PluginListenerHandle | null = null;
 
 function handleNormalReturn(source: "appStateChange" | "visibilitychange"): void {
   syncClockNow();
+  appLaunchCoordinator.onActivityResume();
   if (androidPlatform && !isUnmounted) {
     void nativeAppearanceSync.retryIfNeeded();
     // 通常の Activity 復帰ではプレビュードラフトを維持しつつ、壁紙関連画面・壁紙モード・同期失敗時のみ状態を再確認する
@@ -2441,6 +2688,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   isUnmounted = true;
+  cancelPendingHomeTargetLaunch();
+  appLaunchCoordinator.dispose();
   drawerTransitionController.dispose();
   iconLoader.dispose();
   settingsController.dispose();
@@ -2506,14 +2755,23 @@ onUnmounted(() => {
       :home-item-size="appearanceSettings.homeItemSize"
       :wallpaper-active="nativeSurfacePlan.homeWallpaperVisible"
       :wallpaper-visual="nativeSurfacePlan.homeVisual"
+      :clock-interactive="clockLaunchTarget.mode !== 'disabled'"
+      :date-interactive="dateLaunchTarget.mode !== 'disabled'"
+      :clock-resolved="resolvedClockTarget"
+      :date-resolved="resolvedDateTarget"
       :active="activeLayer === 'home'"
       :hidden="wallpaperPreviewRenderPolicy.hideUnderlyingScreens"
       :error-message="activeLayer === 'home' ? errorMessage : null"
+      :home-target-error="activeLayer === 'home' ? homeTargetError : null"
       :settings-snapshot="settingsSnapshot"
       :is-loading="isLoading"
       :android-platform="androidPlatform"
       @open-drawer="handleOpenDrawer"
       @open-settings="handleOpenSettings"
+      @tap-clock="handleTapHomeTarget('clock')"
+      @tap-date="handleTapHomeTarget('date')"
+      @open-home-target-settings="handleOpenHomeTargetSettings"
+      @dismiss-home-target-error="handleDismissHomeTargetError"
       @launch-app="handleLaunchApp"
       @open-action-sheet="handleOpenActionSheet($event, 'home')"
       @refresh-apps="handleRefresh"
@@ -2575,6 +2833,8 @@ onUnmounted(() => {
       :favorite-count="resolvedFavoriteItems.length"
       :unavailable-favorite-count="unavailableFavoriteCount"
       :favorites-align="favoritesAlign"
+      :clock-target-summary="clockTargetSummary"
+      :date-target-summary="dateTargetSummary"
       :appearance="appearanceSettings"
       :background="backgroundSettings"
       :wallpaper-state="wallpaperState"
@@ -2590,6 +2850,8 @@ onUnmounted(() => {
       :app-version="APP_VERSION"
       @back="handleCloseSettings"
       @open-favorites-manage="handleOpenFavoritesManage"
+      @open-clock-target-settings="handleOpenHomeTargetSettings('clock')"
+      @open-date-target-settings="handleOpenHomeTargetSettings('date')"
       @open-background-settings="handleOpenBackgroundSettings"
       @open-appearance-settings="handleOpenAppearanceSettings"
       @update-favorites-align="handleUpdateFavoritesAlign"
@@ -2613,6 +2875,29 @@ onUnmounted(() => {
       @move-up="handleMoveFavoriteUp"
       @move-down="handleMoveFavoriteDown"
       @remove="handleRemoveFavorite"
+      @retry-settings-load="handleRetrySettingsLoad"
+      @retry-settings-save="handleRetrySettingsSave"
+      @revert-settings="handleRevertSettings"
+      @reset-unsupported-settings="handleResetUnsupportedSettings"
+      @icon-load="handleIconLoad"
+      @icon-error="handleIconError"
+    />
+
+    <HomeTargetSettingsScreen
+      v-if="activeHomeTargetSubpageKind !== null"
+      :active="activeLayer === 'settings_subpage'"
+      :kind="activeHomeTargetSubpageKind"
+      :target="activeHomeTargetSubpageKind === 'clock' ? clockLaunchTarget : dateLaunchTarget"
+      :resolved="activeHomeTargetSubpageKind === 'clock' ? resolvedClockTarget : resolvedDateTarget"
+      :apps="apps"
+      :groups="groupedApps"
+      :icon-map="iconMap"
+      :is-loading-apps="isLoading"
+      :android-platform="androidPlatform"
+      :settings-snapshot="settingsSnapshot"
+      @back="handleCloseSettingsSubpage"
+      @update-target="handleUpdateHomeTarget(activeHomeTargetSubpageKind, $event)"
+      @visible-components-change="handleHomeTargetPickerVisibleComponentsChange"
       @retry-settings-load="handleRetrySettingsLoad"
       @retry-settings-save="handleRetrySettingsSave"
       @revert-settings="handleRevertSettings"

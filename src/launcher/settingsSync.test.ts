@@ -3,6 +3,7 @@ import {
   addFavorite,
   createDefaultAppearanceSettings,
   createDefaultBackgroundSettings,
+  createDefaultHomeLaunchTarget,
   createDefaultSettings,
   DEFAULT_ACCENT_COLOR,
   moveFavorite,
@@ -11,6 +12,8 @@ import {
   resetAppearanceSettings,
   serializeSettings,
   setAccentColor,
+  setClockLaunchTarget,
+  setDateLaunchTarget,
   setFavoritesAlign,
   setHomeBackgroundMode,
   setHomeItemSize,
@@ -84,6 +87,8 @@ function makeSettings(
     home: {
       favorites: favorites.map((componentName) => ({ componentName, label: componentName })),
       favoritesAlign: align,
+      clockLaunchTarget: createDefaultHomeLaunchTarget(),
+      dateLaunchTarget: createDefaultHomeLaunchTarget(),
     },
     appearance: createDefaultAppearanceSettings(),
     background: createDefaultBackgroundSettings(),
@@ -1018,6 +1023,8 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
       home: {
         favorites: [{ componentName: "com.old/.Main", label: "Old" }],
         favoritesAlign: "top",
+        clockLaunchTarget: createDefaultHomeLaunchTarget(),
+        dateLaunchTarget: createDefaultHomeLaunchTarget(),
       },
       appearance: {
         theme: "light",
@@ -1033,6 +1040,8 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
       home: {
         favorites: [{ componentName: "com.native/.Main", label: "Native" }],
         favoritesAlign: "center",
+        clockLaunchTarget: createDefaultHomeLaunchTarget(),
+        dateLaunchTarget: createDefaultHomeLaunchTarget(),
       },
       appearance: {
         theme: "dark",
@@ -1141,7 +1150,12 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
   it("applies only explicit early appearance changes over initialNativeAppearance, reverts to initialNativeAppearance, and replays onto native truth on retryLoad", async () => {
     const staleMirror: VaunchSettings = {
       schemaVersion: SETTINGS_SCHEMA_VERSION,
-      home: { favorites: [], favoritesAlign: "bottom" },
+      home: {
+        favorites: [],
+        favoritesAlign: "bottom",
+        clockLaunchTarget: createDefaultHomeLaunchTarget(),
+        dateLaunchTarget: createDefaultHomeLaunchTarget(),
+      },
       appearance: {
         theme: "light",
         homeItemSize: "small",
@@ -1156,6 +1170,8 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
       home: {
         favorites: [{ componentName: "com.native/.Main", label: "Native" }],
         favoritesAlign: "top",
+        clockLaunchTarget: createDefaultHomeLaunchTarget(),
+        dateLaunchTarget: createDefaultHomeLaunchTarget(),
       },
       appearance: {
         theme: "dark",
@@ -1239,7 +1255,12 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
   it("keeps native system/default boot appearance over stale dark mirror during load_failed and preserves future schema v4 protection on retryLoad", async () => {
     const staleDarkMirror: VaunchSettings = {
       schemaVersion: SETTINGS_SCHEMA_VERSION,
-      home: { favorites: [], favoritesAlign: "bottom" },
+      home: {
+        favorites: [],
+        favoritesAlign: "bottom",
+        clockLaunchTarget: createDefaultHomeLaunchTarget(),
+        dateLaunchTarget: createDefaultHomeLaunchTarget(),
+      },
       appearance: {
         theme: "dark",
         homeItemSize: "medium",
@@ -1331,7 +1352,7 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     await controller.mutate((s) => setHomeBackgroundMode(s, "wallpaper"));
     expect(saveRaw).toHaveBeenCalledTimes(1);
     const afterMode = JSON.parse(storedRaw) as VaunchSettings;
-    expect(afterMode.schemaVersion).toBe(3);
+    expect(afterMode.schemaVersion).toBe(SETTINGS_SCHEMA_VERSION);
     expect(afterMode.background.mode).toBe("wallpaper");
     expect(mockMirror.data.get(SETTINGS_MIRROR_STORAGE_KEY)).toBe(storedRaw);
 
@@ -1478,5 +1499,101 @@ describe("SettingsPersistenceController concurrency, protection, and recovery", 
     expect(reloadedController.getSnapshot().settings.background.mode).toBe("solid");
     await reloadedController.revertToPersisted();
     expect(reloadedController.getSnapshot().settings.background).toEqual(confirmedAfterSave);
+  });
+
+  it("persists clock/date launch targets independently, replays early edits, and reverts/retries cleanly on save failure", async () => {
+    const v3Raw = JSON.stringify({
+      schemaVersion: 3,
+      home: {
+        favorites: [{ componentName: "com.fav/.Main", label: "Fav" }],
+        favoritesAlign: "center",
+      },
+      appearance: createDefaultAppearanceSettings(),
+      background: createDefaultBackgroundSettings(),
+    });
+    const loadDeferred = createDeferred<string | null>();
+    let failSave = false;
+    let persistedRaw = v3Raw;
+    const saveRaw = vi.fn(async (raw: string) => {
+      if (failSave) {
+        throw new Error("TARGET_SAVE_FAILED");
+      }
+      persistedRaw = raw;
+    });
+    const mockMirror = createMockStorage();
+
+    const controller = createSettingsPersistenceController({
+      loadRaw: () => loadDeferred.promise,
+      saveRaw,
+      mirrorStorage: mockMirror.storage,
+      onStateChange: () => {},
+    });
+
+    const hydratePromise = controller.hydrate();
+    // Early edit before hydration completes
+    await controller.mutate((s) =>
+      setClockLaunchTarget(s, {
+        mode: "app",
+        componentName: "com.example.clock/.Main",
+        label: "Clock",
+      }),
+    );
+    expect(saveRaw).not.toHaveBeenCalled();
+
+    loadDeferred.resolve(v3Raw);
+    await hydratePromise;
+
+    expect(controller.getSnapshot().hydrationPhase).toBe("ready");
+    expect(saveRaw).toHaveBeenCalledTimes(1);
+    const savedAfterHydrate = JSON.parse(persistedRaw) as VaunchSettings;
+    expect(savedAfterHydrate.schemaVersion).toBe(SETTINGS_SCHEMA_VERSION);
+    expect(savedAfterHydrate.home.favorites.map((f) => f.componentName)).toEqual(["com.fav/.Main"]);
+    expect(savedAfterHydrate.home.clockLaunchTarget).toEqual({
+      mode: "app",
+      componentName: "com.example.clock/.Main",
+      label: "Clock",
+    });
+    expect(savedAfterHydrate.home.dateLaunchTarget).toEqual({ mode: "auto" });
+
+    // Save failure on date target -> revert restores confirmed state, retry persists cleanly
+    failSave = true;
+    await controller.mutate((s) => setDateLaunchTarget(s, { mode: "disabled" }));
+    expect(controller.getSnapshot().saveError).toContain("TARGET_SAVE_FAILED");
+    expect(controller.getSnapshot().settings.home.dateLaunchTarget).toEqual({ mode: "disabled" });
+    expect(controller.getSnapshot().lastConfirmedSettings.home.dateLaunchTarget).toEqual({
+      mode: "auto",
+    });
+
+    failSave = false;
+    await controller.revertToPersisted();
+    expect(controller.getSnapshot().saveError).toBeNull();
+    expect(controller.getSnapshot().settings.home.dateLaunchTarget).toEqual({ mode: "auto" });
+
+    failSave = true;
+    await controller.mutate((s) =>
+      setDateLaunchTarget(s, {
+        mode: "app",
+        componentName: "org.chromium.webapk.cal/.Main",
+        label: "Web Calendar",
+        isWebApk: true,
+      }),
+    );
+    expect(controller.getSnapshot().saveError).toContain("TARGET_SAVE_FAILED");
+
+    failSave = false;
+    await controller.retrySave();
+    expect(controller.getSnapshot().saveError).toBeNull();
+    const afterRetry = JSON.parse(persistedRaw) as VaunchSettings;
+    expect(afterRetry.home.dateLaunchTarget).toEqual({
+      mode: "app",
+      componentName: "org.chromium.webapk.cal/.Main",
+      label: "Web Calendar",
+      isWebApk: true,
+    });
+    expect(afterRetry.home.clockLaunchTarget).toEqual({
+      mode: "app",
+      componentName: "com.example.clock/.Main",
+      label: "Clock",
+    });
   });
 });

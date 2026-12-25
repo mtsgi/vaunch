@@ -39,7 +39,7 @@
           }
 
           // 2. Web 環境または DOCUMENT_START_SCRIPT 非対応 WebView では localStorage から同期復元する
-          //    （settings.ts / SystemUiCore.kt と同一のスキーマ判定: 厳密な整数 schemaVersion 2 または 3 のみ採用）
+          //    （settings.ts / SystemUiCore.kt と同一のスキーマ判定: 厳密な整数 schemaVersion 2〜4 のみ採用）
           var mirrorRaw = window.localStorage.getItem("vaunch.settings.mirror.v1");
           var raw =
             mirrorRaw !== null ? mirrorRaw : window.localStorage.getItem("vaunch.settings.v1");
@@ -53,7 +53,8 @@
             Array.isArray(parsed) ||
             typeof parsed.schemaVersion !== "number" ||
             !Number.isInteger(parsed.schemaVersion) ||
-            (parsed.schemaVersion !== 2 && parsed.schemaVersion !== 3)
+            parsed.schemaVersion < 2 ||
+            parsed.schemaVersion > 4
           ) {
             return;
           }

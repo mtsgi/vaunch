@@ -8,6 +8,7 @@ import type {
   GetAppsResult,
   IconCacheStats,
   LauncherPlugin,
+  LaunchHomeTargetResult,
   LoadSettingsResult,
   PendingAppsChangedResult,
   PendingHomeIntentResult,
@@ -45,6 +46,14 @@ export class LauncherWeb extends WebPlugin implements LauncherPlugin {
 
   async launchApp(): Promise<void> {
     throw this.unavailable("Launcher プラグインは Android 環境専用です。");
+  }
+
+  async launchHomeTarget(): Promise<LaunchHomeTargetResult> {
+    throw this.unavailable("時計・カレンダーアプリの起動は Android 環境専用です。");
+  }
+
+  async cancelHomeTargetLaunch(): Promise<void> {
+    // Web 環境ではネイティブ起動を行わないため no-op
   }
 
   async openAppInfo(): Promise<void> {

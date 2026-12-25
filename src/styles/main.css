@@ -190,7 +190,8 @@ body,
 .color-picker-wrap:focus-within,
 .hex-input-field:focus-within,
 .appearance-outline-btn:focus-visible,
-.wallpaper-slider:focus-visible {
+.wallpaper-slider:focus-visible,
+.clock-trigger:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -344,7 +345,53 @@ body,
 }
 
 .clock-display {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
   text-align: left;
+}
+
+.clock-trigger {
+  position: relative;
+  appearance: none;
+  display: block;
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 6px;
+  touch-action: pan-x pinch-zoom;
+  -webkit-tap-highlight-color: transparent;
+  transition: opacity 80ms ease;
+}
+
+.clock-trigger.is-pressed {
+  opacity: 0.56;
+}
+
+.clock-trigger--date {
+  margin-top: 10px;
+}
+
+.clock-trigger--date .clock-date {
+  display: block;
+  margin-top: 0;
+}
+
+/* 日付のみ下・左右へ透過タップ領域を補助（top: 0 により時計領域と重複させない） */
+.clock-trigger--date::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: -8px;
+  bottom: -12px;
+  left: -8px;
 }
 
 .clock-time {
@@ -1117,6 +1164,73 @@ body,
 }
 
 /* ====================
+ * HomeTargetSettingsScreen
+ * ==================== */
+.target-settings-inner:has(> .search-dock) .target-settings-scroll {
+  padding-bottom: 16px;
+}
+
+.target-current-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background-color: var(--surface);
+}
+
+.target-current-card--unavailable {
+  background-color: var(--warning-bg);
+}
+
+.target-unavailable-note {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--warning-text);
+}
+
+.target-picker-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.target-picker-count {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.target-picker-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.target-picker-row {
+  padding-left: 10px;
+  padding-right: 10px;
+}
+
+.target-picker-row.is-selected {
+  background-color: var(--accent-soft);
+}
+
+.target-picker-row:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.target-picker-selected-badge {
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+/* ====================
  * AppearanceSettingsScreen
  * ==================== */
 .settings-appearance-row-right {
@@ -1685,7 +1799,8 @@ body,
 
 .home-screen[data-wallpaper-active="true"] .icon-btn:focus-visible,
 .home-screen[data-wallpaper-active="true"] .app-row-btn:focus-visible,
-.home-screen[data-wallpaper-active="true"] .app-row-a11y-action:focus-visible {
+.home-screen[data-wallpaper-active="true"] .app-row-a11y-action:focus-visible,
+.home-screen[data-wallpaper-active="true"] .clock-trigger:focus-visible {
   outline-color: var(--wp-focus);
 }
 
@@ -2101,7 +2216,8 @@ body,
     font-size: clamp(2.25rem, 11vh, 3.25rem);
   }
 
-  .clock-date {
+  .clock-date,
+  .clock-trigger--date {
     margin-top: 4px;
   }
 
@@ -2148,7 +2264,8 @@ body,
   }
 
   .app-icon-img,
-  .wallpaper-overlay-scrim {
+  .wallpaper-overlay-scrim,
+  .clock-trigger {
     transition: none;
   }
 

@@ -6,8 +6,10 @@ import {
   cloneSettings,
   createDefaultAppearanceSettings,
   createDefaultBackgroundSettings,
+  createDefaultHomeLaunchTarget,
   createDefaultSettings,
   createFavoriteEntryFromApp,
+  createHomeLaunchTargetFromApp,
   DEFAULT_ACCENT_COLOR,
   DEFAULT_WALLPAPER_OVERLAY_OPACITY,
   isDefaultAppearanceSettings,
@@ -23,6 +25,8 @@ import {
   saveSettingsMirror,
   serializeSettings,
   setAccentColor,
+  setClockLaunchTarget,
+  setDateLaunchTarget,
   setDrawerItemSize,
   setFavoritesAlign,
   setHomeBackgroundMode,
@@ -146,7 +150,9 @@ describe("settings schema, migration, sanitization, and favorites/appearance/bac
     expect(res.status).toBe("ok");
     expect(res.detectedVersion).toBe(2);
     expect(res.sanitizedFields).toEqual([]);
-    expect(res.settings.schemaVersion).toBe(3);
+    expect(res.settings.schemaVersion).toBe(SETTINGS_SCHEMA_VERSION);
+    expect(res.settings.home.clockLaunchTarget).toEqual(createDefaultHomeLaunchTarget());
+    expect(res.settings.home.dateLaunchTarget).toEqual(createDefaultHomeLaunchTarget());
     expect(res.settings.appearance).toEqual({
       theme: "dark",
       homeItemSize: "large",
@@ -567,5 +573,130 @@ describe("settings schema, migration, sanitization, and favorites/appearance/bac
     expect(loadSettingsMirror(mirrorWithRaw).settings.home.favoritesAlign).toBe("top");
     expect(loadSettingsMirror(mirrorWithRaw).settings.appearance.theme).toBe("dark");
     expect(loadSettingsMirror(mirrorWithRaw).settings.background).toEqual(s.background);
+  });
+
+  it("migrates v3 -> v4, parses/sanitizes v4 clock & date launch targets field-by-field, and preserves them across other mutations", () => {
+    // 1. v3 -> v4 fills auto targets without marking sanitized
+    const v3Raw = JSON.stringify({
+      schemaVersion: 3,
+      home: {
+        favorites: [{ componentName: "com.a/.Main", label: "Alpha" }],
+        favoritesAlign: "center",
+      },
+      appearance: createDefaultAppearanceSettings(),
+      background: createDefaultBackgroundSettings(),
+    });
+    const v3Res = parseAndMigrateSettings(v3Raw);
+    expect(v3Res.status).toBe("ok");
+    expect(v3Res.detectedVersion).toBe(3);
+    expect(v3Res.settings.schemaVersion).toBe(SETTINGS_SCHEMA_VERSION);
+    expect(v3Res.settings.home.clockLaunchTarget).toEqual({ mode: "auto" });
+    expect(v3Res.settings.home.dateLaunchTarget).toEqual({ mode: "auto" });
+
+    // 2. Valid v4 app (including WebAPK) and disabled targets
+    const v4ValidRaw = JSON.stringify({
+      schemaVersion: 4,
+      home: {
+        favorites: [],
+        favoritesAlign: "bottom",
+        clockLaunchTarget: {
+          mode: "app",
+          componentName: "com.example.clock/.MainActivity",
+          label: "Clock",
+        },
+        dateLaunchTarget: {
+          mode: "app",
+          componentName: "org.chromium.webapk.cal/.WebApkActivity",
+          label: "Web Calendar",
+          isWebApk: true,
+        },
+      },
+      appearance: createDefaultAppearanceSettings(),
+      background: createDefaultBackgroundSettings(),
+    });
+    const v4ValidRes = parseAndMigrateSettings(v4ValidRaw);
+    expect(v4ValidRes.status).toBe("ok");
+    expect(v4ValidRes.sanitizedFields).toEqual([]);
+    expect(v4ValidRes.settings.home.clockLaunchTarget).toEqual({
+      mode: "app",
+      componentName: "com.example.clock/.MainActivity",
+      label: "Clock",
+    });
+    expect(v4ValidRes.settings.home.dateLaunchTarget).toEqual({
+      mode: "app",
+      componentName: "org.chromium.webapk.cal/.WebApkActivity",
+      label: "Web Calendar",
+      isWebApk: true,
+    });
+
+    // 3. Field-level sanitization on invalid v4 clockLaunchTarget / dateLaunchTarget
+    const v4InvalidRaw = JSON.stringify({
+      schemaVersion: 4,
+      home: {
+        favorites: [{ componentName: "com.a/.Main", label: "Alpha" }],
+        favoritesAlign: "top",
+        clockLaunchTarget: { mode: "app", componentName: "   " },
+        dateLaunchTarget: {
+          mode: "app",
+          componentName: "com.example.cal/.Main",
+          label: 123,
+          isWebApk: "yes",
+        },
+      },
+      appearance: createDefaultAppearanceSettings(),
+      background: createDefaultBackgroundSettings(),
+    });
+    const v4InvalidRes = parseAndMigrateSettings(v4InvalidRaw);
+    expect(v4InvalidRes.status).toBe("sanitized");
+    expect(v4InvalidRes.sanitizedFields).toEqual([
+      "home.clockLaunchTarget",
+      "home.dateLaunchTarget",
+    ]);
+    expect(v4InvalidRes.settings.home.favoritesAlign).toBe("top");
+    expect(v4InvalidRes.settings.home.clockLaunchTarget).toEqual({ mode: "auto" });
+    expect(v4InvalidRes.settings.home.dateLaunchTarget).toEqual({
+      mode: "app",
+      componentName: "com.example.cal/.Main",
+    });
+
+    // 4. Pure mutations, cloning, equivalence, and resetAppearance preservation
+    const webApkCal = makeApp({
+      componentName: "org.chromium.webapk.cal/.WebApkActivity",
+      label: "Web Calendar",
+      isWebApk: true,
+    });
+    const base = createDefaultSettings();
+    const withClock = setClockLaunchTarget(base, { mode: "disabled" });
+    expect(withClock.home.clockLaunchTarget).toEqual({ mode: "disabled" });
+    expect(setClockLaunchTarget(withClock, { mode: "disabled" })).toBe(withClock);
+    expect(areSettingsEquivalent(base, withClock)).toBe(false);
+
+    const withDate = setDateLaunchTarget(withClock, createHomeLaunchTargetFromApp(webApkCal));
+    expect(withDate.home.dateLaunchTarget).toEqual({
+      mode: "app",
+      componentName: "org.chromium.webapk.cal/.WebApkActivity",
+      label: "Web Calendar",
+      isWebApk: true,
+    });
+
+    // Cloning isolates nested target objects
+    const cloned = cloneSettings(withDate);
+    expect(areSettingsEquivalent(cloned, withDate)).toBe(true);
+    cloned.home.clockLaunchTarget = { mode: "auto" };
+    expect(withDate.home.clockLaunchTarget).toEqual({ mode: "disabled" });
+    expect(areSettingsEquivalent(cloned, withDate)).toBe(false);
+
+    // Other mutations preserve clock/date targets
+    const afterTheme = setThemePreference(withDate, "dark");
+    const afterReset = resetAppearanceSettings(afterTheme);
+    expect(afterReset.home.clockLaunchTarget).toEqual({ mode: "disabled" });
+    expect(afterReset.home.dateLaunchTarget).toEqual(withDate.home.dateLaunchTarget);
+
+    // Mirror round-trip preserves v4 clock/date targets
+    const storage = createMemoryStorage();
+    expect(saveSettingsMirror(storage, withDate).ok).toBe(true);
+    const loaded = loadSettingsMirror(storage);
+    expect(loaded.status).toBe("ok");
+    expect(areSettingsEquivalent(loaded.settings, withDate)).toBe(true);
   });
 });

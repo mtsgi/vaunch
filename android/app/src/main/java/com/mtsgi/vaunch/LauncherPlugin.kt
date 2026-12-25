@@ -8,6 +8,7 @@ import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
@@ -22,11 +23,15 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import org.json.JSONObject
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 @CapacitorPlugin(name = "Launcher")
 class LauncherPlugin : Plugin() {
     private var pluginConnectionId: Long = 0L
     private var ownerActivityId: String? = null
+    private val homeTargetCancelGate = HomeTargetLaunchCancelGate()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private fun resolveOwnerActivityId(): String? {
         val resolved = (activity as? MainActivity)
@@ -53,6 +58,7 @@ class LauncherPlugin : Plugin() {
     }
 
     override fun handleOnDestroy() {
+        homeTargetCancelGate.cancelAll()
         PackageChangeMonitor.detachPlugin(pluginConnectionId, this)
         super.handleOnDestroy()
     }
@@ -414,6 +420,118 @@ class LauncherPlugin : Plugin() {
         call.resolve()
     }
 
+    private fun checkComponentLaunchable(
+        launcherApps: LauncherApps,
+        component: ComponentName,
+    ): ComponentExistenceCheckOutcome {
+        return try {
+            val candidates = launcherApps.getActivityList(component.packageName, Process.myUserHandle())
+            if (candidates.any { it.componentName == component }) {
+                ComponentExistenceCheckOutcome.Exists
+            } else {
+                ComponentExistenceCheckOutcome.NotFound
+            }
+        } catch (e: SecurityException) {
+            ComponentExistenceCheckOutcome.Error(
+                code = "SECURITY_ERROR",
+                message = "Permission denied to verify target app (${e.javaClass.simpleName}).",
+                errorType = e.javaClass.simpleName,
+            )
+        } catch (e: Exception) {
+            ComponentExistenceCheckOutcome.Error(
+                code = "TARGET_CHECK_FAILED",
+                message = "Failed to verify target app availability (${e.javaClass.simpleName}).",
+                errorType = e.javaClass.simpleName,
+            )
+        }
+    }
+
+    private fun startLaunchableComponent(
+        launcherApps: LauncherApps,
+        component: ComponentName,
+        verifyExists: Boolean,
+    ): ComponentLaunchOutcome {
+        val userHandle = Process.myUserHandle()
+        return try {
+            if (verifyExists) {
+                when (val check = checkComponentLaunchable(launcherApps, component)) {
+                    is ComponentExistenceCheckOutcome.Exists -> Unit
+                    is ComponentExistenceCheckOutcome.NotFound -> {
+                        return ComponentLaunchOutcome.Failure(
+                            code = "APP_NOT_FOUND",
+                            message = "Target app component was not found.",
+                        )
+                    }
+                    is ComponentExistenceCheckOutcome.Error -> {
+                        return ComponentLaunchOutcome.Failure(
+                            code = check.code,
+                            message = check.message,
+                            errorType = check.errorType,
+                        )
+                    }
+                }
+            }
+            launcherApps.startMainActivity(component, userHandle, null, null)
+            ComponentLaunchOutcome.Success
+        } catch (e: ActivityNotFoundException) {
+            ComponentLaunchOutcome.Failure(
+                code = "APP_NOT_FOUND",
+                message = "Activity not found (${e.javaClass.simpleName}).",
+                errorType = e.javaClass.simpleName,
+            )
+        } catch (e: SecurityException) {
+            ComponentLaunchOutcome.Failure(
+                code = "SECURITY_ERROR",
+                message = "Permission denied to start app (${e.javaClass.simpleName}).",
+                errorType = e.javaClass.simpleName,
+            )
+        } catch (e: IllegalArgumentException) {
+            ComponentLaunchOutcome.Failure(
+                code = "INVALID_COMPONENT",
+                message = "Invalid launch component (${e.javaClass.simpleName}).",
+                errorType = e.javaClass.simpleName,
+            )
+        } catch (e: Exception) {
+            ComponentLaunchOutcome.Failure(
+                code = "LAUNCH_FAILED",
+                message = "Failed to start app (${e.javaClass.simpleName}).",
+                errorType = e.javaClass.simpleName,
+            )
+        }
+    }
+
+    /**
+     * 最終キャンセル判定・ホスト Activity 適格判定・startMainActivity をメインスレッド上で
+     * 原子的（onNewIntent / onPause / onWindowFocusChanged と同一スレッド）に実行する。
+     * タイムアウト／割り込み時はキューから Runnable を除去しつつ原子的状態遷移で競合を排他する。
+     */
+    private fun startHomeTargetOnMainThread(
+        launcherApps: LauncherApps,
+        component: ComponentName,
+        isCancelled: () -> Boolean,
+        isHostEligible: () -> Boolean,
+    ): ComponentLaunchOutcome {
+        return HomeTargetCore.runOnMainThreadCancellably(
+            isMainThread = { Looper.myLooper() == Looper.getMainLooper() },
+            postAction = { runnable -> mainHandler.post(runnable) },
+            removeAction = { runnable -> mainHandler.removeCallbacks(runnable) },
+            timeoutMs = MAIN_THREAD_LAUNCH_TIMEOUT_MS,
+            execute = {
+                when {
+                    isCancelled() -> ComponentLaunchOutcome.Failure(
+                        code = "LAUNCH_CANCELLED",
+                        message = "Home target launch was cancelled.",
+                    )
+                    !isHostEligible() -> ComponentLaunchOutcome.Failure(
+                        code = "ACTIVITY_NOT_FOREGROUND",
+                        message = "Host activity is not active or focused.",
+                    )
+                    else -> startLaunchableComponent(launcherApps, component, verifyExists = false)
+                }
+            },
+        )
+    }
+
     @PluginMethod
     fun launchApp(call: PluginCall) {
         val rawComponent = call.getString("componentName")?.trim()
@@ -435,60 +553,141 @@ class LauncherPlugin : Plugin() {
         }
 
         val startedAt = SystemClock.elapsedRealtime()
-        val userHandle = Process.myUserHandle()
         val isWebApk = PerfDiagnostics.isLikelyWebApkPackage(component.packageName)
-        try {
-            val candidates = launcherApps.getActivityList(component.packageName, userHandle)
-            val exists = candidates.any { it.componentName == component }
-            if (!exists) {
+        when (val outcome = startLaunchableComponent(launcherApps, component, verifyExists = true)) {
+            is ComponentLaunchOutcome.Success -> {
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
                 PerfTracker.log(
                     "native.launchApp",
-                    fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "APP_NOT_FOUND", "elapsedMs" to elapsedMs),
+                    fields = arrayOf(
+                        "ok" to true,
+                        "isWebApk" to isWebApk,
+                        "elapsedMs" to elapsedMs,
+                    ),
                 )
-                call.reject("Target app component was not found.", "APP_NOT_FOUND")
-                return
+                call.resolve()
             }
-
-            launcherApps.startMainActivity(component, userHandle, null, null)
-            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            PerfTracker.log(
-                "native.launchApp",
-                fields = arrayOf(
-                    "ok" to true,
+            is ComponentLaunchOutcome.Failure -> {
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                val fields = mutableListOf<Pair<String, Any?>>(
+                    "ok" to false,
                     "isWebApk" to isWebApk,
-                    "elapsedMs" to elapsedMs,
-                ),
+                    "code" to outcome.code,
+                )
+                if (outcome.errorType != null) {
+                    fields.add("error" to outcome.errorType)
+                }
+                fields.add("elapsedMs" to elapsedMs)
+                PerfTracker.log("native.launchApp", fields = fields.toTypedArray())
+                call.reject(outcome.message, outcome.code)
+            }
+        }
+    }
+
+    @PluginMethod
+    fun cancelHomeTargetLaunch(call: PluginCall) {
+        val requestId = call.data.optLong("requestId", 0L)
+        homeTargetCancelGate.cancelUpTo(requestId)
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun launchHomeTarget(call: PluginCall) {
+        val kind = HomeTargetKind.fromIdOrNull(call.getString("kind")?.trim())
+        if (kind == null) {
+            call.reject("Valid kind (clock or date) is required.", "INVALID_TARGET_KIND")
+            return
+        }
+
+        val launcherApps = context.getSystemService(LauncherApps::class.java)
+        if (launcherApps == null) {
+            call.reject("LauncherApps service is unavailable.", "SERVICE_UNAVAILABLE")
+            return
+        }
+
+        val preferredComponentName = call.getString("preferredComponentName")?.trim()
+        val requestId = call.data.optLong("requestId", 0L)
+        val startEpoch = homeTargetCancelGate.snapshotEpoch()
+        val startedAt = SystemClock.elapsedRealtime()
+        val appContext = context.applicationContext ?: context
+        val isCancelled: () -> Boolean = { homeTargetCancelGate.isCancelled(requestId, startEpoch) }
+        val isHostEligible: () -> Boolean = { (activity as? MainActivity)?.isEligibleForUserLaunch() == true }
+
+        // CapacitorPlugins スレッドを専有せず専用ワーカースレッドで候補解決を行うことで、
+        // 解決中に JS から cancelHomeTargetLaunch が届いた場合も即座にキャンセルを反映できるようにする
+        homeTargetExecutor.execute {
+            val outcome = HomeTargetCore.executeHomeTargetLaunchPlan(
+                preferredComponentName = preferredComponentName,
+                isHostEligible = isHostEligible,
+                isCancelled = isCancelled,
+                checkComponentExists = { rawComp ->
+                    val parsed = ComponentName.unflattenFromString(rawComp)
+                    if (parsed == null) {
+                        ComponentExistenceCheckOutcome.NotFound
+                    } else {
+                        checkComponentLaunchable(launcherApps, parsed)
+                    }
+                },
+                resolveAutoTarget = {
+                    HomeTargetResolver.resolveAutoTarget(
+                        context = appContext,
+                        kind = kind,
+                        launcherApps = launcherApps,
+                        isCancelled = isCancelled,
+                    )
+                },
+                startComponent = { rawComp ->
+                    val parsed = ComponentName.unflattenFromString(rawComp)
+                    if (parsed == null) {
+                        ComponentLaunchOutcome.Failure("INVALID_COMPONENT", "Invalid componentName.")
+                    } else {
+                        startHomeTargetOnMainThread(
+                            launcherApps = launcherApps,
+                            component = parsed,
+                            isCancelled = isCancelled,
+                            isHostEligible = isHostEligible,
+                        )
+                    }
+                },
             )
-            call.resolve()
-        } catch (e: ActivityNotFoundException) {
+
             val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            PerfTracker.log(
-                "native.launchApp",
-                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "APP_NOT_FOUND", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
-            )
-            call.reject("Activity not found (${e.javaClass.simpleName}).", "APP_NOT_FOUND")
-        } catch (e: SecurityException) {
-            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            PerfTracker.log(
-                "native.launchApp",
-                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "SECURITY_ERROR", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
-            )
-            call.reject("Permission denied to start app (${e.javaClass.simpleName}).", "SECURITY_ERROR")
-        } catch (e: IllegalArgumentException) {
-            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            PerfTracker.log(
-                "native.launchApp",
-                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "INVALID_COMPONENT", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
-            )
-            call.reject("Invalid launch component (${e.javaClass.simpleName}).", "INVALID_COMPONENT")
-        } catch (e: Exception) {
-            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            PerfTracker.log(
-                "native.launchApp",
-                fields = arrayOf("ok" to false, "isWebApk" to isWebApk, "code" to "LAUNCH_FAILED", "error" to e.javaClass.simpleName, "elapsedMs" to elapsedMs),
-            )
-            call.reject("Failed to start app (${e.javaClass.simpleName}).", "LAUNCH_FAILED")
+            when (outcome) {
+                is HomeTargetLaunchOutcome.Success -> {
+                    PerfTracker.log(
+                        "native.launchHomeTarget",
+                        fields = arrayOf(
+                            "ok" to true,
+                            "kind" to kind.id,
+                            "mode" to outcome.mode.id,
+                            "candidates" to outcome.candidateCount,
+                            "tier" to outcome.signalTier,
+                            "elapsedMs" to elapsedMs,
+                        ),
+                    )
+                    val result = JSObject().apply {
+                        put("mode", outcome.mode.id)
+                        put("componentName", outcome.componentName)
+                    }
+                    call.resolve(result)
+                }
+                is HomeTargetLaunchOutcome.Failure -> {
+                    val fields = mutableListOf<Pair<String, Any?>>(
+                        "ok" to false,
+                        "kind" to kind.id,
+                        "mode" to outcome.mode.id,
+                        "code" to outcome.code,
+                        "candidates" to outcome.candidateCount,
+                        "tier" to outcome.signalTier,
+                    )
+                    if (outcome.errorType != null) {
+                        fields.add("error" to outcome.errorType)
+                    }
+                    fields.add("elapsedMs" to elapsedMs)
+                    PerfTracker.log("native.launchHomeTarget", fields = fields.toTypedArray())
+                    call.reject(outcome.message, outcome.code)
+                }
+            }
         }
     }
 
@@ -1047,6 +1246,8 @@ class LauncherPlugin : Plugin() {
     }
 
     fun dispatchHomeIntent(seq: Long): Boolean {
+        // 明示的 HOME Intent 到着時点で進行中の時計・日付起動をメインスレッド上で即座にキャンセルする
+        homeTargetCancelGate.cancelAll()
         if (!hasListeners(EVENT_HOME_INTENT)) {
             return false
         }
@@ -1129,9 +1330,13 @@ class LauncherPlugin : Plugin() {
 
     companion object {
         private const val MAX_PERF_FIELDS = 16
+        private const val MAIN_THREAD_LAUNCH_TIMEOUT_MS = 2_000L
         private const val EVENT_BACK_PRESSED = "backPressed"
         private const val EVENT_HOME_INTENT = "homeIntent"
         private const val EVENT_APPS_CHANGED = "appsChanged"
         private const val EVENT_WALLPAPER_CHANGED = "wallpaperChanged"
+        private val homeTargetExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "vaunch-home-target").apply { isDaemon = true }
+        }
     }
 }

@@ -30,6 +30,8 @@ const {
   favoriteCount,
   unavailableFavoriteCount,
   favoritesAlign,
+  clockTargetSummary,
+  dateTargetSummary,
   appearance,
   background,
   wallpaperState,
@@ -59,6 +61,8 @@ const {
   favoriteCount: number;
   unavailableFavoriteCount: number;
   favoritesAlign: FavoritesAlign;
+  clockTargetSummary: string;
+  dateTargetSummary: string;
   appearance: AppearanceSettingsV2;
   background: BackgroundSettingsV3;
   wallpaperState: WallpaperStateSnapshot;
@@ -77,6 +81,8 @@ const {
 const emit = defineEmits<{
   back: [];
   openFavoritesManage: [];
+  openClockTargetSettings: [];
+  openDateTargetSettings: [];
   openBackgroundSettings: [];
   openAppearanceSettings: [];
   updateFavoritesAlign: [align: FavoritesAlign];
@@ -306,6 +312,56 @@ const autoSyncStatusText = computed(() => {
             <span class="settings-row-main">
               <span class="settings-row-title">お気に入りの管理</span>
               <span class="settings-row-desc">{{ favoritesManageSummary }}</span>
+            </span>
+            <svg
+              aria-hidden="true"
+              class="settings-nav-chevron"
+              fill="none"
+              height="18"
+              stroke="currentColor"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="1.8"
+              viewBox="0 0 24 24"
+              width="18"
+            >
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="settings-action-row settings-nav-row"
+            @click="emit('openClockTargetSettings')"
+          >
+            <span class="settings-row-main">
+              <span class="settings-row-title">時計のタップ動作</span>
+              <span class="settings-row-desc">{{ clockTargetSummary }}</span>
+            </span>
+            <svg
+              aria-hidden="true"
+              class="settings-nav-chevron"
+              fill="none"
+              height="18"
+              stroke="currentColor"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="1.8"
+              viewBox="0 0 24 24"
+              width="18"
+            >
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="settings-action-row settings-nav-row"
+            @click="emit('openDateTargetSettings')"
+          >
+            <span class="settings-row-main">
+              <span class="settings-row-title">日付のタップ動作</span>
+              <span class="settings-row-desc">{{ dateTargetSummary }}</span>
             </span>
             <svg
               aria-hidden="true"
