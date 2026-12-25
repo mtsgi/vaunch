@@ -3,8 +3,14 @@ package com.mtsgi.vaunch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * HomeTargetCore のフレームワーク非依存ロジック（候補選択の決定論的優先順位、リゾルバ／自パッケージ除外、
@@ -516,5 +522,200 @@ class HomeTargetCoreTest {
         assertTrue(launched.isEmpty())
         assertTrue(cancelledManual is HomeTargetLaunchOutcome.Failure)
         assertEquals("LAUNCH_CANCELLED", (cancelledManual as HomeTargetLaunchOutcome.Failure).code)
+    }
+
+    @Test
+    fun runOnMainThreadCancellably_timeoutOrInterruptBeforeStartRemovesCallbackAndNeverExecutes() {
+        // 1. Timeout before posted runnable starts -> removes callback, returns LAUNCH_CANCELLED,
+        //    and even if the runnable was already dequeued and runs later, execute is NEVER invoked
+        val postedRef = AtomicReference<Runnable?>()
+        val removedRef = AtomicReference<Runnable?>()
+        val executeCount = AtomicInteger(0)
+
+        val timedOut = HomeTargetCore.runOnMainThreadCancellably(
+            isMainThread = { false },
+            postAction = { runnable ->
+                postedRef.set(runnable)
+                true
+            },
+            removeAction = { runnable ->
+                removedRef.set(runnable)
+            },
+            timeoutMs = 20L,
+            execute = {
+                executeCount.incrementAndGet()
+                ComponentLaunchOutcome.Success
+            },
+        )
+        assertTrue(timedOut is ComponentLaunchOutcome.Failure)
+        assertEquals("LAUNCH_CANCELLED", (timedOut as ComponentLaunchOutcome.Failure).code)
+        assertSame(postedRef.get(), removedRef.get())
+
+        // Simulate Looper executing a runnable that was already dequeued right before removeCallbacks
+        postedRef.get()!!.run()
+        assertEquals(0, executeCount.get())
+
+        // 2. InterruptedException before posted runnable starts -> removes callback, returns LAUNCH_CANCELLED,
+        //    restores interrupt flag, and never invokes execute even if runnable runs later
+        val postedInterruptRef = AtomicReference<Runnable?>()
+        val removedInterruptRef = AtomicReference<Runnable?>()
+        val interruptExecuteCount = AtomicInteger(0)
+        val postedLatch = CountDownLatch(1)
+        val resultRef = AtomicReference<ComponentLaunchOutcome?>()
+        val interruptedAfterReturn = AtomicBoolean(false)
+
+        val worker = Thread {
+            val outcome = HomeTargetCore.runOnMainThreadCancellably(
+                isMainThread = { false },
+                postAction = { runnable ->
+                    postedInterruptRef.set(runnable)
+                    postedLatch.countDown()
+                    true
+                },
+                removeAction = { runnable ->
+                    removedInterruptRef.set(runnable)
+                },
+                timeoutMs = 5_000L,
+                execute = {
+                    interruptExecuteCount.incrementAndGet()
+                    ComponentLaunchOutcome.Success
+                },
+            )
+            interruptedAfterReturn.set(Thread.currentThread().isInterrupted)
+            resultRef.set(outcome)
+        }
+        worker.start()
+        assertTrue(postedLatch.await(2, TimeUnit.SECONDS))
+        worker.interrupt()
+        worker.join(2_000L)
+        assertFalse(worker.isAlive)
+
+        val interruptedOutcome = resultRef.get()
+        assertTrue(interruptedOutcome is ComponentLaunchOutcome.Failure)
+        assertEquals("LAUNCH_CANCELLED", (interruptedOutcome as ComponentLaunchOutcome.Failure).code)
+        assertTrue(interruptedAfterReturn.get())
+        assertSame(postedInterruptRef.get(), removedInterruptRef.get())
+
+        postedInterruptRef.get()!!.run()
+        assertEquals(0, interruptExecuteCount.get())
+    }
+
+    @Test
+    fun runOnMainThreadCancellably_timeoutOrInterruptAfterStartWaitsForActualOutcomeWithoutContradiction() {
+        // 1. Timeout expires while main thread has ALREADY started execute() ->
+        //    must NOT remove callback or return LAUNCH_CANCELLED; waits and returns actual Success
+        val startedLatch = CountDownLatch(1)
+        val releaseExecuteLatch = CountDownLatch(1)
+        val removeCalled = AtomicBoolean(false)
+        val executeCount = AtomicInteger(0)
+        val mainThreads = mutableListOf<Thread>()
+
+        val outcomeRef = AtomicReference<ComponentLaunchOutcome?>()
+        val worker = Thread {
+            outcomeRef.set(
+                HomeTargetCore.runOnMainThreadCancellably(
+                    isMainThread = { false },
+                    postAction = { runnable ->
+                        val t = Thread(runnable, "fake-main-timeout")
+                        mainThreads.add(t)
+                        t.start()
+                        true
+                    },
+                    removeAction = { removeCalled.set(true) },
+                    timeoutMs = 30L,
+                    execute = {
+                        executeCount.incrementAndGet()
+                        startedLatch.countDown()
+                        assertTrue(releaseExecuteLatch.await(2, TimeUnit.SECONDS))
+                        ComponentLaunchOutcome.Success
+                    },
+                ),
+            )
+        }
+        worker.start()
+        assertTrue(startedLatch.await(2, TimeUnit.SECONDS))
+        // Let worker's 30ms await timeout elapse while execute() is still running
+        Thread.sleep(80L)
+        releaseExecuteLatch.countDown()
+        worker.join(2_000L)
+        mainThreads.forEach { it.join(2_000L) }
+
+        assertEquals(1, executeCount.get())
+        assertFalse(removeCalled.get())
+        assertEquals(ComponentLaunchOutcome.Success, outcomeRef.get())
+
+        // 2. InterruptedException while main thread has ALREADY started execute() returning APP_NOT_FOUND ->
+        //    must NOT return LAUNCH_CANCELLED; waits for actual APP_NOT_FOUND and preserves interrupt flag
+        val startedLatch2 = CountDownLatch(1)
+        val releaseExecuteLatch2 = CountDownLatch(1)
+        val removeCalled2 = AtomicBoolean(false)
+        val outcomeRef2 = AtomicReference<ComponentLaunchOutcome?>()
+        val interruptedAfterReturn2 = AtomicBoolean(false)
+        val mainThreads2 = mutableListOf<Thread>()
+
+        val worker2 = Thread {
+            val outcome = HomeTargetCore.runOnMainThreadCancellably(
+                isMainThread = { false },
+                postAction = { runnable ->
+                    val t = Thread(runnable, "fake-main-interrupt")
+                    mainThreads2.add(t)
+                    t.start()
+                    true
+                },
+                removeAction = { removeCalled2.set(true) },
+                timeoutMs = 5_000L,
+                execute = {
+                    startedLatch2.countDown()
+                    assertTrue(releaseExecuteLatch2.await(2, TimeUnit.SECONDS))
+                    ComponentLaunchOutcome.Failure("APP_NOT_FOUND", "Gone", "ActivityNotFoundException")
+                },
+            )
+            interruptedAfterReturn2.set(Thread.currentThread().isInterrupted)
+            outcomeRef2.set(outcome)
+        }
+        worker2.start()
+        assertTrue(startedLatch2.await(2, TimeUnit.SECONDS))
+        worker2.interrupt()
+        Thread.sleep(40L)
+        releaseExecuteLatch2.countDown()
+        worker2.join(2_000L)
+        mainThreads2.forEach { it.join(2_000L) }
+
+        assertFalse(removeCalled2.get())
+        assertTrue(interruptedAfterReturn2.get())
+        val actualFailure = outcomeRef2.get()
+        assertTrue(actualFailure is ComponentLaunchOutcome.Failure)
+        assertEquals("APP_NOT_FOUND", (actualFailure as ComponentLaunchOutcome.Failure).code)
+    }
+
+    @Test
+    fun runOnMainThreadCancellably_handlesPostFailureAndDirectMainThreadFastPath() {
+        val executeCount = AtomicInteger(0)
+        val postFailed = HomeTargetCore.runOnMainThreadCancellably(
+            isMainThread = { false },
+            postAction = { false },
+            removeAction = {},
+            timeoutMs = 100L,
+            execute = {
+                executeCount.incrementAndGet()
+                ComponentLaunchOutcome.Success
+            },
+        )
+        assertEquals(0, executeCount.get())
+        assertTrue(postFailed is ComponentLaunchOutcome.Failure)
+        assertEquals("ACTIVITY_NOT_FOREGROUND", (postFailed as ComponentLaunchOutcome.Failure).code)
+
+        val direct = HomeTargetCore.runOnMainThreadCancellably(
+            isMainThread = { true },
+            postAction = { throw AssertionError("postAction must not be called on main thread") },
+            removeAction = {},
+            timeoutMs = 100L,
+            execute = {
+                executeCount.incrementAndGet()
+                ComponentLaunchOutcome.Success
+            },
+        )
+        assertEquals(1, executeCount.get())
+        assertEquals(ComponentLaunchOutcome.Success, direct)
     }
 }

@@ -23,11 +23,8 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import org.json.JSONObject
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 
 @CapacitorPlugin(name = "Launcher")
 class LauncherPlugin : Plugin() {
@@ -506,6 +503,7 @@ class LauncherPlugin : Plugin() {
     /**
      * 最終キャンセル判定・ホスト Activity 適格判定・startMainActivity をメインスレッド上で
      * 原子的（onNewIntent / onPause / onWindowFocusChanged と同一スレッド）に実行する。
+     * タイムアウト／割り込み時はキューから Runnable を除去しつつ原子的状態遷移で競合を排他する。
      */
     private fun startHomeTargetOnMainThread(
         launcherApps: LauncherApps,
@@ -513,52 +511,24 @@ class LauncherPlugin : Plugin() {
         isCancelled: () -> Boolean,
         isHostEligible: () -> Boolean,
     ): ComponentLaunchOutcome {
-        val execute: () -> ComponentLaunchOutcome = {
-            when {
-                isCancelled() -> ComponentLaunchOutcome.Failure(
-                    code = "LAUNCH_CANCELLED",
-                    message = "Home target launch was cancelled.",
-                )
-                !isHostEligible() -> ComponentLaunchOutcome.Failure(
-                    code = "ACTIVITY_NOT_FOREGROUND",
-                    message = "Host activity is not active or focused.",
-                )
-                else -> startLaunchableComponent(launcherApps, component, verifyExists = false)
-            }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            return execute()
-        }
-        val outcomeRef = AtomicReference<ComponentLaunchOutcome?>()
-        val latch = CountDownLatch(1)
-        val posted = mainHandler.post {
-            try {
-                outcomeRef.set(execute())
-            } finally {
-                latch.countDown()
-            }
-        }
-        if (!posted) {
-            return ComponentLaunchOutcome.Failure(
-                code = "ACTIVITY_NOT_FOREGROUND",
-                message = "Main thread is unavailable for launch.",
-            )
-        }
-        val completed = try {
-            latch.await(MAIN_THREAD_LAUNCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
-        if (!completed) {
-            return ComponentLaunchOutcome.Failure(
-                code = "LAUNCH_CANCELLED",
-                message = "Timed out waiting for main thread launch confirmation.",
-            )
-        }
-        return outcomeRef.get() ?: ComponentLaunchOutcome.Failure(
-            code = "LAUNCH_FAILED",
-            message = "Failed to obtain launch outcome.",
+        return HomeTargetCore.runOnMainThreadCancellably(
+            isMainThread = { Looper.myLooper() == Looper.getMainLooper() },
+            postAction = { runnable -> mainHandler.post(runnable) },
+            removeAction = { runnable -> mainHandler.removeCallbacks(runnable) },
+            timeoutMs = MAIN_THREAD_LAUNCH_TIMEOUT_MS,
+            execute = {
+                when {
+                    isCancelled() -> ComponentLaunchOutcome.Failure(
+                        code = "LAUNCH_CANCELLED",
+                        message = "Home target launch was cancelled.",
+                    )
+                    !isHostEligible() -> ComponentLaunchOutcome.Failure(
+                        code = "ACTIVITY_NOT_FOREGROUND",
+                        message = "Host activity is not active or focused.",
+                    )
+                    else -> startLaunchableComponent(launcherApps, component, verifyExists = false)
+                }
+            },
         )
     }
 

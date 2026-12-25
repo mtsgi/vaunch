@@ -1,6 +1,10 @@
 package com.mtsgi.vaunch
 
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 enum class HomeTargetKind(val id: String) {
     CLOCK("clock"),
@@ -441,6 +445,95 @@ object HomeTargetCore {
                 signalTier = selected.signalTier,
                 errorType = autoResult.errorType,
             )
+        }
+    }
+
+    private const val MAIN_DISPATCH_PENDING = 0
+    private const val MAIN_DISPATCH_STARTED = 1
+    private const val MAIN_DISPATCH_CANCELLED = 2
+
+    /**
+     * ワーカースレッドからメインスレッドへ起動確定処理を委譲する際、
+     * タイムアウト／割り込みと起動処理開始の競合を原子的 3 状態 (PENDING / STARTED / CANCELLED) で排他制御する。
+     *
+     * - キャンセル確定 (PENDING -> CANCELLED) に成功した場合は removeAction でキューから除去し、
+     *   すでにデキュー済みであってもメインスレッド側の execute (startMainActivity) は絶対に実行されない。
+     * - すでにメインスレッド側が開始 (PENDING -> STARTED) していた場合は、矛盾する LAUNCH_CANCELLED を返さず、
+     *   実際の起動処理が完了するまで待機して実結果を返す（割り込みフラグは保持する）。
+     */
+    fun runOnMainThreadCancellably(
+        isMainThread: () -> Boolean,
+        postAction: (Runnable) -> Boolean,
+        removeAction: (Runnable) -> Unit,
+        timeoutMs: Long,
+        execute: () -> ComponentLaunchOutcome,
+    ): ComponentLaunchOutcome {
+        if (isMainThread()) {
+            return execute()
+        }
+
+        val state = AtomicInteger(MAIN_DISPATCH_PENDING)
+        val outcomeRef = AtomicReference<ComponentLaunchOutcome?>()
+        val latch = CountDownLatch(1)
+        val runnable = Runnable {
+            if (!state.compareAndSet(MAIN_DISPATCH_PENDING, MAIN_DISPATCH_STARTED)) {
+                return@Runnable
+            }
+            try {
+                outcomeRef.set(execute())
+            } finally {
+                latch.countDown()
+            }
+        }
+
+        if (!postAction(runnable)) {
+            return ComponentLaunchOutcome.Failure(
+                code = "ACTIVITY_NOT_FOREGROUND",
+                message = "Main thread is unavailable for launch.",
+            )
+        }
+
+        var wasInterrupted = false
+        val completed = try {
+            latch.await(timeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            wasInterrupted = true
+            false
+        }
+
+        try {
+            if (!completed) {
+                if (state.compareAndSet(MAIN_DISPATCH_PENDING, MAIN_DISPATCH_CANCELLED)) {
+                    removeAction(runnable)
+                    return ComponentLaunchOutcome.Failure(
+                        code = "LAUNCH_CANCELLED",
+                        message = if (wasInterrupted) {
+                            "Interrupted while waiting for main thread launch confirmation."
+                        } else {
+                            "Timed out waiting for main thread launch confirmation."
+                        },
+                    )
+                }
+
+                // すでにメインスレッド側が起動処理を開始済みのため、矛盾するキャンセルを返さず完了を待つ
+                while (true) {
+                    try {
+                        latch.await()
+                        break
+                    } catch (_: InterruptedException) {
+                        wasInterrupted = true
+                    }
+                }
+            }
+
+            return outcomeRef.get() ?: ComponentLaunchOutcome.Failure(
+                code = "LAUNCH_FAILED",
+                message = "Failed to obtain launch outcome.",
+            )
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt()
+            }
         }
     }
 
