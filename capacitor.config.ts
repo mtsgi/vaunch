@@ -4,8 +4,10 @@ const config: CapacitorConfig = {
   appId: "com.mtsgi.vaunch",
   appName: "Vaunch",
   webDir: "dist",
+  loggingBehavior: "none",
   android: {
     allowMixedContent: false,
+    loggingBehavior: "none",
   },
   plugins: {
     SystemBars: {

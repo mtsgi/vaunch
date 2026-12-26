@@ -394,5 +394,9 @@ describe("classifyMetadataError", () => {
     const failed = classifyMetadataError({ code: "METADATA_FAILED", message: "IPC error" });
     expect(failed.kind).toBe("failed");
     expect(failed.message).toBe("IPC error");
+    const tooLarge = classifyMetadataError({ code: "PAYLOAD_TOO_LARGE", message: "too big" });
+    expect(tooLarge.kind).toBe("failed");
+    expect(tooLarge.code).toBe("PAYLOAD_TOO_LARGE");
+    expect(tooLarge.message).toContain("256 KB");
   });
 });

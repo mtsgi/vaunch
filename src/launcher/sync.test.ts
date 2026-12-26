@@ -145,6 +145,34 @@ describe("AppsSyncCoordinator race-condition guards", () => {
     expect(coordinator.isCurrentMetadataRequest(survivingMetaReq)).toBe(true);
   });
 
+  it("keeps in-flight metadata request valid when an unrelated app triggers auto-sync", () => {
+    const coordinator = new AppsSyncCoordinator();
+    const bootToken = coordinator.beginListFetch(false)!;
+    coordinator.finishListFetch(bootToken);
+
+    const activeMetaReq = coordinator.beginMetadataFetch("com.example.active");
+    expect(coordinator.isCurrentMetadataRequest(activeMetaReq)).toBe(true);
+
+    // Unrelated app B updates via auto-sync -> increments listGeneration, NOT metadataGlobalGeneration
+    const unrelatedAuto = coordinator.beginAutoListFetch({
+      packages: ["com.example.other"],
+      changeSeq: 2,
+      fullInvalidation: false,
+    })!;
+    expect(coordinator.isCurrentMetadataRequest(activeMetaReq)).toBe(true);
+    coordinator.finishListFetchWithNext(unrelatedAuto);
+    expect(coordinator.isCurrentMetadataRequest(activeMetaReq)).toBe(true);
+
+    // Overflowed fullInvalidation auto-sync DOES invalidate active metadata request
+    const fullAuto = coordinator.beginAutoListFetch({
+      packages: [],
+      changeSeq: 3,
+      fullInvalidation: true,
+    })!;
+    expect(coordinator.isCurrentMetadataRequest(activeMetaReq)).toBe(false);
+    coordinator.finishListFetchWithNext(fullAuto);
+  });
+
   it("discards older overlapping WebAPK summary revalidation when a newer summary starts in same list generation", () => {
     const coordinator = new AppsSyncCoordinator();
     const listToken = coordinator.beginListFetch(false)!;

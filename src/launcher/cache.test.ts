@@ -357,4 +357,144 @@ describe("apps local cache", () => {
     });
     expect(allRemoved[0].webApk).toBeUndefined();
   });
+
+  it("preserves existing WebAPK summary cache when detailed metadata is truncated, unavailable, or partial, while applying complete authoritative removals", () => {
+    const existingWebApk = {
+      startUrl: "https://keep.example.com/",
+      scope: "https://keep.example.com/",
+      themeColor: "#42B883",
+    };
+    const apps = [
+      makeApp({
+        packageName: "org.chromium.webapk.guard",
+        componentName: "org.chromium.webapk.guard/.Main",
+        label: "GuardApp",
+        isWebApk: true,
+        webApk: existingWebApk,
+      }),
+    ];
+    const limits = {
+      maxTopLevelEntries: 500,
+      maxStringLength: 16384,
+      maxCollectionItems: 100,
+      maxByteArrayBytes: 256,
+      maxNestedBundleEntries: 100,
+      maxNestingDepth: 6,
+      maxPayloadBytes: 262144,
+    };
+
+    // 1. Truncated / omitted metadataCollection must NOT overwrite existing cache
+    const afterTruncated = applyAppMetadataDetailToApps(apps, {
+      schemaVersion: 2,
+      packageName: "org.chromium.webapk.guard",
+      metadataStatus: "ok",
+      metadataCollection: {
+        status: "ok",
+        totalCount: 10,
+        returnedCount: 0,
+        omittedCount: 10,
+        truncated: true,
+        truncationReasons: ["max_payload_budget"],
+        limits,
+        entries: [],
+      },
+      webApk: null,
+    });
+    expect(afterTruncated[0].webApk).toEqual(existingWebApk);
+
+    // 2. Unavailable Bundle (metadataStatus="unavailable" or collection.status="unavailable") must NOT overwrite cache
+    const afterUnavailable = applyAppMetadataDetailToApps(apps, {
+      schemaVersion: 2,
+      packageName: "org.chromium.webapk.guard",
+      metadataStatus: "unavailable",
+      metadataCollection: {
+        status: "unavailable",
+        unavailableReason: "unreadable",
+        totalCount: 0,
+        returnedCount: 0,
+        omittedCount: 0,
+        truncated: false,
+        truncationReasons: [],
+        limits,
+        entries: [],
+      },
+      webApk: {},
+    });
+    expect(afterUnavailable[0].webApk).toEqual(existingWebApk);
+
+    // 3. Partial acquisition (returnedCount < totalCount) or unreadable/truncated summary key must NOT overwrite cache
+    const afterPartialKey = applyAppMetadataDetailToApps(apps, {
+      schemaVersion: 2,
+      packageName: "org.chromium.webapk.guard",
+      metadataStatus: "ok",
+      metadataCollection: {
+        status: "ok",
+        totalCount: 1,
+        returnedCount: 1,
+        omittedCount: 0,
+        truncated: false,
+        truncationReasons: [],
+        limits,
+        entries: [
+          {
+            key: "org.chromium.webapk.shell_apk.startUrl",
+            value: {
+              kind: "unavailable",
+              androidType: "unknown",
+              value: null,
+              reason: "unreadable",
+            },
+          },
+        ],
+      },
+      webApk: {},
+    });
+    expect(afterPartialKey[0].webApk).toEqual(existingWebApk);
+
+    // 4. Complete authoritative acquisition confirming field removal MUST update/clear cache as before
+    const afterCompletePartialRemoval = applyAppMetadataDetailToApps(apps, {
+      schemaVersion: 2,
+      packageName: "org.chromium.webapk.guard",
+      metadataStatus: "ok",
+      metadataCollection: {
+        status: "ok",
+        totalCount: 1,
+        returnedCount: 1,
+        omittedCount: 0,
+        truncated: false,
+        truncationReasons: [],
+        limits,
+        entries: [
+          {
+            key: "org.chromium.webapk.shell_apk.startUrl",
+            value: { kind: "string", androidType: "String", value: "https://new.example.com/" },
+          },
+        ],
+      },
+      webApk: {
+        startUrl: "https://new.example.com/",
+      },
+    });
+    expect(afterCompletePartialRemoval[0].webApk).toEqual({
+      startUrl: "https://new.example.com/",
+    });
+
+    const afterCompleteEmpty = applyAppMetadataDetailToApps(afterCompletePartialRemoval, {
+      schemaVersion: 2,
+      packageName: "org.chromium.webapk.guard",
+      metadataStatus: "empty",
+      metadataCollection: {
+        status: "empty",
+        totalCount: 0,
+        returnedCount: 0,
+        omittedCount: 0,
+        truncated: false,
+        truncationReasons: [],
+        limits,
+        entries: [],
+      },
+      webApk: {},
+    });
+    expect(afterCompleteEmpty[0].webApk).toBeUndefined();
+  });
 });
