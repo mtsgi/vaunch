@@ -312,6 +312,7 @@ class LauncherPlugin : Plugin() {
                 val errorCode = when (e) {
                     is PackageManager.NameNotFoundException -> "PACKAGE_NOT_FOUND"
                     is SecurityException -> "SECURITY_ERROR"
+                    is MetadataInspectorCore.PayloadSizeLimitExceededException -> "PAYLOAD_TOO_LARGE"
                     else -> "METADATA_FAILED"
                 }
                 PerfTracker.log(
@@ -1386,10 +1387,15 @@ class LauncherPlugin : Plugin() {
         for (pkg in batch.packages) {
             packagesArr.put(pkg)
         }
+        val removedPackagesArr = JSArray()
+        for (pkg in batch.removedPackages) {
+            removedPackagesArr.put(pkg)
+        }
         return JSObject().apply {
             put("seq", batch.seq)
             put("reasons", reasonsArr)
             put("packages", packagesArr)
+            put("removedPackages", removedPackagesArr)
             put("packageCount", batch.packageCount)
             put("eventCount", batch.eventCount)
             put("webApkAffected", batch.webApkAffected)

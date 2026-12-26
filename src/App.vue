@@ -54,6 +54,7 @@ import {
 } from "./launcher/metadataInspector";
 import {
   MetadataSessionController,
+  updateObservedRemovedPackages,
   type MetadataSessionSnapshot,
 } from "./launcher/metadataSession";
 import {
@@ -862,6 +863,11 @@ async function verifyMissingMetadataTargetAvailability(
   if (!androidPlatform || isUnmounted) {
     return;
   }
+  const checkHandle = metadataSession.beginAvailabilityCheck(expectedSessionId);
+  if (!checkHandle) {
+    return;
+  }
+
   // 同一パッケージの別コンポーネントが一覧に存在する場合は、即座に起動 Activity 変更を検出可能
   const sibling = apps.value.find(
     (entry) =>
@@ -869,7 +875,11 @@ async function verifyMissingMetadataTargetAvailability(
   );
   if (sibling) {
     if (
-      metadataSession.markUnavailable(expectedSessionId, "activity_changed", sibling.componentName)
+      metadataSession.completeAvailabilityCheck(
+        checkHandle,
+        "activity_changed",
+        sibling.componentName,
+      )
     ) {
       clearMetadataCopyFeedback();
     }
@@ -882,13 +892,16 @@ async function verifyMissingMetadataTargetAvailability(
       componentName: target.componentName,
       observedRemovedEvent,
     });
-    if (isUnmounted || metadataSession.getCurrentSessionId() !== expectedSessionId) {
+    if (isUnmounted || !metadataSession.isAvailabilityCheckCurrent(checkHandle)) {
+      return;
+    }
+    if (apps.value.some((entry) => entry.componentName === target.componentName)) {
       return;
     }
     if (result.state !== "available" && result.state !== "check_failed") {
       if (
-        metadataSession.markUnavailable(
-          expectedSessionId,
+        metadataSession.completeAvailabilityCheck(
+          checkHandle,
           result.state,
           result.replacementComponentName,
         )
@@ -898,11 +911,13 @@ async function verifyMissingMetadataTargetAvailability(
     }
   } catch {
     // 確認 API 自体の失敗では安易にアンインストール断定せず、可視性制約を含む利用不可へ安全フォールバック
-    if (isUnmounted || metadataSession.getCurrentSessionId() !== expectedSessionId) {
+    if (isUnmounted || !metadataSession.isAvailabilityCheckCurrent(checkHandle)) {
       return;
     }
-    const fallbackState = observedRemovedEvent ? "uninstalled" : "removed_or_restricted";
-    if (metadataSession.markUnavailable(expectedSessionId, fallbackState, null)) {
+    if (apps.value.some((entry) => entry.componentName === target.componentName)) {
+      return;
+    }
+    if (metadataSession.completeAvailabilityCheck(checkHandle, "removed_or_restricted", null)) {
       clearMetadataCopyFeedback();
     }
   }
@@ -1065,19 +1080,9 @@ function handleAppsChangedEvent(payload: AppsChangedPayload, fromPending: boolea
     return;
   }
 
-  // onPackageRemoved シグナルのみをアンインストール根拠候補として記録する（他理由は誤断定防止のため記録しない）
-  if (payload.reasons.includes("removed")) {
-    for (const raw of payload.packages) {
-      const pkg = raw.trim();
-      if (pkg.length > 0) {
-        recentRemovedPackages.add(pkg);
-      }
-    }
-  } else if (payload.reasons.includes("added") || payload.reasons.includes("available")) {
-    for (const raw of payload.packages) {
-      recentRemovedPackages.delete(raw.trim());
-    }
-  }
+  // パッケージ単位の onPackageRemoved シグナルのみをアンインストール根拠候補として記録する
+  // （削除・更新・追加が混在するバッチで無関係パッケージを削除扱いしない）
+  updateObservedRemovedPackages(recentRemovedPackages, payload);
 
   // 変更通知受信時点で対象パッケージの進行中メタデータ要求を先行無効化し、旧データの書き戻しを防ぐ
   if (payload.overflowed) {

@@ -1122,3 +1122,20 @@ export function formatPackageAvailabilityNotice(
       };
   }
 }
+
+/**
+ * 取得上限によってすべてのメタデータ項目が省略された状態（本来の 0 件ではない）を判定する。
+ */
+export function isAllMetadataEntriesOmitted(collection: AppMetadataCollection): boolean {
+  if (collection.status === "unavailable" || collection.entries.length > 0) {
+    return false;
+  }
+  return collection.omittedCount > 0 || (collection.truncated && collection.totalCount > 0);
+}
+
+/**
+ * 省略されたエントリ件数を算出する（totalCount - entries.length との整合を保証）。
+ */
+export function getOmittedMetadataCount(collection: AppMetadataCollection): number {
+  return Math.max(collection.omittedCount, collection.totalCount - collection.entries.length, 0);
+}

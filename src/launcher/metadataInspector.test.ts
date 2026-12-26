@@ -12,6 +12,8 @@ import {
   formatValueNodeForCopy,
   formatValueNodeForDisplay,
   getAvailableMetadataTabs,
+  getOmittedMetadataCount,
+  isAllMetadataEntriesOmitted,
   normalizeMetadataInspection,
   parseWebApkColorSwatch,
   prepareIntegratedJsonForClipboard,
@@ -362,5 +364,56 @@ describe("metadataInspector core logic", () => {
     expect(formatPackageAvailabilityNotice("removed_or_restricted", "Demo").description).toContain(
       "可視性の制約",
     );
+  });
+
+  it("distinguishes all-entries-omitted due to truncation caps from genuinely 0-entry metadata", () => {
+    const limits = {
+      maxTopLevelEntries: 500,
+      maxStringLength: 16384,
+      maxCollectionItems: 100,
+      maxByteArrayBytes: 256,
+      maxNestedBundleEntries: 100,
+      maxNestingDepth: 6,
+      maxPayloadBytes: 262144,
+    };
+
+    const allOmitted = {
+      status: "ok" as const,
+      totalCount: 15,
+      returnedCount: 0,
+      omittedCount: 15,
+      truncated: true,
+      truncationReasons: ["max_payload_budget" as const],
+      limits,
+      entries: [],
+    };
+    expect(isAllMetadataEntriesOmitted(allOmitted)).toBe(true);
+    expect(getOmittedMetadataCount(allOmitted)).toBe(15);
+
+    const genuinelyEmpty = {
+      status: "empty" as const,
+      totalCount: 0,
+      returnedCount: 0,
+      omittedCount: 0,
+      truncated: false,
+      truncationReasons: [],
+      limits,
+      entries: [],
+    };
+    expect(isAllMetadataEntriesOmitted(genuinelyEmpty)).toBe(false);
+    expect(getOmittedMetadataCount(genuinelyEmpty)).toBe(0);
+
+    const unavailable = {
+      status: "unavailable" as const,
+      unavailableReason: "unreadable" as const,
+      totalCount: 0,
+      returnedCount: 0,
+      omittedCount: 0,
+      truncated: false,
+      truncationReasons: [],
+      limits,
+      entries: [],
+    };
+    expect(isAllMetadataEntriesOmitted(unavailable)).toBe(false);
   });
 });

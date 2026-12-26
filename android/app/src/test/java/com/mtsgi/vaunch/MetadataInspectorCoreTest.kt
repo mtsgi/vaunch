@@ -518,6 +518,75 @@ class MetadataInspectorCoreTest {
         )
     }
 
+    @Test
+    fun buildSerializedInspection_strictlyGuaranteesPayloadCapEvenWithOversizedWebApkAndBasicInfo() {
+        val config = MetadataInspectorCore.ExtractionConfig(maxPayloadBytes = 262_144)
+        val emptyCollection = MetadataInspectorCore.MetadataCollectionModel(
+            status = "ok",
+            totalCount = 3,
+            returnedCount = 0,
+            omittedCount = 3,
+            truncated = true,
+            truncationReasons = listOf("max_payload_budget"),
+            limits = config,
+            entries = emptyList(),
+        )
+        // Oversized WebAPK strings (e.g. > 300 KB total across startUrl/manifestUrl/scope/loggedIntentUrlParam)
+        val oversizedWebApk = MetadataInspectorCore.WebApkDetailModel(
+            startUrl = "https://example.com/" + "あ".repeat(40_000),
+            scope = "https://example.com/" + "s".repeat(100_000),
+            manifestUrl = "https://example.com/" + "\"".repeat(80_000),
+            iconUrlsAndIconMurmur2Hashes = "h".repeat(120_000),
+            extraKeys = (1..200).map { "org.chromium.webapk.extra_$it" },
+        )
+        val baseModel = makeSampleInspectionModel(emptyCollection, isWebApk = true).copy(
+            webApk = oversizedWebApk,
+        )
+        val webApkResult = MetadataInspectorCore.buildSerializedInspection(baseModel)
+        assertTrue(
+            "Oversized WebAPK fallback must fit <= 262144 bytes, got ${webApkResult.utf8Bytes}",
+            webApkResult.utf8Bytes <= 262_144,
+        )
+        assertEquals(webApkResult.utf8Bytes, webApkResult.json.toByteArray(Charsets.UTF_8).size)
+        assertTrue(webApkResult.model.metadataCollection.truncated)
+        assertTrue(webApkResult.model.metadataCollection.truncationReasons.contains("max_payload_budget"))
+
+        // Oversized basicInfo free-form strings (> 300 KB) must also shrink strictly under 262_144 bytes
+        val oversizedBasicModel = baseModel.copy(
+            basicInfo = baseModel.basicInfo.copy(
+                label = "L".repeat(200_000),
+                versionName = MetadataInspectorCore.StringField("ok", "V".repeat(150_000)),
+                installSource = baseModel.basicInfo.installSource.copy(
+                    installingPackageLabel = "S".repeat(150_000),
+                ),
+            ),
+        )
+        val basicResult = MetadataInspectorCore.buildSerializedInspection(oversizedBasicModel)
+        assertTrue(
+            "Oversized basicInfo fallback must fit <= 262144 bytes, got ${basicResult.utf8Bytes}",
+            basicResult.utf8Bytes <= 262_144,
+        )
+        assertEquals(basicResult.utf8Bytes, basicResult.json.toByteArray(Charsets.UTF_8).size)
+        assertTrue(basicResult.model.metadataCollection.truncated)
+        assertTrue(basicResult.model.metadataCollection.truncationReasons.contains("max_payload_budget"))
+
+        // Impossible budget smaller than the minimal JSON envelope MUST throw PayloadSizeLimitExceededException
+        val impossibleConfig = MetadataInspectorCore.ExtractionConfig(maxPayloadBytes = 64)
+        val impossibleModel = makeSampleInspectionModel(
+            emptyCollection.copy(limits = impossibleConfig),
+            isWebApk = false,
+        )
+        var threw = false
+        try {
+            MetadataInspectorCore.buildSerializedInspection(impossibleModel)
+        } catch (e: MetadataInspectorCore.PayloadSizeLimitExceededException) {
+            threw = true
+            assertEquals(64, e.maxBytes)
+            assertTrue(e.actualBytes > 64)
+        }
+        assertTrue("Expected PayloadSizeLimitExceededException when budget < minimal envelope", threw)
+    }
+
     private fun makeSampleInspectionModel(
         collection: MetadataInspectorCore.MetadataCollectionModel,
         isWebApk: Boolean,

@@ -335,13 +335,70 @@ export function applyWebApkSummaryRevalidation(
   });
 }
 
+const WEBAPK_SUMMARY_META_KEYS = new Set([
+  "org.chromium.webapk.shell_apk.startUrl",
+  "org.chromium.webapk.shell_apk.scope",
+  "org.chromium.webapk.shell_apk.themeColor",
+]);
+
 /**
- * 個別詳細取得 (getAppMetadata) 成功時の WebAPK サマリで対象アプリを完全置換する。
+ * 詳細取得結果 (getAppMetadata) が、既存の WebAPK 概要キャッシュを安全に置換できる
+ * 完全な正常取得結果であるかを判定する。
+ *
+ * - metadataStatus / metadataCollection.status が "unavailable" の場合は不可（既存キャッシュ保持）
+ * - 取得上限による省略（truncated / omittedCount > 0 / returnedCount < totalCount / truncationReasons 非空）
+ *   や主要 WebAPK キー自身の読取不可・省略がある場合は部分結果として上書きしない
+ * - 完全な正常取得（ok / empty）で項目消失が確定した場合のみ true を返す
+ */
+export function isAuthoritativeAppMetadataDetailForWebApkSummary(
+  detail: AppMetadataResult,
+): boolean {
+  if (detail.metadataStatus === "unavailable") {
+    return false;
+  }
+  const col = detail.metadataCollection;
+  if (!col) {
+    return true;
+  }
+  if (col.status === "unavailable") {
+    return false;
+  }
+  if (
+    col.truncated ||
+    col.omittedCount > 0 ||
+    col.returnedCount < col.totalCount ||
+    col.entries.length < col.totalCount ||
+    col.truncationReasons.length > 0
+  ) {
+    return false;
+  }
+  for (const entry of col.entries) {
+    if (!WEBAPK_SUMMARY_META_KEYS.has(entry.key)) {
+      continue;
+    }
+    if (
+      entry.value.kind === "unavailable" ||
+      entry.value.kind === "truncated" ||
+      entry.value.truncated === true
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 個別詳細取得 (getAppMetadata) 成功時の WebAPK サマリで対象アプリを更新する。
+ * 省略・取得不可・部分取得の不完全な結果では既存の WebAPK 概要キャッシュを上書きしない。
+ * 完全な正常取得で項目の消失が確定した場合は従来どおり反映する。
  */
 export function applyAppMetadataDetailToApps(
   apps: readonly LauncherApp[],
   detail: AppMetadataResult,
 ): LauncherApp[] {
+  if (!isAuthoritativeAppMetadataDetailForWebApkSummary(detail)) {
+    return [...apps];
+  }
   return apps.map((app) => {
     if (!app.isWebApk || app.packageName !== detail.packageName) {
       return app;

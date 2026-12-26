@@ -6,6 +6,8 @@ import {
   formatTruncationReason,
   formatUnavailableReason,
   formatValueNodeForDisplay,
+  getOmittedMetadataCount,
+  isAllMetadataEntriesOmitted,
   type FormattedValueDisplay,
   type MetadataTypeFilter,
 } from "../launcher/metadataInspector";
@@ -68,6 +70,10 @@ const hasActiveFilter = computed(() => searchQuery.trim().length > 0 || selected
 const truncationReasonsText = computed(() =>
   collection.truncationReasons.map(formatTruncationReason).join("・"),
 );
+
+const allEntriesOmitted = computed(() => isAllMetadataEntriesOmitted(collection));
+
+const omittedCountForDisplay = computed(() => getOmittedMetadataCount(collection));
 
 function handleSearchInput(event: Event): void {
   const target = event.target as HTMLInputElement;
@@ -382,6 +388,24 @@ function isExpanded(key: string): boolean {
         </article>
       </div>
     </template>
+
+    <div
+      v-else-if="hasResolvedDetail && allEntriesOmitted"
+      class="meta-state meta-state--truncated"
+      role="note"
+    >
+      <p class="meta-state-title">
+        安全上の取得上限に達したため、すべてのメタデータ項目が省略されました
+      </p>
+      <p class="meta-state-desc">
+        元の件数: {{ collection.totalCount }} 件 / 省略件数: {{ omittedCountForDisplay }} 件（取得 0
+        件）
+      </p>
+      <p class="meta-state-desc">省略理由: {{ truncationReasonsText || "安全上の取得上限" }}</p>
+      <button v-if="androidPlatform" type="button" class="text-btn" @click="emit('reload')">
+        再取得
+      </button>
+    </div>
 
     <div v-else-if="hasResolvedDetail" class="meta-state">
       取得成功: このアプリには GET_META_DATA エントリがありません（0 件）。

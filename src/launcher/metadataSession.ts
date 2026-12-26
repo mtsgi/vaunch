@@ -1,5 +1,6 @@
 import type {
   AppMetadataResult,
+  AppsChangedPayload,
   LauncherApp,
   MetadataErrorInfo,
   PackageAvailabilityState,
@@ -41,6 +42,72 @@ export interface MetadataLoadHandle {
   token: MetadataRequestToken;
 }
 
+export interface MetadataAvailabilityCheckHandle {
+  sessionId: number;
+  checkId: number;
+}
+
+/**
+ * アプリ変更イベントから「実際に onPackageRemoved を観測したパッケージ」のみを安全に追跡する。
+ *
+ * - ネイティブから removedPackages（パッケージ単位の削除リスト）が提供される場合はそれを正本とし、
+ *   同一バッチ内で added / available / changed となった他パッケージを削除候補に含めない。
+ * - removedPackages が欠落したレガシーイベントでは、reasons に "removed" 以外の理由が混在する場合や
+ *   overflowed=true の場合に安易に全パッケージを削除候補としない。
+ */
+export function updateObservedRemovedPackages(
+  removedSet: Set<string>,
+  payload: AppsChangedPayload,
+): void {
+  const hasReappearanceOrChange =
+    payload.reasons.includes("added") ||
+    payload.reasons.includes("available") ||
+    payload.reasons.includes("changed");
+
+  if (Array.isArray(payload.removedPackages)) {
+    const confirmedRemoved = new Set<string>();
+    for (const raw of payload.removedPackages) {
+      const pkg = raw.trim();
+      if (pkg.length > 0) {
+        confirmedRemoved.add(pkg);
+      }
+    }
+
+    if (hasReappearanceOrChange) {
+      for (const raw of payload.packages) {
+        const pkg = raw.trim();
+        if (pkg.length > 0 && !confirmedRemoved.has(pkg)) {
+          removedSet.delete(pkg);
+        }
+      }
+    }
+
+    for (const pkg of confirmedRemoved) {
+      removedSet.add(pkg);
+    }
+    return;
+  }
+
+  // レガシーイベント（removedPackages 未指定）: 単独の非オーバーフロー removed のみ採用し、混在バッチでは追加しない
+  const isPureRemovedBatch =
+    !payload.overflowed && payload.reasons.length === 1 && payload.reasons[0] === "removed";
+  if (isPureRemovedBatch) {
+    for (const raw of payload.packages) {
+      const pkg = raw.trim();
+      if (pkg.length > 0) {
+        removedSet.add(pkg);
+      }
+    }
+  } else if (hasReappearanceOrChange) {
+    for (const raw of payload.packages) {
+      const pkg = raw.trim();
+      if (pkg.length > 0) {
+        removedSet.delete(pkg);
+      }
+    }
+  }
+}
+
 /**
  * 単一アクティブ閲覧セッションの状態機械。
  *
@@ -49,12 +116,15 @@ export interface MetadataLoadHandle {
  * - 対象アプリ更新や手動再取得時は選択タブ（対象に存在する場合）・検索語・型フィルター・個別展開状態を維持する。
  * - 手動全更新失敗や世代無効化後に後続再取得が開始されないケースでも、activeRequestId 管理と
  *   invalidateInFlight / settleRequest によりローディング状態が絶対に固着しないことを保証する。
+ * - 利用不可確認（checkPackageAvailability）にも要求単位の世代（availabilityCheckSeq）を持たせ、
+ *   再インストール・再有効化・再取得・対象更新後に到着した古い確認結果が正常画面を上書きしないことを保証する。
  * - 対象アプリ削除・無効化・Activity 変更・可視性制約への遷移時は旧データを即座にクリアし、
  *   遅延応答による上書きを遮断する。
  */
 export class MetadataSessionController {
   private sessionId = 0;
   private requestCounter = 0;
+  private availabilityCheckSeq = 0;
   private targetApp: LauncherApp | null = null;
   private status: MetadataSessionStatus = "closed";
   private isLoading = false;
@@ -109,6 +179,7 @@ export class MetadataSessionController {
    */
   open(app: LauncherApp): number {
     this.sessionId += 1;
+    this.availabilityCheckSeq += 1;
     this.targetApp = app;
     this.status = "idle";
     this.isLoading = false;
@@ -134,6 +205,7 @@ export class MetadataSessionController {
       return;
     }
     this.sessionId += 1;
+    this.availabilityCheckSeq += 1;
     this.targetApp = null;
     this.status = "closed";
     this.isLoading = false;
@@ -152,6 +224,7 @@ export class MetadataSessionController {
 
   /**
    * 対象アプリの軽量スナップショット（ラベル・WebAPK 判定等）を最新一覧から同期する。
+   * 対象が一覧に存在することを確認できたため、進行中の利用不可確認要求は無効化する。
    * 再取得でも選択タブ（対象に存在する場合）・検索条件・型フィルターを維持する。
    */
   syncTargetApp(updatedApp: LauncherApp): void {
@@ -161,6 +234,7 @@ export class MetadataSessionController {
     if (this.targetApp?.componentName !== updatedApp.componentName) {
       return;
     }
+    this.availabilityCheckSeq += 1;
     this.targetApp = updatedApp;
     this.activeTab = reconcileMetadataTab(this.activeTab, updatedApp.isWebApk);
     this.emit();
@@ -173,6 +247,7 @@ export class MetadataSessionController {
     if (this.targetApp.packageName !== token.packageName) {
       return null;
     }
+    this.availabilityCheckSeq += 1;
     this.requestCounter += 1;
     const requestId = this.requestCounter;
     this.activeRequestId = requestId;
@@ -216,6 +291,50 @@ export class MetadataSessionController {
     this.emit();
   }
 
+  /**
+   * 利用不可確認（checkPackageAvailability）の要求単位トークンを発行する。
+   * 先行する確認要求は世代更新により自動無効化される。
+   */
+  beginAvailabilityCheck(
+    expectedSessionId = this.sessionId,
+  ): MetadataAvailabilityCheckHandle | null {
+    if (!this.isOpen() || this.status === "removed" || this.sessionId !== expectedSessionId) {
+      return null;
+    }
+    this.availabilityCheckSeq += 1;
+    return {
+      sessionId: this.sessionId,
+      checkId: this.availabilityCheckSeq,
+    };
+  }
+
+  /**
+   * 進行中の利用不可確認要求をすべて無効化する（再インストール・再有効化・再取得時）。
+   */
+  invalidateAvailabilityChecks(): void {
+    this.availabilityCheckSeq += 1;
+  }
+
+  isAvailabilityCheckCurrent(handle: MetadataAvailabilityCheckHandle): boolean {
+    return (
+      this.isOpen() &&
+      this.status !== "removed" &&
+      this.sessionId === handle.sessionId &&
+      this.availabilityCheckSeq === handle.checkId
+    );
+  }
+
+  completeAvailabilityCheck(
+    handle: MetadataAvailabilityCheckHandle,
+    state: PackageAvailabilityState,
+    replacementComponentName: string | null = null,
+  ): boolean {
+    if (!this.isAvailabilityCheckCurrent(handle)) {
+      return false;
+    }
+    return this.markUnavailable(handle.sessionId, state, replacementComponentName);
+  }
+
   isHandleActive(handle: MetadataLoadHandle, isTokenCurrent: boolean): boolean {
     return (
       isTokenCurrent &&
@@ -236,6 +355,7 @@ export class MetadataSessionController {
       this.releaseStaleLoadingIfNeeded(handle);
       return false;
     }
+    this.availabilityCheckSeq += 1;
     this.detail = detail;
     this.errorInfo = null;
     this.isLoading = false;
@@ -258,6 +378,7 @@ export class MetadataSessionController {
       this.releaseStaleLoadingIfNeeded(handle);
       return false;
     }
+    this.availabilityCheckSeq += 1;
     this.errorInfo = errorInfo;
     this.isLoading = false;
     this.activeRequestId = null;
@@ -293,6 +414,7 @@ export class MetadataSessionController {
     ) {
       return false;
     }
+    this.availabilityCheckSeq += 1;
     this.status = "removed";
     this.removalState = state;
     this.replacementComponentName = replacementComponentName;

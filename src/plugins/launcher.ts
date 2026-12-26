@@ -295,6 +295,7 @@ export interface AppsChangedPayload {
   seq: number;
   reasons: AppChangeReason[];
   packages: string[];
+  removedPackages?: string[];
   packageCount: number;
   eventCount: number;
   webApkAffected: boolean;
@@ -570,6 +571,13 @@ export function classifyMetadataError(error: unknown): MetadataErrorInfo {
       kind: "unavailable",
       code,
       message: "アクセス制限によりこのパッケージのメタデータを参照できませんでした。",
+    };
+  }
+  if (code === "PAYLOAD_TOO_LARGE") {
+    return {
+      kind: "failed",
+      code,
+      message: "メタデータのサイズが安全上限（256 KB）を超えたため取得できませんでした。",
     };
   }
   return {

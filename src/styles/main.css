@@ -1623,7 +1623,8 @@ body,
   color: var(--error-text);
 }
 
-.meta-state--removed {
+.meta-state--removed,
+.meta-state--truncated {
   padding: 16px;
   border-radius: 12px;
   background-color: var(--warning-bg);

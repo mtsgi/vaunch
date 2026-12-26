@@ -1154,74 +1154,179 @@ object MetadataInspectorCore {
         }
     }
 
+    class PayloadSizeLimitExceededException(
+        val maxBytes: Int,
+        val actualBytes: Int,
+    ) : IllegalStateException("Serialized metadata payload exceeded limit ($actualBytes > $maxBytes bytes).")
+
     /**
      * 最終 JSON 文字列を生成し、UTF-8 実バイト長が maxPayloadBytes を超える場合は
-     * 末尾エントリを安全に削減して必ず上限内へ収める。
+     * 段階的に安全縮小して全返却経路で必ず上限内（既定 256 KB 以下）を保証する。
+     * 最小エンベロープ自体が上限に収まらない場合は明確な PayloadSizeLimitExceededException を送出する。
      */
     fun buildSerializedInspection(initialModel: InspectionModel): SerializedInspection {
-        val maxBytes = initialModel.metadataCollection.limits.maxPayloadBytes.coerceAtLeast(1024)
+        val maxBytes = initialModel.metadataCollection.limits.maxPayloadBytes.coerceAtLeast(1)
+        trySerializeWithinBudget(initialModel, maxBytes)?.let { return it }
+
         var current = initialModel
-        var json = serializeInspectionToJson(current)
-        var utf8Bytes = json.toByteArray(Charsets.UTF_8).size
-        if (utf8Bytes <= maxBytes) {
-            return SerializedInspection(model = current, json = json, utf8Bytes = utf8Bytes)
-        }
 
         // 1. Binary search max prefix of metadata entries that fits within maxBytes
         val allEntries = current.metadataCollection.entries
         if (allEntries.isNotEmpty()) {
             var lo = 0
             var hi = allEntries.size - 1
-            var bestModel: InspectionModel? = null
-            var bestJson: String? = null
-            var bestBytes = Int.MAX_VALUE
+            var best: SerializedInspection? = null
 
             while (lo <= hi) {
                 val mid = (lo + hi) ushr 1
                 val candidate = shrinkModelEntries(current, mid)
-                val candidateJson = serializeInspectionToJson(candidate)
-                val candidateBytes = candidateJson.toByteArray(Charsets.UTF_8).size
-                if (candidateBytes <= maxBytes) {
-                    bestModel = candidate
-                    bestJson = candidateJson
-                    bestBytes = candidateBytes
+                val serialized = trySerializeWithinBudget(candidate, maxBytes)
+                if (serialized != null) {
+                    best = serialized
                     lo = mid + 1
                 } else {
                     hi = mid - 1
                 }
             }
 
-            if (bestModel != null && bestJson != null) {
-                return SerializedInspection(model = bestModel, json = bestJson, utf8Bytes = bestBytes)
+            if (best != null) {
+                return best
             }
             current = shrinkModelEntries(current, 0)
-            json = serializeInspectionToJson(current)
-            utf8Bytes = json.toByteArray(Charsets.UTF_8).size
-            if (utf8Bytes <= maxBytes) {
-                return SerializedInspection(model = current, json = json, utf8Bytes = utf8Bytes)
-            }
+            trySerializeWithinBudget(current, maxBytes)?.let { return it }
+        } else {
+            current = markPayloadBudgetTruncated(current)
+            trySerializeWithinBudget(current, maxBytes)?.let { return it }
         }
 
-        // 2. Extreme fallback: shrink oversized WebAPK long fields if still over budget
-        val trimmedWebApk = current.webApk?.copy(
-            iconUrlsAndIconMurmur2Hashes = current.webApk.iconUrlsAndIconMurmur2Hashes?.let {
-                truncateUtf16Safe(it, 512)
-            },
-            extraKeys = emptyList(),
+        // 2. Shrink oversized WebAPK fields progressively while explicitly recording truncation
+        if (current.webApk != null) {
+            current = markPayloadBudgetTruncated(
+                current.copy(
+                    webApk = current.webApk.copy(
+                        iconUrlsAndIconMurmur2Hashes = current.webApk.iconUrlsAndIconMurmur2Hashes?.let {
+                            truncateUtf16Safe(it, 512)
+                        },
+                        extraKeys = emptyList(),
+                    ),
+                ),
+            )
+            trySerializeWithinBudget(current, maxBytes)?.let { return it }
+
+            for (fieldLimit in intArrayOf(256, 64)) {
+                current = markPayloadBudgetTruncated(
+                    current.copy(
+                        webApk = shrinkWebApkStrings(current.webApk!!, fieldLimit),
+                    ),
+                )
+                trySerializeWithinBudget(current, maxBytes)?.let { return it }
+            }
+
+            current = markPayloadBudgetTruncated(current.copy(webApk = WebApkDetailModel()))
+            trySerializeWithinBudget(current, maxBytes)?.let { return it }
+
+            current = markPayloadBudgetTruncated(current.copy(webApk = null))
+            trySerializeWithinBudget(current, maxBytes)?.let { return it }
+        }
+
+        // 3. Shrink oversized free-form basicInfo / envelope fields progressively
+        for (fieldLimit in intArrayOf(256, 64)) {
+            current = markPayloadBudgetTruncated(
+                current.copy(
+                    basicInfo = shrinkBasicInfoStrings(current.basicInfo, fieldLimit, dropInstallSource = false),
+                ),
+            )
+            trySerializeWithinBudget(current, maxBytes)?.let { return it }
+        }
+
+        current = markPayloadBudgetTruncated(
+            current.copy(
+                packageName = truncateUtf16Safe(current.packageName, 64),
+                componentName = truncateUtf16Safe(current.componentName, 64),
+                basicInfo = shrinkBasicInfoStrings(current.basicInfo, 32, dropInstallSource = true).copy(
+                    packageName = truncateUtf16Safe(current.basicInfo.packageName, 64),
+                    componentName = truncateUtf16Safe(current.basicInfo.componentName, 64),
+                ),
+            ),
         )
-        val reasons = (current.metadataCollection.truncationReasons + "max_payload_budget").distinct()
-        val finalModel = current.copy(
-            webApk = trimmedWebApk,
-            metadataCollection = current.metadataCollection.copy(
+        trySerializeWithinBudget(current, maxBytes)?.let { return it }
+
+        // 4. Hard invariant: never return a payload larger than maxBytes
+        val minimalJson = serializeInspectionToJson(current)
+        val minimalBytes = minimalJson.toByteArray(Charsets.UTF_8).size
+        throw PayloadSizeLimitExceededException(maxBytes = maxBytes, actualBytes = minimalBytes)
+    }
+
+    private fun trySerializeWithinBudget(model: InspectionModel, maxBytes: Int): SerializedInspection? {
+        val json = serializeInspectionToJson(model)
+        val utf8Bytes = json.toByteArray(Charsets.UTF_8).size
+        return if (utf8Bytes <= maxBytes) {
+            SerializedInspection(model = model, json = json, utf8Bytes = utf8Bytes)
+        } else {
+            null
+        }
+    }
+
+    private fun markPayloadBudgetTruncated(model: InspectionModel): InspectionModel {
+        val reasons = (model.metadataCollection.truncationReasons + "max_payload_budget").distinct()
+        return model.copy(
+            metadataCollection = model.metadataCollection.copy(
                 truncated = true,
                 truncationReasons = reasons,
             ),
         )
-        val finalJson = serializeInspectionToJson(finalModel)
-        return SerializedInspection(
-            model = finalModel,
-            json = finalJson,
-            utf8Bytes = finalJson.toByteArray(Charsets.UTF_8).size,
+    }
+
+    private fun shrinkWebApkStrings(webApk: WebApkDetailModel, maxChars: Int): WebApkDetailModel {
+        fun cap(value: String?): String? = value?.let { truncateUtf16Safe(it, maxChars) }
+        return webApk.copy(
+            startUrl = cap(webApk.startUrl),
+            scope = cap(webApk.scope),
+            themeColor = cap(webApk.themeColor),
+            darkThemeColor = cap(webApk.darkThemeColor),
+            backgroundColor = cap(webApk.backgroundColor),
+            darkBackgroundColor = cap(webApk.darkBackgroundColor),
+            manifestUrl = cap(webApk.manifestUrl),
+            manifestId = cap(webApk.manifestId),
+            displayMode = cap(webApk.displayMode),
+            orientation = cap(webApk.orientation),
+            runtimeHost = cap(webApk.runtimeHost),
+            runtimeHostApplicationName = cap(webApk.runtimeHostApplicationName),
+            shellApkVersion = cap(webApk.shellApkVersion),
+            distributor = cap(webApk.distributor),
+            loggedIntentUrlParam = cap(webApk.loggedIntentUrlParam),
+            iconUrlsAndIconMurmur2Hashes = cap(webApk.iconUrlsAndIconMurmur2Hashes),
+            extraKeys = emptyList(),
+        )
+    }
+
+    private fun shrinkBasicInfoStrings(
+        info: BasicInfoModel,
+        maxChars: Int,
+        dropInstallSource: Boolean,
+    ): BasicInfoModel {
+        fun cap(value: String?): String? = value?.let { truncateUtf16Safe(it, maxChars) }
+        val shrunkInstallSource = if (dropInstallSource) {
+            InstallSourceModel(
+                status = "unavailable",
+                sourceApi = info.installSource.sourceApi,
+                unavailableReason = "truncated",
+            )
+        } else {
+            info.installSource.copy(
+                installingPackageName = cap(info.installSource.installingPackageName),
+                installingPackageLabel = cap(info.installSource.installingPackageLabel),
+                initiatingPackageName = cap(info.installSource.initiatingPackageName),
+                originatingPackageName = cap(info.installSource.originatingPackageName),
+                updateOwnerPackageName = cap(info.installSource.updateOwnerPackageName),
+                packageSource = cap(info.installSource.packageSource),
+            )
+        }
+        return info.copy(
+            label = truncateUtf16Safe(info.label, maxChars),
+            versionName = info.versionName.copy(value = cap(info.versionName.value)),
+            versionCode = info.versionCode.copy(value = cap(info.versionCode.value)),
+            installSource = shrunkInstallSource,
         )
     }
 
