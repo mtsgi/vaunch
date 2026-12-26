@@ -7,6 +7,200 @@ export interface AppMetadataEntry {
 
 export type WebApkMetadataEntry = AppMetadataEntry;
 
+export type MetadataFieldStatus = "ok" | "unavailable";
+
+export type MetadataUnavailableReason =
+  | "missing"
+  | "api_unsupported"
+  | "restricted"
+  | "not_found"
+  | "invalid"
+  | "unreadable"
+  | "cyclic_reference"
+  | "error";
+
+export type MetadataTruncationReason =
+  | "max_entries"
+  | "max_string_length"
+  | "max_items"
+  | "max_bytes"
+  | "max_depth"
+  | "max_payload_budget";
+
+export type FloatingNumberState = "finite" | "nan" | "positive_infinity" | "negative_infinity";
+
+export interface MetadataResourceRef {
+  id: number;
+  hexId: string;
+  name: string | null;
+  typeName: string | null;
+  packageName: string | null;
+  verifiedBy: "manifest_resource_attr";
+}
+
+export interface MetadataValueBase {
+  androidType: string;
+  truncated?: boolean;
+  truncationReason?: MetadataTruncationReason;
+}
+
+export type MetadataValueNode =
+  | (MetadataValueBase & {
+      kind: "string" | "char_sequence";
+      value: string;
+      originalLength?: number;
+      returnedLength?: number;
+    })
+  | (MetadataValueBase & {
+      kind: "boolean";
+      value: boolean;
+    })
+  | (MetadataValueBase & {
+      kind: "byte" | "short";
+      value: number;
+    })
+  | (MetadataValueBase & {
+      kind: "integer";
+      value: number;
+      resourceRef?: MetadataResourceRef;
+    })
+  | (MetadataValueBase & {
+      kind: "char";
+      value: string;
+    })
+  | (MetadataValueBase & {
+      kind: "long";
+      value: string;
+    })
+  | (MetadataValueBase & {
+      kind: "float" | "double";
+      numberState: FloatingNumberState;
+      value: number | null;
+      raw: string;
+    })
+  | (MetadataValueBase & {
+      kind: "null";
+      value: null;
+    })
+  | (MetadataValueBase & {
+      kind: "array" | "list";
+      elementType: string;
+      totalLength: number;
+      omittedCount: number;
+      items: MetadataValueNode[];
+    })
+  | (MetadataValueBase & {
+      kind: "byte_array";
+      totalLength: number;
+      omittedCount: number;
+      bytes: number[];
+      hexPreview: string;
+    })
+  | (MetadataValueBase & {
+      kind: "bundle";
+      totalCount: number;
+      omittedCount: number;
+      entries: TypedMetadataEntry[];
+    })
+  | (MetadataValueBase & {
+      kind: "unsupported";
+      value: null;
+      reason: "unsupported_type";
+    })
+  | (MetadataValueBase & {
+      kind: "unavailable";
+      value: null;
+      reason: "unreadable" | "cyclic_reference";
+    })
+  | (MetadataValueBase & {
+      kind: "truncated";
+      value: null;
+      truncated: true;
+      truncationReason: "max_depth" | "max_payload_budget";
+    });
+
+export interface TypedMetadataEntry {
+  key: string;
+  value: MetadataValueNode;
+}
+
+export interface MetadataExtractionLimits {
+  maxTopLevelEntries: number;
+  maxStringLength: number;
+  maxCollectionItems: number;
+  maxByteArrayBytes: number;
+  maxNestedBundleEntries: number;
+  maxNestingDepth: number;
+  maxPayloadBytes: number;
+}
+
+export interface AppMetadataCollection {
+  status: "ok" | "empty" | "unavailable";
+  unavailableReason?: MetadataUnavailableReason;
+  totalCount: number;
+  returnedCount: number;
+  omittedCount: number;
+  truncated: boolean;
+  truncationReasons: MetadataTruncationReason[];
+  limits: MetadataExtractionLimits;
+  entries: TypedMetadataEntry[];
+}
+
+export interface InspectedStringField {
+  status: MetadataFieldStatus;
+  value: string | null;
+  unavailableReason?: MetadataUnavailableReason;
+}
+
+export interface InspectedNumberField {
+  status: MetadataFieldStatus;
+  value: number | null;
+  unavailableReason?: MetadataUnavailableReason;
+}
+
+export interface InspectedTimestampField {
+  status: MetadataFieldStatus;
+  epochMs: number | null;
+  iso: string | null;
+  unavailableReason?: MetadataUnavailableReason;
+}
+
+export interface InspectedVersionCodeField {
+  status: MetadataFieldStatus;
+  value: string | null;
+  sourceApi: "longVersionCode" | "versionCode" | "unavailable";
+  unavailableReason?: MetadataUnavailableReason;
+}
+
+export interface InspectedInstallSource {
+  status: MetadataFieldStatus;
+  installingPackageName: string | null;
+  installingPackageLabel: string | null;
+  initiatingPackageName: string | null;
+  originatingPackageName: string | null;
+  updateOwnerPackageName: string | null;
+  packageSource: string | null;
+  packageSourceCode: number | null;
+  sourceApi: "getInstallSourceInfo" | "getInstallerPackageName" | "unavailable";
+  unavailableReason?: MetadataUnavailableReason;
+}
+
+export interface AppBasicInfo {
+  label: string;
+  packageName: string;
+  componentName: string;
+  isSystemApp: boolean | null;
+  isUpdatedSystemApp: boolean | null;
+  isWebApk: boolean;
+  versionName: InspectedStringField;
+  versionCode: InspectedVersionCodeField;
+  targetSdkVersion: InspectedNumberField;
+  minSdkVersion: InspectedNumberField;
+  firstInstallTime: InspectedTimestampField;
+  lastUpdateTime: InspectedTimestampField;
+  installSource: InspectedInstallSource;
+}
+
 export interface WebApkInfo {
   startUrl?: string;
   scope?: string;
@@ -18,6 +212,44 @@ export interface WebApkSummary {
   startUrl?: string;
   scope?: string;
   themeColor?: string;
+}
+
+export interface WebApkDetailInfo extends WebApkSummary {
+  darkThemeColor?: string;
+  backgroundColor?: string;
+  darkBackgroundColor?: string;
+  manifestUrl?: string;
+  manifestId?: string;
+  displayMode?: string;
+  orientation?: string;
+  runtimeHost?: string;
+  runtimeHostApplicationName?: string;
+  shellApkVersion?: string;
+  distributor?: string;
+  isNewStyleWebApk?: boolean;
+  loggedIntentUrlParam?: string;
+  iconUrlsAndIconMurmur2Hashes?: string;
+  extraKeys?: string[];
+  metadata?: Record<string, AppMetadataEntry>;
+}
+
+export type PackageAvailabilityState =
+  | "available"
+  | "uninstalled"
+  | "removed_or_restricted"
+  | "disabled"
+  | "activity_changed"
+  | "no_launcher_activity"
+  | "visibility_restricted"
+  | "check_failed";
+
+export interface PackageAvailabilityResult {
+  state: PackageAvailabilityState;
+  replacementComponentName: string | null;
+}
+
+export interface CopyToClipboardResult {
+  bytes: number;
 }
 
 export type WebApkSummaryEntryStatus = "ok" | "not_found" | "error";
@@ -80,13 +312,18 @@ export interface AckAppsChangedResult {
   currentChangeSeq: number;
 }
 
-export type AppMetadataStatus = "ok" | "empty";
+export type AppMetadataStatus = "ok" | "empty" | "unavailable";
 
 export interface AppMetadataResult {
+  schemaVersion?: number;
   packageName: string;
-  metadata: Record<string, AppMetadataEntry>;
+  componentName?: string;
+  inspectedAtIso?: string;
+  basicInfo?: AppBasicInfo;
+  metadataCollection?: AppMetadataCollection;
+  metadata?: Record<string, AppMetadataEntry>;
   metadataStatus?: AppMetadataStatus;
-  webApk?: WebApkInfo;
+  webApk?: WebApkDetailInfo | null;
 }
 
 export interface HomeIntentPayload {
@@ -214,7 +451,16 @@ export interface LauncherPlugin {
   getAppIcons(options: GetAppIconsOptions): Promise<GetAppIconsResult>;
   clearIconCache(): Promise<ClearIconCacheResult>;
   getIconCacheStats(): Promise<IconCacheStats>;
-  getAppMetadata(options: { packageName: string }): Promise<AppMetadataResult>;
+  getAppMetadata(options: {
+    packageName: string;
+    componentName?: string;
+  }): Promise<AppMetadataResult>;
+  checkPackageAvailability(options: {
+    packageName: string;
+    componentName: string;
+    observedRemovedEvent?: boolean;
+  }): Promise<PackageAvailabilityResult>;
+  copyToClipboard(options: { text: string; label?: string }): Promise<CopyToClipboardResult>;
   getWebApkSummaries(options: {
     packageNames: string[];
   }): Promise<{ entries: Record<string, WebApkSummaryEntry> }>;

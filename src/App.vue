@@ -5,7 +5,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import AppActionSheet from "./components/AppActionSheet.vue";
 import type { AppIconEventPayload } from "./components/AppIcon.vue";
 import AppearanceSettingsScreen from "./components/AppearanceSettingsScreen.vue";
-import AppMetadataScreen from "./components/AppMetadataScreen.vue";
+import AppMetadataScreen, { type CopyFeedbackNotice } from "./components/AppMetadataScreen.vue";
 import AppsScreen from "./components/AppsScreen.vue";
 import BackgroundSettingsScreen from "./components/BackgroundSettingsScreen.vue";
 import FavoritesSettingsScreen from "./components/FavoritesSettingsScreen.vue";
@@ -41,13 +41,21 @@ import {
   type ResolvedHomeLaunchTarget,
 } from "./launcher/homeTargets";
 import { IconLoader, type IconDisplayMap } from "./launcher/iconLoader";
+import { filterApps, groupApps, sortApps } from "./launcher/logic";
 import {
-  filterApps,
-  formatMetadataEntries,
-  groupApps,
-  sortApps,
-  type FormattedMetadataEntry,
-} from "./launcher/logic";
+  formatEntryJsonForCopy,
+  formatValueNodeForCopy,
+  MAX_CLIPBOARD_BYTES,
+  measureUtf8Bytes,
+  normalizeMetadataInspection,
+  prepareIntegratedJsonForClipboard,
+  type MetadataTabId,
+  type MetadataTypeFilter,
+} from "./launcher/metadataInspector";
+import {
+  MetadataSessionController,
+  type MetadataSessionSnapshot,
+} from "./launcher/metadataSession";
 import {
   createNativeAppearanceSyncController,
   isNativeAppearanceSyncTimeoutError,
@@ -141,18 +149,17 @@ import {
   getSafeErrorLogCode,
   isAndroidNative,
   Launcher,
-  type AppMetadataResult,
   type AppsChangedPayload,
   type GetAppsResult,
   type HomeTargetKind,
   type IconCacheStats,
   type LauncherApp,
-  type MetadataErrorInfo,
+  type TypedMetadataEntry,
   type WallpaperStateSnapshot,
-  type WebApkInfo,
 } from "./plugins/launcher";
 
 const HOME_STATUS_DEDUP_MS = 300;
+const METADATA_COPY_FEEDBACK_MS = 2200;
 const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0";
 
 const androidPlatform = isAndroidNative();
@@ -172,9 +179,13 @@ const roleUnavailable = ref(false);
 const errorMessage = ref<string | null>(null);
 const homeTargetError = ref<HomeTargetErrorBannerState | null>(null);
 const lastFetchMs = ref<number | null>(null);
-const detailsByPackage = ref<Record<string, AppMetadataResult>>({});
-const loadingMetadataPackage = ref<string | null>(null);
-const metadataErrorByPackage = ref<Record<string, MetadataErrorInfo>>({});
+const metadataSession = new MetadataSessionController({
+  onChange: (snapshot) => {
+    metadataSessionSnapshot.value = snapshot;
+  },
+});
+const metadataSessionSnapshot = ref<MetadataSessionSnapshot>(metadataSession.getSnapshot());
+const metadataCopyFeedback = ref<CopyFeedbackNotice | null>(null);
 const iconMap = ref<IconDisplayMap>({});
 const iconCacheStats = ref<IconCacheStats | null>(null);
 const isClearingIconCache = ref(false);
@@ -182,6 +193,8 @@ const autoSyncMonitoring = ref<boolean | null>(null);
 const autoSyncCount = ref(0);
 const autoSyncHasPendingError = ref(false);
 const appLaunchCoordinator = createAppLaunchCoordinator();
+const recentRemovedPackages = new Set<string>();
+let metadataCopyFeedbackTimerId: ReturnType<typeof setTimeout> | null = null;
 
 let vueMountId = 0;
 let favoritesIconsReadyReported = false;
@@ -514,7 +527,18 @@ const isActionSheetAppFavorite = computed(() => {
 
 const metadataApp = computed<LauncherApp | null>(() => {
   const component = nav.value.metadataComponent;
-  return component ? (appByComponentMap.value.get(component) ?? null) : null;
+  if (!component) {
+    return null;
+  }
+  const live = appByComponentMap.value.get(component);
+  if (live) {
+    return live;
+  }
+  const sessionTarget = metadataSessionSnapshot.value.targetApp;
+  if (sessionTarget && sessionTarget.componentName === component) {
+    return sessionTarget;
+  }
+  return null;
 });
 
 const activeLayer = computed(() =>
@@ -582,44 +606,6 @@ const initialAppearanceKey = serializeNativeAppearanceKey(nativeSurfacePlan.valu
 // 初回ペイント前にネイティブ初期外観／ミラー／既定設定のテーマ・サイズ・補正アクセント・壁紙サーフェスを同期適用する
 applyAppearanceToCurrentDocument(appearanceSettings.value, systemIsDark.value);
 applyDocumentSurface(nativeSurfacePlan.value.documentSurface);
-
-const metadataDetail = computed<AppMetadataResult | undefined>(() => {
-  const target = metadataApp.value;
-  return target ? detailsByPackage.value[target.packageName] : undefined;
-});
-
-const metadataWebApk = computed<WebApkInfo | undefined>(() => {
-  const target = metadataApp.value;
-  if (!target) {
-    return undefined;
-  }
-  return metadataDetail.value?.webApk ?? target.webApk;
-});
-
-const metadataEntries = computed<FormattedMetadataEntry[]>(() => {
-  const target = metadataApp.value;
-  if (!target) {
-    return [];
-  }
-  const detail = metadataDetail.value;
-  if (detail) {
-    return formatMetadataEntries({ metadata: detail.metadata, webApk: detail.webApk });
-  }
-  return formatMetadataEntries(target);
-});
-
-const isMetadataLoading = computed(() => {
-  const target = metadataApp.value;
-  return target !== null && loadingMetadataPackage.value === target.packageName;
-});
-
-const metadataErrorInfo = computed<MetadataErrorInfo | null>(() => {
-  const target = metadataApp.value;
-  if (!target) {
-    return null;
-  }
-  return metadataErrorByPackage.value[target.packageName] ?? null;
-});
 
 const shellStyle = computed(() =>
   viewportOverrideHeightPx.value !== null
@@ -842,36 +828,111 @@ async function revalidateWebApkSummaries(
   }
 }
 
-async function loadMetadataIfNeeded(
-  app: LauncherApp,
-  options?: { force?: boolean },
+function clearMetadataCopyFeedback(): void {
+  if (metadataCopyFeedbackTimerId !== null) {
+    clearTimeout(metadataCopyFeedbackTimerId);
+    metadataCopyFeedbackTimerId = null;
+  }
+  metadataCopyFeedback.value = null;
+}
+
+function showMetadataCopyFeedback(kind: "success" | "error", message: string): void {
+  clearMetadataCopyFeedback();
+  metadataCopyFeedback.value = { kind, message };
+  metadataCopyFeedbackTimerId = setTimeout(() => {
+    metadataCopyFeedbackTimerId = null;
+    metadataCopyFeedback.value = null;
+  }, METADATA_COPY_FEEDBACK_MS);
+}
+
+function closeMetadataSessionAndRelease(): void {
+  const activeTarget = metadataSession.getTargetApp();
+  if (activeTarget) {
+    syncCoordinator.invalidateMetadataForPackages([activeTarget.packageName]);
+  }
+  metadataSession.close();
+  clearMetadataCopyFeedback();
+}
+
+async function verifyMissingMetadataTargetAvailability(
+  expectedSessionId: number,
+  target: LauncherApp,
+  observedRemovedEvent: boolean,
 ): Promise<void> {
-  if (!androidPlatform) {
+  if (!androidPlatform || isUnmounted) {
+    return;
+  }
+  // 同一パッケージの別コンポーネントが一覧に存在する場合は、即座に起動 Activity 変更を検出可能
+  const sibling = apps.value.find(
+    (entry) =>
+      entry.packageName === target.packageName && entry.componentName !== target.componentName,
+  );
+  if (sibling) {
+    if (
+      metadataSession.markUnavailable(expectedSessionId, "activity_changed", sibling.componentName)
+    ) {
+      clearMetadataCopyFeedback();
+    }
+    return;
+  }
+
+  try {
+    const result = await Launcher.checkPackageAvailability({
+      packageName: target.packageName,
+      componentName: target.componentName,
+      observedRemovedEvent,
+    });
+    if (isUnmounted || metadataSession.getCurrentSessionId() !== expectedSessionId) {
+      return;
+    }
+    if (result.state !== "available" && result.state !== "check_failed") {
+      if (
+        metadataSession.markUnavailable(
+          expectedSessionId,
+          result.state,
+          result.replacementComponentName,
+        )
+      ) {
+        clearMetadataCopyFeedback();
+      }
+    }
+  } catch {
+    // 確認 API 自体の失敗では安易にアンインストール断定せず、可視性制約を含む利用不可へ安全フォールバック
+    if (isUnmounted || metadataSession.getCurrentSessionId() !== expectedSessionId) {
+      return;
+    }
+    const fallbackState = observedRemovedEvent ? "uninstalled" : "removed_or_restricted";
+    if (metadataSession.markUnavailable(expectedSessionId, fallbackState, null)) {
+      clearMetadataCopyFeedback();
+    }
+  }
+}
+
+async function loadMetadataForActiveSession(app: LauncherApp): Promise<void> {
+  if (!androidPlatform || isUnmounted) {
     return;
   }
   const pkg = app.packageName;
-  if (!options?.force && (detailsByPackage.value[pkg] || loadingMetadataPackage.value === pkg)) {
-    return;
-  }
   const token = syncCoordinator.beginMetadataFetch(pkg);
-  loadingMetadataPackage.value = pkg;
-  if (metadataErrorByPackage.value[pkg]) {
-    const nextErrors = { ...metadataErrorByPackage.value };
-    delete nextErrors[pkg];
-    metadataErrorByPackage.value = nextErrors;
+  const handle = metadataSession.beginLoad(token);
+  if (!handle) {
+    return;
   }
 
   const startedAt = performance.now();
   try {
-    const detail = await Launcher.getAppMetadata({ packageName: pkg });
-    const packageStillInstalled = apps.value.some((entry) => entry.packageName === pkg);
-    if (isUnmounted || !syncCoordinator.isCurrentMetadataRequest(token) || !packageStillInstalled) {
+    const detail = await Launcher.getAppMetadata({
+      packageName: pkg,
+      componentName: app.componentName,
+    });
+    if (isUnmounted) {
       return;
     }
-    detailsByPackage.value = {
-      ...detailsByPackage.value,
-      [pkg]: detail,
-    };
+    const isCurrent = syncCoordinator.isCurrentMetadataRequest(token);
+    const applied = metadataSession.completeLoad(handle, detail, isCurrent);
+    if (!applied) {
+      return;
+    }
     if (app.isWebApk) {
       const updated = applyAppMetadataDetailToApps(apps.value, detail);
       if (!areAppListsEquivalent(apps.value, updated)) {
@@ -879,24 +940,28 @@ async function loadMetadataIfNeeded(
         persistCacheIfNeeded(true);
       }
     }
+    const returnedCount =
+      detail.metadataCollection?.returnedCount ??
+      (detail.metadata ? Object.keys(detail.metadata).length : 0);
     emitPerf(
       "getAppMetadata",
       {
         isWebApk: app.isWebApk,
-        entryCount: Object.keys(detail.metadata).length,
-        status: detail.metadataStatus ?? (Object.keys(detail.metadata).length > 0 ? "ok" : "empty"),
+        entryCount: returnedCount,
+        truncated: detail.metadataCollection?.truncated ?? false,
+        status: detail.metadataStatus ?? (returnedCount > 0 ? "ok" : "empty"),
         elapsedMs: Math.round(performance.now() - startedAt),
       },
       vueMountId,
     );
   } catch (error) {
-    const packageStillInstalled = apps.value.some((entry) => entry.packageName === pkg);
-    if (!isUnmounted && syncCoordinator.isCurrentMetadataRequest(token) && packageStillInstalled) {
-      const classified = classifyMetadataError(error);
-      metadataErrorByPackage.value = {
-        ...metadataErrorByPackage.value,
-        [pkg]: classified,
-      };
+    if (isUnmounted) {
+      return;
+    }
+    const isCurrent = syncCoordinator.isCurrentMetadataRequest(token);
+    const classified = classifyMetadataError(error);
+    const applied = metadataSession.failLoad(handle, classified, isCurrent);
+    if (applied) {
       emitPerf(
         "getAppMetadataFailed",
         {
@@ -909,9 +974,8 @@ async function loadMetadataIfNeeded(
       );
     }
   } finally {
-    if (loadingMetadataPackage.value === pkg && syncCoordinator.isCurrentMetadataRequest(token)) {
-      loadingMetadataPackage.value = null;
-    }
+    // 世代無効化後に後続再取得が開始されない場合でもローディング状態を必ず解除する
+    metadataSession.settleLoad(handle);
   }
 }
 
@@ -928,46 +992,16 @@ function sendAckAppsChanged(seq: number | null): void {
   });
 }
 
-function clearMetadataStateForPackages(packages: ReadonlySet<string>, clearAll: boolean): void {
-  if (clearAll) {
-    if (Object.keys(detailsByPackage.value).length > 0) {
-      detailsByPackage.value = {};
-    }
-    if (Object.keys(metadataErrorByPackage.value).length > 0) {
-      metadataErrorByPackage.value = {};
-    }
-    loadingMetadataPackage.value = null;
+function invalidateActiveMetadataIfAffected(
+  packages: ReadonlySet<string>,
+  fullInvalidation: boolean,
+): void {
+  const activeTarget = metadataSession.getTargetApp();
+  if (!activeTarget) {
     return;
   }
-  if (packages.size === 0) {
-    return;
-  }
-  if (loadingMetadataPackage.value !== null && packages.has(loadingMetadataPackage.value)) {
-    loadingMetadataPackage.value = null;
-  }
-
-  let detailsChanged = false;
-  const nextDetails = { ...detailsByPackage.value };
-  for (const pkg of packages) {
-    if (pkg in nextDetails) {
-      delete nextDetails[pkg];
-      detailsChanged = true;
-    }
-  }
-  if (detailsChanged) {
-    detailsByPackage.value = nextDetails;
-  }
-
-  let errorsChanged = false;
-  const nextErrors = { ...metadataErrorByPackage.value };
-  for (const pkg of packages) {
-    if (pkg in nextErrors) {
-      delete nextErrors[pkg];
-      errorsChanged = true;
-    }
-  }
-  if (errorsChanged) {
-    metadataErrorByPackage.value = nextErrors;
+  if (fullInvalidation || packages.has(activeTarget.packageName)) {
+    metadataSession.invalidateInFlight();
   }
 }
 
@@ -979,20 +1013,21 @@ function applyPackageCacheInvalidationsOnly(
   const targetSet = new Set(packages);
   if (fullInvalidation) {
     syncCoordinator.invalidateAllMetadata();
-    clearMetadataStateForPackages(targetSet, true);
+    invalidateActiveMetadataIfAffected(targetSet, true);
     iconLoader.invalidateForRefresh();
   } else if (targetSet.size > 0) {
     syncCoordinator.invalidateMetadataForPackages(targetSet);
-    clearMetadataStateForPackages(targetSet, false);
+    invalidateActiveMetadataIfAffected(targetSet, false);
     iconLoader.invalidatePackages(targetSet);
   }
 
-  if (nav.value.metadataComponent !== null) {
+  if (nav.value.metadataComponent !== null && metadataSessionSnapshot.value.status !== "removed") {
     const activeMetaApp = apps.value.find(
       (app) => app.componentName === nav.value.metadataComponent,
     );
     if (activeMetaApp && (fullInvalidation || targetSet.has(activeMetaApp.packageName))) {
-      void loadMetadataIfNeeded(activeMetaApp, { force: true });
+      metadataSession.syncTargetApp(activeMetaApp);
+      void loadMetadataForActiveSession(activeMetaApp);
     }
   }
 
@@ -1030,11 +1065,28 @@ function handleAppsChangedEvent(payload: AppsChangedPayload, fromPending: boolea
     return;
   }
 
+  // onPackageRemoved シグナルのみをアンインストール根拠候補として記録する（他理由は誤断定防止のため記録しない）
+  if (payload.reasons.includes("removed")) {
+    for (const raw of payload.packages) {
+      const pkg = raw.trim();
+      if (pkg.length > 0) {
+        recentRemovedPackages.add(pkg);
+      }
+    }
+  } else if (payload.reasons.includes("added") || payload.reasons.includes("available")) {
+    for (const raw of payload.packages) {
+      recentRemovedPackages.delete(raw.trim());
+    }
+  }
+
   // 変更通知受信時点で対象パッケージの進行中メタデータ要求を先行無効化し、旧データの書き戻しを防ぐ
   if (payload.overflowed) {
     syncCoordinator.invalidateAllMetadata();
+    invalidateActiveMetadataIfAffected(new Set(), true);
   } else if (payload.packages.length > 0) {
-    syncCoordinator.invalidateMetadataForPackages(payload.packages);
+    const affectedSet = new Set(payload.packages);
+    syncCoordinator.invalidateMetadataForPackages(affectedSet);
+    invalidateActiveMetadataIfAffected(affectedSet, false);
   }
 
   const decision = autoSyncController.onEventReceived(payload);
@@ -1082,14 +1134,16 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
   onAttemptStart: (token) => {
     if (token.forceRefresh) {
       cancelSummarySchedule?.();
-      detailsByPackage.value = {};
-      metadataErrorByPackage.value = {};
-      loadingMetadataPackage.value = null;
+      // 手動全更新が失敗しても閲覧中メタデータのローディングが固着しないよう即座に進行中フラグを解除
+      metadataSession.invalidateInFlight();
     } else if (token.trigger === "auto") {
       if (token.fullInvalidation) {
         syncCoordinator.invalidateAllMetadata();
+        metadataSession.invalidateInFlight();
       } else if (token.changedPackages.length > 0) {
-        syncCoordinator.invalidateMetadataForPackages(token.changedPackages);
+        const changedSet = new Set(token.changedPackages);
+        syncCoordinator.invalidateMetadataForPackages(changedSet);
+        invalidateActiveMetadataIfAffected(changedSet, false);
       }
     }
     if (token.trigger !== "auto") {
@@ -1149,15 +1203,18 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
 
     if (effectiveFullInvalidation) {
       syncCoordinator.invalidateAllMetadata();
-      clearMetadataStateForPackages(affectedMetadataPackages, true);
+      invalidateActiveMetadataIfAffected(affectedMetadataPackages, true);
     } else if (affectedMetadataPackages.size > 0) {
-      // 消失・更新パッケージの進行中メタデータ要求とキャッシュを無効化し、旧データ残留を防ぐ
+      // 消失・更新パッケージの進行中メタデータ要求を無効化し、旧データ残留を防ぐ
       syncCoordinator.invalidateMetadataForPackages(affectedMetadataPackages);
-      clearMetadataStateForPackages(affectedMetadataPackages, false);
+      invalidateActiveMetadataIfAffected(affectedMetadataPackages, false);
     }
 
-    // 正常な最新一覧の反映ごとに操作シート・メタデータ画面の整合を確認する（検索・スクロール維持）
-    const reconciled = reconcileNavigationWithApps(nav.value, availableComponents);
+    // 正常な最新一覧の反映ごとに操作シート・メタデータ画面の整合を確認する
+    // 操作シートは対象消失時に閉じ、メタデータ画面は専用削除・利用不可画面へ遷移させる（Q10）
+    const reconciled = reconcileNavigationWithApps(nav.value, availableComponents, {
+      keepMetadataOpenOnMissing: true,
+    });
     if (reconciled.closedSheet || reconciled.closedMetadata) {
       nav.value = reconciled.next;
     }
@@ -1170,15 +1227,36 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
       iconLoader.invalidatePackages(changedPackagesSet);
     }
 
-    if (nav.value.metadataComponent !== null) {
-      const activeMetaApp = apps.value.find(
-        (app) => app.componentName === nav.value.metadataComponent,
-      );
-      if (
-        activeMetaApp &&
-        (effectiveFullInvalidation || changedPackagesSet.has(activeMetaApp.packageName))
-      ) {
-        void loadMetadataIfNeeded(activeMetaApp, { force: true });
+    if (nav.value.metadataComponent !== null && metadataSession.isOpen()) {
+      const currentTarget = metadataSession.getTargetApp();
+      if (reconciled.metadataTargetMissing && currentTarget) {
+        if (metadataSessionSnapshot.value.status !== "removed") {
+          const observedRemoved = recentRemovedPackages.has(currentTarget.packageName);
+          syncCoordinator.invalidateMetadataForPackages([currentTarget.packageName]);
+          metadataSession.invalidateInFlight();
+          void verifyMissingMetadataTargetAvailability(
+            metadataSession.getCurrentSessionId(),
+            currentTarget,
+            observedRemoved,
+          );
+        }
+      } else {
+        const activeMetaApp = apps.value.find(
+          (app) => app.componentName === nav.value.metadataComponent,
+        );
+        if (activeMetaApp && metadataSessionSnapshot.value.status !== "removed") {
+          metadataSession.syncTargetApp(activeMetaApp);
+          if (effectiveFullInvalidation || changedPackagesSet.has(activeMetaApp.packageName)) {
+            void loadMetadataForActiveSession(activeMetaApp);
+          }
+        }
+      }
+    }
+
+    // 確認済みの削除シグナルを整理（依然インストールされているパッケージを消去）
+    for (const pkg of Array.from(recentRemovedPackages)) {
+      if (availablePackages.has(pkg)) {
+        recentRemovedPackages.delete(pkg);
       }
     }
 
@@ -2140,6 +2218,8 @@ watch(
   (component) => {
     if (component !== null) {
       drawerTransitionController.forceSettle();
+    } else {
+      closeMetadataSessionAndRelease();
     }
   },
 );
@@ -2343,16 +2423,107 @@ function handleCloseActionSheet(): void {
 }
 
 function handleOpenMetadata(app: LauncherApp): void {
+  const prevTarget = metadataSession.getTargetApp();
+  if (prevTarget) {
+    syncCoordinator.invalidateMetadataForPackages([prevTarget.packageName]);
+  }
+  clearMetadataCopyFeedback();
+  metadataSession.open(app);
   nav.value = openMetadataFromSheetState(nav.value, app.componentName);
-  void loadMetadataIfNeeded(app);
+  void loadMetadataForActiveSession(app);
 }
 
 function handleCloseMetadata(): void {
+  closeMetadataSessionAndRelease();
   nav.value = closeMetadataState(nav.value);
 }
 
 function handleReloadMetadata(app: LauncherApp): void {
-  void loadMetadataIfNeeded(app, { force: true });
+  if (metadataSessionSnapshot.value.status === "removed") {
+    return;
+  }
+  void loadMetadataForActiveSession(app);
+}
+
+function handleSelectMetadataTab(tab: MetadataTabId): void {
+  metadataSession.setActiveTab(tab);
+}
+
+function handleUpdateMetadataSearch(query: string): void {
+  metadataSession.setSearchQuery(query);
+}
+
+function handleUpdateMetadataTypeFilter(type: MetadataTypeFilter): void {
+  metadataSession.setSelectedType(type);
+}
+
+function handleResetMetadataFilters(): void {
+  metadataSession.resetFilters();
+}
+
+function handleToggleMetadataExpand(key: string): void {
+  metadataSession.toggleExpandedKey(key);
+}
+
+async function copyMetadataText(text: string, successLabel: string): Promise<void> {
+  if (isUnmounted || metadataSessionSnapshot.value.status === "removed") {
+    return;
+  }
+  const bytes = measureUtf8Bytes(text);
+  if (bytes > MAX_CLIPBOARD_BYTES) {
+    showMetadataCopyFeedback("error", "サイズ上限を超えたためコピーできませんでした");
+    return;
+  }
+  try {
+    await Launcher.copyToClipboard({ text, label: "Vaunch Metadata" });
+    if (!isUnmounted && metadataSession.getSnapshot().status !== "removed") {
+      showMetadataCopyFeedback("success", `${successLabel}をコピーしました`);
+    }
+  } catch (error) {
+    if (!isUnmounted && metadataSession.getSnapshot().status !== "removed") {
+      const code = getPluginErrorCode(error);
+      showMetadataCopyFeedback(
+        "error",
+        code === "CLIPBOARD_TOO_LARGE"
+          ? "サイズ上限を超えたためコピーできませんでした"
+          : "クリップボードへコピーできませんでした",
+      );
+    }
+  }
+}
+
+function handleCopyMetadataKey(entry: TypedMetadataEntry): void {
+  void copyMetadataText(entry.key, "キー");
+}
+
+function handleCopyMetadataValue(entry: TypedMetadataEntry): void {
+  void copyMetadataText(formatValueNodeForCopy(entry.value), "値");
+}
+
+function handleCopyMetadataEntryJson(entry: TypedMetadataEntry): void {
+  void copyMetadataText(formatEntryJsonForCopy(entry), "項目 JSON");
+}
+
+function handleCopyMetadataFullJson(): void {
+  const target = metadataApp.value;
+  const detail = metadataSessionSnapshot.value.detail;
+  if (!target || !detail || metadataSessionSnapshot.value.status === "removed") {
+    return;
+  }
+  const inspection = normalizeMetadataInspection(target, detail);
+  const prepared = prepareIntegratedJsonForClipboard(inspection, MAX_CLIPBOARD_BYTES);
+  if (!prepared.fitsLimit) {
+    showMetadataCopyFeedback("error", "全体 JSON が転送上限を超えたためコピーできませんでした");
+    return;
+  }
+  void copyMetadataText(
+    prepared.text,
+    prepared.compactFallback ? "全体 JSON（圧縮形式）" : "全体 JSON",
+  );
+}
+
+function handleCopyMetadataRawText(payload: { text: string; label: string }): void {
+  void copyMetadataText(payload.text, payload.label);
 }
 
 function handleUpdateQuery(nextQuery: string): void {
@@ -2369,7 +2540,9 @@ function handleDismissError(): void {
 
 function handleBackPressed(): void {
   const { next, outcome } = resolveBackAction(nav.value);
-  if (outcome === "closed_wallpaper_preview") {
+  if (outcome === "closed_metadata") {
+    closeMetadataSessionAndRelease();
+  } else if (outcome === "closed_wallpaper_preview") {
     previewSessionController.close();
   } else if (outcome === "closed_settings_subpage") {
     previewAccentColor.value = null;
@@ -2404,6 +2577,7 @@ function handleHomeIntentEvent(
     cancelPendingHomeTargetLaunch();
   }
   if (applied) {
+    closeMetadataSessionAndRelease();
     previewAccentColor.value = null;
     previewSessionController.close();
     wallpaperPickerError.value = null;
@@ -2688,6 +2862,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   isUnmounted = true;
+  closeMetadataSessionAndRelease();
   cancelPendingHomeTargetLaunch();
   appLaunchCoordinator.dispose();
   drawerTransitionController.dispose();
@@ -2981,14 +3156,21 @@ onUnmounted(() => {
       :app="metadataApp"
       :icon="iconMap[metadataApp.componentName] ?? null"
       :active="activeLayer === 'metadata'"
-      :detail="metadataDetail"
-      :web-apk="metadataWebApk"
-      :entries="metadataEntries"
-      :is-loading="isMetadataLoading"
-      :error-info="metadataErrorInfo"
+      :session="metadataSessionSnapshot"
+      :copy-feedback="metadataCopyFeedback"
       :android-platform="androidPlatform"
       @back="handleCloseMetadata"
       @reload="handleReloadMetadata"
+      @select-tab="handleSelectMetadataTab"
+      @update:search-query="handleUpdateMetadataSearch"
+      @update:selected-type="handleUpdateMetadataTypeFilter"
+      @reset-filters="handleResetMetadataFilters"
+      @toggle-expand="handleToggleMetadataExpand"
+      @copy-key="handleCopyMetadataKey"
+      @copy-value="handleCopyMetadataValue"
+      @copy-entry-json="handleCopyMetadataEntryJson"
+      @copy-full-json="handleCopyMetadataFullJson"
+      @copy-text="handleCopyMetadataRawText"
       @icon-load="handleIconLoad"
       @icon-error="handleIconError"
     />

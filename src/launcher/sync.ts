@@ -32,6 +32,7 @@ export interface SummaryRequestToken {
 
 export interface MetadataRequestToken {
   listGeneration: number;
+  metadataGlobalGeneration: number;
   packageName: string;
   requestGeneration: number;
 }
@@ -59,10 +60,13 @@ function normalizePackages(packages?: Iterable<string>): string[] {
  *   後続の自動同期へ繋ぐ（追いついている場合は重複取得を抑止しつつ無効化対象を引き継ぐ）。
  * - 無関係な通常アプリの変更で進行中の WebAPK 概要再検証が破棄されても、未完了の WebAPK ターゲットを
  *   保持して次の一覧完了時に漏れなく再開できるようにする。
+ * - 個別メタデータ要求は metadataGlobalGeneration とパッケージ単位世代で追跡し、
+ *   他アプリ変更による通常自動同期で閲覧中アプリの進行中メタデータ要求が誤破棄・固着しないようにする。
  */
 export class AppsSyncCoordinator {
   private listGeneration = 0;
   private summaryGeneration = 0;
+  private metadataGlobalGeneration = 0;
   private readonly metadataGenerationByPackage = new Map<string, number>();
   private activeListRequest: ListRequestToken | null = null;
   private queuedForceRefresh = false;
@@ -90,6 +94,7 @@ export class AppsSyncCoordinator {
     if (this.activeListRequest !== null) {
       if (forceRefresh) {
         this.listGeneration += 1;
+        this.metadataGlobalGeneration += 1;
         this.queuedForceRefresh = true;
         // 手動更新は全件再検証を包含するため、待機中の自動同期を吸収する
         this.clearQueuedAutoSyncState();
@@ -98,6 +103,9 @@ export class AppsSyncCoordinator {
     }
 
     this.listGeneration += 1;
+    if (forceRefresh) {
+      this.metadataGlobalGeneration += 1;
+    }
     this.queuedForceRefresh = false;
     this.clearQueuedAutoSyncState();
     const token: ListRequestToken = {
@@ -143,6 +151,9 @@ export class AppsSyncCoordinator {
     }
 
     this.listGeneration += 1;
+    if (fullInvalidation) {
+      this.metadataGlobalGeneration += 1;
+    }
     const token: ListRequestToken = {
       listGeneration: this.listGeneration,
       forceRefresh: false,
@@ -378,6 +389,7 @@ export class AppsSyncCoordinator {
     this.metadataGenerationByPackage.set(packageName, nextGen);
     return {
       listGeneration: this.listGeneration,
+      metadataGlobalGeneration: this.metadataGlobalGeneration,
       packageName,
       requestGeneration: nextGen,
     };
@@ -385,7 +397,7 @@ export class AppsSyncCoordinator {
 
   isCurrentMetadataRequest(token: MetadataRequestToken): boolean {
     return (
-      token.listGeneration === this.listGeneration &&
+      token.metadataGlobalGeneration === this.metadataGlobalGeneration &&
       this.metadataGenerationByPackage.get(token.packageName) === token.requestGeneration
     );
   }
@@ -409,6 +421,7 @@ export class AppsSyncCoordinator {
    * overflowed 時など、全パッケージの進行中メタデータ要求を無効化する。
    */
   invalidateAllMetadata(): void {
+    this.metadataGlobalGeneration += 1;
     for (const [pkg, gen] of this.metadataGenerationByPackage.entries()) {
       this.metadataGenerationByPackage.set(pkg, gen + 1);
     }
@@ -421,6 +434,7 @@ export class AppsSyncCoordinator {
   invalidatePending(): void {
     this.listGeneration += 1;
     this.summaryGeneration += 1;
+    this.metadataGlobalGeneration += 1;
     this.metadataGenerationByPackage.clear();
     this.queuedForceRefresh = false;
     this.clearQueuedAutoSyncState();

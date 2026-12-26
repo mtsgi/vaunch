@@ -186,8 +186,19 @@ describe("launcher navigation state machine", () => {
     homeMetaState = openMetadataFromSheetState(homeMetaState);
     const reconciledHomeMeta = reconcileNavigationWithApps(homeMetaState, available);
     expect(reconciledHomeMeta.closedMetadata).toBe(true);
+    expect(reconciledHomeMeta.metadataTargetMissing).toBe(true);
     expect(getActiveLayer(reconciledHomeMeta.next)).toBe("home");
     expect(reconciledHomeMeta.next.drawerOpen).toBe(false);
+
+    // 4. With keepMetadataOpenOnMissing=true (Issue #12 Q10), metadata screen stays open for dedicated unavailable view
+    const keptMeta = reconcileNavigationWithApps(metaState, available, {
+      keepMetadataOpenOnMissing: true,
+    });
+    expect(keptMeta.closedSheet).toBe(false);
+    expect(keptMeta.closedMetadata).toBe(false);
+    expect(keptMeta.metadataTargetMissing).toBe(true);
+    expect(keptMeta.next.metadataComponent).toBe("com.example.gone/.Main");
+    expect(getActiveLayer(keptMeta.next)).toBe("metadata");
   });
 
   it("keeps action sheet and metadata screen open when target app still exists", () => {

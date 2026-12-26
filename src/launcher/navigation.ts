@@ -417,19 +417,28 @@ export interface ReconcileNavigationResult {
   next: LauncherNavigationState;
   closedSheet: boolean;
   closedMetadata: boolean;
+  metadataTargetMissing: boolean;
+}
+
+export interface ReconcileNavigationOptions {
+  /** true の場合、メタデータ画面対象が一覧から消失しても自動クローズせず専用状態遷移へ委ねる（Issue #12 Q10） */
+  keepMetadataOpenOnMissing?: boolean;
 }
 
 /**
  * 正常なアプリ一覧の反映後に、表示中の操作シート・メタデータ画面の対象アプリが存在するか整合確認する。
- * 対象アプリが消失した場合のみ対応する画面を安全に閉じ、ドロワー経由であれば検索・スクロール状態を維持する。
+ * 操作シートは対象消失時に安全に閉じ、メタデータ画面は keepMetadataOpenOnMissing=true のとき
+ * 専用削除・利用不可画面を表示できるよう開いたまま metadataTargetMissing=true を返す。
  */
 export function reconcileNavigationWithApps(
   state: LauncherNavigationState,
   availableComponents: ReadonlySet<string>,
+  options?: ReconcileNavigationOptions,
 ): ReconcileNavigationResult {
   let next = state;
   let closedSheet = false;
   let closedMetadata = false;
+  let metadataTargetMissing = false;
 
   if (next.actionSheetComponent !== null && !availableComponents.has(next.actionSheetComponent)) {
     next = closeActionSheetState(next);
@@ -437,9 +446,12 @@ export function reconcileNavigationWithApps(
   }
 
   if (next.metadataComponent !== null && !availableComponents.has(next.metadataComponent)) {
-    next = closeMetadataState(next);
-    closedMetadata = true;
+    metadataTargetMissing = true;
+    if (!options?.keepMetadataOpenOnMissing) {
+      next = closeMetadataState(next);
+      closedMetadata = true;
+    }
   }
 
-  return { next, closedSheet, closedMetadata };
+  return { next, closedSheet, closedMetadata, metadataTargetMissing };
 }

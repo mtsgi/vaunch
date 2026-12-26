@@ -1,70 +1,144 @@
 <script setup lang="ts" vapor>
-import { computed, nextTick, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import type { IconDisplayRef } from "../launcher/iconLoader";
-import type { FormattedMetadataEntry } from "../launcher/logic";
-import type {
-  AppMetadataResult,
-  LauncherApp,
-  MetadataErrorInfo,
-  WebApkInfo,
-} from "../plugins/launcher";
+import {
+  formatPackageAvailabilityNotice,
+  getAvailableMetadataTabs,
+  normalizeMetadataInspection,
+  resolveWebApkExtraEntries,
+  type MetadataTabId,
+  type MetadataTypeFilter,
+} from "../launcher/metadataInspector";
+import type { MetadataSessionSnapshot } from "../launcher/metadataSession";
+import type { LauncherApp, TypedMetadataEntry } from "../plugins/launcher";
 import AppIcon, { type AppIconEventPayload } from "./AppIcon.vue";
+import MetadataBasicTab from "./MetadataBasicTab.vue";
+import MetadataEntriesTab from "./MetadataEntriesTab.vue";
+import MetadataJsonTab from "./MetadataJsonTab.vue";
+import MetadataWebApkTab from "./MetadataWebApkTab.vue";
+
+export interface CopyFeedbackNotice {
+  kind: "success" | "error";
+  message: string;
+}
+
+const TAB_LABELS: Record<MetadataTabId, string> = {
+  basic: "基本情報",
+  metadata: "メタデータ",
+  webapk: "WebAPK",
+  json: "JSON",
+};
 
 const {
   app,
   icon = null,
   active,
-  detail,
-  webApk,
-  entries,
-  isLoading,
-  errorInfo = null,
+  session,
+  copyFeedback = null,
   androidPlatform,
 } = defineProps<{
   app: LauncherApp;
   icon?: IconDisplayRef | null;
   active: boolean;
-  detail?: AppMetadataResult;
-  webApk?: WebApkInfo;
-  entries: readonly FormattedMetadataEntry[];
-  isLoading: boolean;
-  errorInfo?: MetadataErrorInfo | null;
+  session: MetadataSessionSnapshot;
+  copyFeedback?: CopyFeedbackNotice | null;
   androidPlatform: boolean;
 }>();
 
 const emit = defineEmits<{
   back: [];
   reload: [app: LauncherApp];
+  selectTab: [tab: MetadataTabId];
+  "update:searchQuery": [query: string];
+  "update:selectedType": [type: MetadataTypeFilter];
+  resetFilters: [];
+  toggleExpand: [key: string];
+  copyKey: [entry: TypedMetadataEntry];
+  copyValue: [entry: TypedMetadataEntry];
+  copyEntryJson: [entry: TypedMetadataEntry];
+  copyFullJson: [];
+  copyText: [payload: { text: string; label: string }];
   iconLoad: [payload: AppIconEventPayload];
   iconError: [payload: AppIconEventPayload];
 }>();
 
 const screenRef = ref<HTMLElement | null>(null);
+const isWideLayout = ref(false);
+
+let mediaQuery: MediaQueryList | null = null;
+
+function handleMediaChange(event: MediaQueryListEvent): void {
+  isWideLayout.value = event.matches;
+}
 
 onMounted(() => {
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    mediaQuery = window.matchMedia("(min-width: 600px)");
+    isWideLayout.value = mediaQuery.matches;
+    if (typeof mediaQuery.addEventListener === "function") {
+      mediaQuery.addEventListener("change", handleMediaChange);
+    } else if (typeof mediaQuery.addListener === "function") {
+      mediaQuery.addListener(handleMediaChange);
+    }
+  }
   void nextTick(() => {
     screenRef.value?.focus({ preventScroll: true });
   });
 });
 
-const appTypeLabel = computed(() => {
-  if (app.isWebApk) {
-    return "WebAPK (Chromium 推定)";
+onUnmounted(() => {
+  if (mediaQuery) {
+    if (typeof mediaQuery.removeEventListener === "function") {
+      mediaQuery.removeEventListener("change", handleMediaChange);
+    } else if (typeof mediaQuery.removeListener === "function") {
+      mediaQuery.removeListener(handleMediaChange);
+    }
+    mediaQuery = null;
   }
-  if (app.isSystemApp) {
-    return "システムアプリ";
-  }
-  return "通常アプリ";
 });
 
-const systemAppLabel = computed(() => {
-  if (app.isSystemApp === undefined) {
-    return "(不明)";
+const isRemoved = computed(() => session.status === "removed");
+const hasResolvedDetail = computed(() => session.detail !== null && !isRemoved.value);
+
+const inspection = computed(() =>
+  normalizeMetadataInspection(app, isRemoved.value ? null : session.detail),
+);
+
+const tabs = computed<MetadataTabId[]>(() => getAvailableMetadataTabs(app.isWebApk));
+
+const webApkExtraEntries = computed(() => resolveWebApkExtraEntries(inspection.value));
+
+const removedNotice = computed(() => {
+  if (!isRemoved.value) {
+    return null;
   }
-  return app.isSystemApp ? "はい" : "いいえ";
+  return formatPackageAvailabilityNotice(
+    session.removalState ?? "removed_or_restricted",
+    app.label,
+    session.replacementComponentName,
+  );
 });
 
-const hasResolvedDetail = computed(() => detail !== undefined);
+function handleTabKeyDown(event: KeyboardEvent, currentIndex: number): void {
+  const list = tabs.value;
+  if (list.length <= 1) {
+    return;
+  }
+  let nextIndex: number | null = null;
+  if (event.key === "ArrowRight") {
+    nextIndex = (currentIndex + 1) % list.length;
+  } else if (event.key === "ArrowLeft") {
+    nextIndex = (currentIndex - 1 + list.length) % list.length;
+  } else if (event.key === "Home") {
+    nextIndex = 0;
+  } else if (event.key === "End") {
+    nextIndex = list.length - 1;
+  }
+  if (nextIndex !== null) {
+    event.preventDefault();
+    emit("selectTab", list[nextIndex]);
+  }
+}
 </script>
 
 <template>
@@ -76,7 +150,7 @@ const hasResolvedDetail = computed(() => detail !== undefined);
     aria-label="アプリメタデータ"
     tabindex="-1"
   >
-    <div class="detail-inner">
+    <div class="detail-inner detail-inner--inspector">
       <header class="subpage-header">
         <button type="button" aria-label="前の画面に戻る" class="icon-btn" @click="emit('back')">
           <svg
@@ -100,134 +174,142 @@ const hasResolvedDetail = computed(() => detail !== undefined);
           v-if="androidPlatform"
           type="button"
           class="text-btn subpage-action-btn"
-          :disabled="isLoading"
+          :disabled="session.isLoading || isRemoved"
           @click="emit('reload', app)"
         >
-          {{ isLoading ? "取得中..." : "再取得" }}
+          {{ session.isLoading ? "取得中..." : "再取得" }}
         </button>
       </header>
 
-      <div class="subpage-scroll">
-        <div class="meta-app-summary">
-          <AppIcon
-            :app="app"
-            :icon="icon"
-            size="sheet"
-            @icon-load="emit('iconLoad', $event)"
-            @icon-error="emit('iconError', $event)"
-          />
-          <div class="meta-app-titles">
-            <div class="sheet-title-line">
-              <span class="meta-app-name">{{ app.label }}</span>
-              <span v-if="app.isWebApk" class="app-row-web-tag">WEB</span>
-            </div>
-            <span class="meta-app-pkg">{{ app.packageName }}</span>
+      <div class="meta-app-summary meta-app-summary--sticky">
+        <AppIcon
+          :app="app"
+          :icon="isRemoved ? null : icon"
+          size="sheet"
+          @icon-load="emit('iconLoad', $event)"
+          @icon-error="emit('iconError', $event)"
+        />
+        <div class="meta-app-titles">
+          <div class="sheet-title-line">
+            <span class="meta-app-name">{{ app.label }}</span>
+            <span v-if="app.isWebApk" class="app-row-web-tag">WEB</span>
           </div>
+          <span class="meta-app-pkg">{{ app.packageName }}</span>
+        </div>
+      </div>
+
+      <div
+        v-if="copyFeedback && !isRemoved"
+        class="meta-copy-toast"
+        :class="{
+          'meta-copy-toast--error': copyFeedback.kind === 'error',
+        }"
+        aria-live="polite"
+        role="status"
+      >
+        {{ copyFeedback.message }}
+      </div>
+
+      <!-- 対象アプリ削除・無効化・Activity変更・可視性制約時の専用状態表示 (Q10) -->
+      <div v-if="isRemoved && removedNotice" class="subpage-scroll">
+        <div class="meta-state meta-state--removed" role="alert">
+          <p class="meta-state-title">{{ removedNotice.title }}</p>
+          <p class="meta-state-desc">{{ removedNotice.description }}</p>
+          <p class="meta-state-desc mono">{{ app.componentName }}</p>
+          <button type="button" class="text-btn" @click="emit('back')">前の画面に戻る</button>
+        </div>
+      </div>
+
+      <template v-else>
+        <div aria-label="メタデータ表示切替" class="meta-tablist" role="tablist">
+          <button
+            v-for="(tabId, idx) in tabs"
+            :id="`meta-tab-${tabId}`"
+            :key="tabId"
+            type="button"
+            class="meta-tab-btn"
+            role="tab"
+            :class="{ 'is-active': session.activeTab === tabId }"
+            :aria-selected="session.activeTab === tabId"
+            :aria-controls="`meta-panel-${tabId}`"
+            :tabindex="session.activeTab === tabId ? 0 : -1"
+            @click="emit('selectTab', tabId)"
+            @keydown="handleTabKeyDown($event, idx)"
+          >
+            {{ TAB_LABELS[tabId] }}
+            <span v-if="tabId === 'metadata' && hasResolvedDetail" class="meta-tab-count mono">
+              {{ inspection.metadataCollection.returnedCount }}
+            </span>
+          </button>
         </div>
 
-        <section aria-label="基本情報" class="meta-section">
-          <h2 class="section-label">基本情報</h2>
-          <dl class="info-list">
-            <div class="info-row">
-              <dt>種別</dt>
-              <dd>{{ appTypeLabel }}</dd>
-            </div>
-            <div class="info-row">
-              <dt>パッケージ</dt>
-              <dd class="mono">{{ app.packageName }}</dd>
-            </div>
-            <div class="info-row">
-              <dt>コンポーネント</dt>
-              <dd class="mono">{{ app.componentName }}</dd>
-            </div>
-            <div class="info-row">
-              <dt>Target SDK</dt>
-              <dd class="mono">
-                {{ app.targetSdkVersion !== undefined ? app.targetSdkVersion : "(不明)" }}
-              </dd>
-            </div>
-            <div class="info-row">
-              <dt>システムアプリ</dt>
-              <dd>{{ systemAppLabel }}</dd>
-            </div>
-            <div class="info-row">
-              <dt>WebAPK 識別</dt>
-              <dd>{{ app.isWebApk ? "はい (org.chromium.webapk.*)" : "いいえ" }}</dd>
-            </div>
-          </dl>
-        </section>
+        <div
+          :id="`meta-panel-${session.activeTab}`"
+          class="subpage-scroll meta-tabpanel"
+          role="tabpanel"
+          :aria-labelledby="`meta-tab-${session.activeTab}`"
+        >
+          <MetadataBasicTab
+            v-if="session.activeTab === 'basic'"
+            :basic-info="inspection.basicInfo"
+            :is-loading="session.isLoading"
+            :error-info="session.errorInfo"
+            :has-resolved-detail="hasResolvedDetail"
+            :android-platform="androidPlatform"
+            @reload="emit('reload', app)"
+          />
 
-        <section v-if="app.isWebApk" aria-label="WebAPK 情報" class="meta-section">
-          <h2 class="section-label">WebAPK 情報</h2>
-          <dl class="info-list">
-            <div class="info-row">
-              <dt>startUrl</dt>
-              <dd class="mono">{{ webApk?.startUrl ?? "(未取得)" }}</dd>
-            </div>
-            <div class="info-row">
-              <dt>scope</dt>
-              <dd class="mono">{{ webApk?.scope ?? "(未取得)" }}</dd>
-            </div>
-            <div class="info-row">
-              <dt>themeColor</dt>
-              <dd class="mono">{{ webApk?.themeColor ?? "(未取得)" }}</dd>
-            </div>
-          </dl>
-        </section>
+          <MetadataEntriesTab
+            v-else-if="session.activeTab === 'metadata'"
+            :collection="inspection.metadataCollection"
+            :is-loading="session.isLoading"
+            :error-info="session.errorInfo"
+            :has-resolved-detail="hasResolvedDetail"
+            :android-platform="androidPlatform"
+            :is-wide-layout="isWideLayout"
+            :search-query="session.searchQuery"
+            :selected-type="session.selectedType"
+            :expanded-keys="session.expandedKeys"
+            @update:search-query="emit('update:searchQuery', $event)"
+            @update:selected-type="emit('update:selectedType', $event)"
+            @reset-filters="emit('resetFilters')"
+            @toggle-expand="emit('toggleExpand', $event)"
+            @copy-key="emit('copyKey', $event)"
+            @copy-value="emit('copyValue', $event)"
+            @copy-entry-json="emit('copyEntryJson', $event)"
+            @reload="emit('reload', app)"
+          />
 
-        <section aria-label="GET_META_DATA" class="meta-section">
-          <h2 class="section-label">
-            PackageManager.GET_META_DATA
-            <template v-if="hasResolvedDetail && !isLoading && !errorInfo">
-              （{{ entries.length }} 件）
-            </template>
-          </h2>
+          <MetadataWebApkTab
+            v-else-if="session.activeTab === 'webapk' && app.isWebApk"
+            :web-apk="inspection.webApk"
+            :extra-entries="webApkExtraEntries"
+            :is-loading="session.isLoading"
+            :error-info="session.errorInfo"
+            :has-resolved-detail="hasResolvedDetail"
+            :android-platform="androidPlatform"
+            :expanded-keys="session.expandedKeys"
+            @copy-text="emit('copyText', $event)"
+            @copy-key="emit('copyKey', $event)"
+            @copy-value="emit('copyValue', $event)"
+            @copy-entry-json="emit('copyEntryJson', $event)"
+            @toggle-expand="emit('toggleExpand', $event)"
+            @reload="emit('reload', app)"
+          />
 
-          <div v-if="isLoading" class="meta-state">メタデータを取得しています...</div>
-
-          <div v-else-if="errorInfo" class="meta-state meta-state--error" role="alert">
-            <p class="meta-state-title">
-              {{
-                errorInfo.kind === "unavailable"
-                  ? "パッケージのメタデータを取得できませんでした（取得不可）"
-                  : "メタデータの取得に失敗しました"
-              }}
-            </p>
-            <p class="meta-state-desc">{{ errorInfo.message }}</p>
-            <button
-              v-if="androidPlatform"
-              type="button"
-              class="text-btn"
-              @click="emit('reload', app)"
-            >
-              再取得
-            </button>
-          </div>
-
-          <div v-else-if="entries.length > 0" class="meta-entries">
-            <div v-for="entry in entries" :key="entry.key" class="meta-entry">
-              <div class="meta-entry-head">
-                <span class="meta-entry-key mono">{{ entry.key }}</span>
-                <span class="meta-entry-type mono">{{ entry.type }}</span>
-              </div>
-              <div class="meta-entry-value mono">{{ entry.value }}</div>
-            </div>
-          </div>
-
-          <div v-else-if="hasResolvedDetail" class="meta-state">
-            取得成功: このアプリには GET_META_DATA エントリがありません（0 件）。
-          </div>
-
-          <div v-else-if="!androidPlatform" class="meta-state">
-            Android 実機環境でのみ GET_META_DATA を取得できます。
-          </div>
-
-          <div v-else class="meta-state">
-            <span>メタデータがまだ読み込まれていません。</span>
-            <button type="button" class="text-btn" @click="emit('reload', app)">取得する</button>
-          </div>
-        </section>
-      </div>
+          <MetadataJsonTab
+            v-else-if="session.activeTab === 'json'"
+            :inspection="inspection"
+            :is-loading="session.isLoading"
+            :error-info="session.errorInfo"
+            :has-resolved-detail="hasResolvedDetail"
+            :android-platform="androidPlatform"
+            :active="session.activeTab === 'json'"
+            @copy-full-json="emit('copyFullJson')"
+            @reload="emit('reload', app)"
+          />
+        </div>
+      </template>
     </div>
   </section>
 </template>
