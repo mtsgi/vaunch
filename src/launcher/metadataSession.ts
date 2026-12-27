@@ -5,6 +5,7 @@ import type {
   MetadataErrorInfo,
   PackageAvailabilityState,
 } from "../plugins/launcher";
+import type { AutoSyncEventDecision } from "./autoSync";
 import {
   reconcileMetadataTab,
   type MetadataTabId,
@@ -109,6 +110,50 @@ export function updateObservedRemovedPackages(
 }
 
 /**
+ * AutoSyncRetryController の判定結果（未反映・未無効化パッケージ）に基づき、
+ * 削除シグナル集合を安全に更新する。
+ *
+ * - already_applied / invalid_seq の重複・古いイベントでは一切更新せず、最新状態の上書きを防ぐ。
+ * - 順序逆転イベントに既反映パッケージと未反映パッケージが混在する場合でも、
+ *   未反映パッケージのみを適用し、既反映パッケージの最新状態を古い削除シグナルで上書きしない。
+ */
+export function updateObservedRemovedPackagesForDecision(
+  removedSet: Set<string>,
+  payload: AppsChangedPayload,
+  decision: Pick<
+    AutoSyncEventDecision,
+    "shouldSyncList" | "shouldInvalidateCachesOnly" | "packages" | "fullInvalidation" | "skipReason"
+  >,
+): void {
+  if (
+    decision.skipReason !== "none" ||
+    (!decision.shouldSyncList && !decision.shouldInvalidateCachesOnly)
+  ) {
+    return;
+  }
+
+  const allowedPackages = new Set(decision.packages.map((pkg) => pkg.trim()).filter(Boolean));
+  if (allowedPackages.size === 0) {
+    return;
+  }
+
+  const filteredPackages = payload.packages.filter((raw) => allowedPackages.has(raw.trim()));
+  if (filteredPackages.length === 0) {
+    return;
+  }
+
+  const filteredRemovedPackages = Array.isArray(payload.removedPackages)
+    ? payload.removedPackages.filter((raw) => allowedPackages.has(raw.trim()))
+    : undefined;
+
+  updateObservedRemovedPackages(removedSet, {
+    ...payload,
+    packages: filteredPackages,
+    ...(filteredRemovedPackages !== undefined ? { removedPackages: filteredRemovedPackages } : {}),
+  });
+}
+
+/**
  * 単一アクティブ閲覧セッションの状態機械。
  *
  * - 画面を閉じる・HOME・対象アプリ切替時に取得結果と UI 状態（検索・型フィルター・展開）を即座に解放し、
@@ -125,6 +170,7 @@ export class MetadataSessionController {
   private sessionId = 0;
   private requestCounter = 0;
   private availabilityCheckSeq = 0;
+  private activeAvailabilityCheckId: number | null = null;
   private targetApp: LauncherApp | null = null;
   private status: MetadataSessionStatus = "closed";
   private isLoading = false;
@@ -180,6 +226,7 @@ export class MetadataSessionController {
   open(app: LauncherApp): number {
     this.sessionId += 1;
     this.availabilityCheckSeq += 1;
+    this.activeAvailabilityCheckId = null;
     this.targetApp = app;
     this.status = "idle";
     this.isLoading = false;
@@ -206,6 +253,7 @@ export class MetadataSessionController {
     }
     this.sessionId += 1;
     this.availabilityCheckSeq += 1;
+    this.activeAvailabilityCheckId = null;
     this.targetApp = null;
     this.status = "closed";
     this.isLoading = false;
@@ -235,6 +283,7 @@ export class MetadataSessionController {
       return;
     }
     this.availabilityCheckSeq += 1;
+    this.activeAvailabilityCheckId = null;
     this.targetApp = updatedApp;
     this.activeTab = reconcileMetadataTab(this.activeTab, updatedApp.isWebApk);
     this.emit();
@@ -248,6 +297,7 @@ export class MetadataSessionController {
       return null;
     }
     this.availabilityCheckSeq += 1;
+    this.activeAvailabilityCheckId = null;
     this.requestCounter += 1;
     const requestId = this.requestCounter;
     this.activeRequestId = requestId;
@@ -302,6 +352,7 @@ export class MetadataSessionController {
       return null;
     }
     this.availabilityCheckSeq += 1;
+    this.activeAvailabilityCheckId = this.availabilityCheckSeq;
     return {
       sessionId: this.sessionId,
       checkId: this.availabilityCheckSeq,
@@ -313,6 +364,22 @@ export class MetadataSessionController {
    */
   invalidateAvailabilityChecks(): void {
     this.availabilityCheckSeq += 1;
+    this.activeAvailabilityCheckId = null;
+  }
+
+  hasInFlightAvailabilityCheck(): boolean {
+    return (
+      this.isOpen() &&
+      this.status !== "removed" &&
+      this.activeAvailabilityCheckId !== null &&
+      this.activeAvailabilityCheckId === this.availabilityCheckSeq
+    );
+  }
+
+  settleAvailabilityCheck(handle: MetadataAvailabilityCheckHandle): void {
+    if (this.sessionId === handle.sessionId && this.activeAvailabilityCheckId === handle.checkId) {
+      this.activeAvailabilityCheckId = null;
+    }
   }
 
   isAvailabilityCheckCurrent(handle: MetadataAvailabilityCheckHandle): boolean {
@@ -332,6 +399,7 @@ export class MetadataSessionController {
     if (!this.isAvailabilityCheckCurrent(handle)) {
       return false;
     }
+    this.settleAvailabilityCheck(handle);
     return this.markUnavailable(handle.sessionId, state, replacementComponentName);
   }
 
@@ -356,6 +424,7 @@ export class MetadataSessionController {
       return false;
     }
     this.availabilityCheckSeq += 1;
+    this.activeAvailabilityCheckId = null;
     this.detail = detail;
     this.errorInfo = null;
     this.isLoading = false;
@@ -379,6 +448,7 @@ export class MetadataSessionController {
       return false;
     }
     this.availabilityCheckSeq += 1;
+    this.activeAvailabilityCheckId = null;
     this.errorInfo = errorInfo;
     this.isLoading = false;
     this.activeRequestId = null;
@@ -415,6 +485,7 @@ export class MetadataSessionController {
       return false;
     }
     this.availabilityCheckSeq += 1;
+    this.activeAvailabilityCheckId = null;
     this.status = "removed";
     this.removalState = state;
     this.replacementComponentName = replacementComponentName;

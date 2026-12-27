@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { AppMetadataResult, LauncherApp } from "../plugins/launcher";
-import { MetadataSessionController, updateObservedRemovedPackages } from "./metadataSession";
+import { AutoSyncRetryController } from "./autoSync";
+import {
+  MetadataSessionController,
+  updateObservedRemovedPackages,
+  updateObservedRemovedPackagesForDecision,
+} from "./metadataSession";
 import { AppsSyncCoordinator } from "./sync";
 
 function makeApp(pkg: string, isWebApk = false): LauncherApp {
@@ -352,5 +357,172 @@ describe("MetadataSessionController lifecycle and race guarantees", () => {
       overflowed: false,
     });
     expect(removedSet.has("com.example.pure_removed")).toBe(true);
+  });
+
+  it("preserves in-flight availability checks and latest removal signals across duplicate already_applied, stale, invalid_seq, and out-of-order events", () => {
+    const autoSync = new AutoSyncRetryController();
+    const session = new MetadataSessionController();
+    const removedSet = new Set<string>();
+    const targetApp = makeApp("com.example.target");
+    const otherApp = makeApp("com.example.other");
+
+    const sid = session.open(targetApp);
+
+    // 1. Apply seq=10 where targetApp disappeared; start availability check
+    const ev10 = {
+      seq: 10,
+      reasons: ["unavailable" as const],
+      packages: [targetApp.packageName],
+      removedPackages: [],
+      packageCount: 1,
+      eventCount: 1,
+      webApkAffected: false,
+      overflowed: false,
+    };
+    const dec10 = autoSync.onEventReceived(ev10);
+    expect(dec10.shouldSyncList).toBe(true);
+    updateObservedRemovedPackagesForDecision(removedSet, ev10, dec10);
+    autoSync.onSyncSuccess({
+      trigger: "auto",
+      completedChangeSeq: 10,
+      invalidatedPackages: dec10.packages,
+      fullInvalidation: dec10.fullInvalidation,
+    });
+
+    const checkHandle = session.beginAvailabilityCheck(sid)!;
+    expect(session.hasInFlightAvailabilityCheck()).toBe(true);
+    expect(session.isAvailabilityCheckCurrent(checkHandle)).toBe(true);
+
+    // Case 1: Duplicate already_applied event (seq=10) re-arrives during availability check
+    const dupDec = autoSync.onEventReceived({
+      ...ev10,
+      reasons: ["removed"],
+      removedPackages: [targetApp.packageName],
+    });
+    expect(dupDec.skipReason).toBe("already_applied");
+    expect(dupDec.shouldSyncList).toBe(false);
+    expect(dupDec.shouldInvalidateCachesOnly).toBe(false);
+    updateObservedRemovedPackagesForDecision(
+      removedSet,
+      { ...ev10, reasons: ["removed"], removedPackages: [targetApp.packageName] },
+      dupDec,
+    );
+    expect(removedSet.has(targetApp.packageName)).toBe(false);
+    expect(session.isAvailabilityCheckCurrent(checkHandle)).toBe(true);
+    expect(session.hasInFlightAvailabilityCheck()).toBe(true);
+
+    // Case 2: Older already_applied event (seq=5) & invalid_seq (seq=0) arrive late -> no overwrite
+    const staleEv5 = {
+      seq: 5,
+      reasons: ["removed" as const],
+      packages: [targetApp.packageName],
+      removedPackages: [targetApp.packageName],
+      packageCount: 1,
+      eventCount: 1,
+      webApkAffected: false,
+      overflowed: false,
+    };
+    const staleDec5 = autoSync.onEventReceived(staleEv5);
+    expect(staleDec5.skipReason).toBe("already_applied");
+    updateObservedRemovedPackagesForDecision(removedSet, staleEv5, staleDec5);
+    expect(removedSet.has(targetApp.packageName)).toBe(false);
+
+    const invalidDec = autoSync.onEventReceived({ ...staleEv5, seq: 0 });
+    expect(invalidDec.skipReason).toBe("invalid_seq");
+    updateObservedRemovedPackagesForDecision(removedSet, { ...staleEv5, seq: 0 }, invalidDec);
+    expect(removedSet.has(targetApp.packageName)).toBe(false);
+    expect(session.isAvailabilityCheckCurrent(checkHandle)).toBe(true);
+
+    // Case 5: Out-of-order event (seq=8 < 10) mixes already-applied targetApp (stale removed) and unapplied otherApp
+    const outOfOrderEv8 = {
+      seq: 8,
+      reasons: ["removed" as const, "changed" as const],
+      packages: [targetApp.packageName, otherApp.packageName],
+      removedPackages: [targetApp.packageName],
+      packageCount: 2,
+      eventCount: 2,
+      webApkAffected: false,
+      overflowed: false,
+    };
+    const outOfOrderDec8 = autoSync.onEventReceived(outOfOrderEv8);
+    expect(outOfOrderDec8.shouldInvalidateCachesOnly).toBe(true);
+    // Unapplied otherApp MUST NOT be dropped, while already-applied targetApp is excluded
+    expect(outOfOrderDec8.packages).toEqual([otherApp.packageName]);
+    updateObservedRemovedPackagesForDecision(removedSet, outOfOrderEv8, outOfOrderDec8);
+    // Stale removal of targetApp from seq=8 must NOT overwrite targetApp's newer seq=10 state
+    expect(removedSet.has(targetApp.packageName)).toBe(false);
+    // Case 6: Unrelated otherApp invalidation does NOT cancel targetApp's in-flight availability check
+    expect(session.isAvailabilityCheckCurrent(checkHandle)).toBe(true);
+    expect(session.hasInFlightAvailabilityCheck()).toBe(true);
+
+    // Valid in-flight check result still applies cleanly
+    expect(session.completeAvailabilityCheck(checkHandle, "disabled", null)).toBe(true);
+    expect(session.hasInFlightAvailabilityCheck()).toBe(false);
+    expect(session.getSnapshot().status).toBe("removed");
+    expect(session.getSnapshot().removalState).toBe("disabled");
+  });
+
+  it("tracks in-flight availability check settling and supports restarting check on cache-invalidation-only event for missing target", () => {
+    const autoSync = new AutoSyncRetryController();
+    const session = new MetadataSessionController();
+    const removedSet = new Set<string>();
+    const targetApp = makeApp("com.example.missing");
+
+    const sid = session.open(targetApp);
+
+    // Initial list sync already absorbed changeSeq=20 (without per-package invalidation for targetApp)
+    autoSync.onSyncSuccess({
+      trigger: "initial",
+      completedChangeSeq: 20,
+      invalidatedPackages: [],
+      fullInvalidation: false,
+    });
+
+    // First availability check starts because targetApp is missing from the initial list
+    const firstCheck = session.beginAvailabilityCheck(sid)!;
+    expect(session.hasInFlightAvailabilityCheck()).toBe(true);
+
+    // Out-of-order / pending cache-invalidation-only event for targetApp (seq=18 <= 20) arrives
+    const ev18 = {
+      seq: 18,
+      reasons: ["removed" as const],
+      packages: [targetApp.packageName],
+      removedPackages: [targetApp.packageName],
+      packageCount: 1,
+      eventCount: 1,
+      webApkAffected: false,
+      overflowed: false,
+    };
+    const dec18 = autoSync.onEventReceived(ev18);
+    expect(dec18.shouldInvalidateCachesOnly).toBe(true);
+    expect(dec18.packages).toEqual([targetApp.packageName]);
+    updateObservedRemovedPackagesForDecision(removedSet, ev18, dec18);
+    expect(removedSet.has(targetApp.packageName)).toBe(true);
+
+    // Cache-invalidation-only path invalidates first check and immediately starts a second check
+    session.invalidateInFlight();
+    session.invalidateAvailabilityChecks();
+    expect(session.hasInFlightAvailabilityCheck()).toBe(false);
+    expect(session.isAvailabilityCheckCurrent(firstCheck)).toBe(false);
+
+    const secondCheck = session.beginAvailabilityCheck(sid)!;
+    expect(session.hasInFlightAvailabilityCheck()).toBe(true);
+
+    // Stale first check result is discarded; fresh second check result applies
+    expect(session.completeAvailabilityCheck(firstCheck, "disabled", null)).toBe(false);
+    expect(session.getSnapshot().status).toBe("idle");
+    expect(session.completeAvailabilityCheck(secondCheck, "uninstalled", null)).toBe(true);
+    expect(session.getSnapshot().status).toBe("removed");
+    expect(session.getSnapshot().removalState).toBe("uninstalled");
+    expect(session.hasInFlightAvailabilityCheck()).toBe(false);
+
+    // Verify settleAvailabilityCheck clears in-flight state on check_failed without entering removed
+    const sid2 = session.open(targetApp);
+    const failedCheck = session.beginAvailabilityCheck(sid2)!;
+    expect(session.hasInFlightAvailabilityCheck()).toBe(true);
+    expect(session.completeAvailabilityCheck(failedCheck, "check_failed", null)).toBe(false);
+    session.settleAvailabilityCheck(failedCheck);
+    expect(session.hasInFlightAvailabilityCheck()).toBe(false);
+    expect(session.getSnapshot().status).toBe("idle");
   });
 });
