@@ -3,7 +3,9 @@ package com.mtsgi.vaunch
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.LauncherApps
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.content.res.Resources
 import android.os.Build
 import android.os.Bundle
 import android.os.Process
@@ -12,6 +14,7 @@ import android.util.Log
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import org.json.JSONObject
+import org.xmlpull.v1.XmlPullParser
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -34,7 +37,7 @@ object LauncherAppRepository {
     private const val META_KEY_START_URL = "org.chromium.webapk.shell_apk.startUrl"
     private const val META_KEY_SCOPE = "org.chromium.webapk.shell_apk.scope"
     private const val META_KEY_THEME_COLOR = "org.chromium.webapk.shell_apk.themeColor"
-    private const val MAX_METADATA_VALUE_LENGTH = 512
+    private const val ANDROID_XML_NS = "http://schemas.android.com/apk/res/android"
 
     private val worker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "vaunch-launcher-worker").apply { isDaemon = true }
@@ -76,10 +79,11 @@ object LauncherAppRepository {
     data class PackageMetadataResult(
         val packageName: String,
         val isWebApk: Boolean,
-        val metadata: JSObject,
+        val payload: JSObject,
         val metadataStatus: String,
-        val webApk: JSObject?,
         val entryCount: Int,
+        val truncated: Boolean,
+        val payloadBytes: Int,
         val elapsedMs: Long,
     )
 
@@ -263,9 +267,23 @@ object LauncherAppRepository {
         return array
     }
 
+    private class AndroidBundleReader(
+        private val bundle: Bundle,
+    ) : MetadataInspectorCore.BundleReader {
+        override fun identityToken(): Any = bundle
+
+        override fun sortedKeys(): List<String> = bundle.keySet().sorted()
+
+        override fun getRawValue(key: String): Any? {
+            @Suppress("DEPRECATION")
+            return bundle.get(key)
+        }
+    }
+
     fun inspectPackageMetadata(
         context: Context,
         packageName: String,
+        componentName: String = "",
         onSuccess: (PackageMetadataResult) -> Unit,
         onError: (Exception) -> Unit,
     ) {
@@ -275,75 +293,154 @@ object LauncherAppRepository {
             val isWebApk = PerfDiagnostics.isLikelyWebApkPackage(packageName)
             try {
                 val packageManager = appContext.packageManager
-                val metadataObj = JSObject()
-                val webApkObj = if (isWebApk) JSObject() else null
-                var entryCount = 0
-                var hasStartUrl = false
-                var hasScope = false
-                var hasThemeColor = false
+                val packageInfo = getPackageInfoWithMetadata(packageManager, packageName)
+                val appInfo = packageInfo.applicationInfo
+                    ?: getApplicationInfoWithMetadata(packageManager, packageName)
 
-                val appInfo = getApplicationInfoWithMetadata(packageManager, packageName)
-                val metaData: Bundle? = appInfo.metaData
-                val status: String
-                if (metaData == null || metaData.isEmpty) {
-                    status = "empty"
-                    if (isWebApk) {
-                        webApkObj?.put("metadata", metadataObj)
-                    }
+                val label = try {
+                    packageManager.getApplicationLabel(appInfo)?.toString()?.takeIf { it.isNotBlank() }
+                        ?: packageName
+                } catch (_: Exception) {
+                    packageName
+                }
+                val isSystemApp = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                val isUpdatedSystemApp = (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+
+                val versionNameRaw = packageInfo.versionName?.takeIf { it.isNotBlank() }
+                val versionNameField = if (versionNameRaw != null) {
+                    MetadataInspectorCore.StringField(status = "ok", value = versionNameRaw)
                 } else {
-                    status = "ok"
-                    for (key in metaData.keySet().sorted()) {
-                        @Suppress("DEPRECATION")
-                        val rawValue = metaData.get(key)
-                        val typeName = rawValue?.javaClass?.simpleName ?: "null"
-                        val rawStr = rawValue?.toString() ?: "null"
-                        val valueStr = if (rawStr.length > MAX_METADATA_VALUE_LENGTH) {
-                            rawStr.take(MAX_METADATA_VALUE_LENGTH) + "..."
-                        } else {
-                            rawStr
-                        }
-
-                        val entryObj = JSObject().apply {
-                            put("type", typeName)
-                            put("value", valueStr)
-                        }
-                        metadataObj.put(key, entryObj)
-                        entryCount += 1
-                    }
-
-                    if (isWebApk && webApkObj != null) {
-                        val startUrl = readMetadataString(metaData, META_KEY_START_URL)
-                        val scope = readMetadataString(metaData, META_KEY_SCOPE)
-                        val themeColor = readMetadataString(metaData, META_KEY_THEME_COLOR)
-
-                        hasStartUrl = startUrl != null
-                        hasScope = scope != null
-                        hasThemeColor = themeColor != null
-
-                        if (startUrl != null) {
-                            webApkObj.put("startUrl", startUrl)
-                        }
-                        if (scope != null) {
-                            webApkObj.put("scope", scope)
-                        }
-                        if (themeColor != null) {
-                            webApkObj.put("themeColor", themeColor)
-                        }
-                        webApkObj.put("metadata", metadataObj)
-                    }
+                    MetadataInspectorCore.StringField(
+                        status = "unavailable",
+                        value = null,
+                        unavailableReason = "missing",
+                    )
                 }
 
+                val versionCodeField = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    MetadataInspectorCore.VersionCodeField(
+                        status = "ok",
+                        value = packageInfo.longVersionCode.toString(),
+                        sourceApi = "longVersionCode",
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    MetadataInspectorCore.VersionCodeField(
+                        status = "ok",
+                        value = packageInfo.versionCode.toLong().toString(),
+                        sourceApi = "versionCode",
+                    )
+                }
+
+                val targetSdk = appInfo.targetSdkVersion
+                val targetSdkField = if (targetSdk > 0) {
+                    MetadataInspectorCore.NumberField(status = "ok", value = targetSdk)
+                } else {
+                    MetadataInspectorCore.NumberField(
+                        status = "unavailable",
+                        value = null,
+                        unavailableReason = "invalid",
+                    )
+                }
+
+                // ApplicationInfo.minSdkVersion is public since API 24 (matches minSdkVersion = 24)
+                val minSdk = appInfo.minSdkVersion
+                val minSdkField = if (minSdk > 0) {
+                    MetadataInspectorCore.NumberField(status = "ok", value = minSdk)
+                } else {
+                    MetadataInspectorCore.NumberField(
+                        status = "unavailable",
+                        value = null,
+                        unavailableReason = "invalid",
+                    )
+                }
+
+                val firstInstallField = MetadataInspectorCore.buildTimestampField(packageInfo.firstInstallTime)
+                val lastUpdateField = MetadataInspectorCore.buildTimestampField(packageInfo.lastUpdateTime)
+                val installSource = readInstallSource(packageManager, packageName)
+
+                val basicInfo = MetadataInspectorCore.BasicInfoModel(
+                    label = label,
+                    packageName = packageName,
+                    componentName = componentName,
+                    isSystemApp = isSystemApp,
+                    isUpdatedSystemApp = isUpdatedSystemApp,
+                    isWebApk = isWebApk,
+                    versionName = versionNameField,
+                    versionCode = versionCodeField,
+                    targetSdkVersion = targetSdkField,
+                    minSdkVersion = minSdkField,
+                    firstInstallTime = firstInstallField,
+                    lastUpdateTime = lastUpdateField,
+                    installSource = installSource,
+                )
+
+                val config = MetadataInspectorCore.ExtractionConfig()
+                val metaData: Bundle? = appInfo.metaData
+                val (manifestResources, targetResources) = if (metaData != null) {
+                    readManifestMetaDataResourceDeclarations(
+                        packageManager = packageManager,
+                        appInfo = appInfo,
+                        maxEvents = config.maxManifestXmlEvents,
+                    )
+                } else {
+                    emptyMap<String, MetadataInspectorCore.ManifestResourceDecl>() to null
+                }
+
+                val collection = MetadataInspectorCore.extractMetadataCollection(
+                    rootBundle = metaData?.let { AndroidBundleReader(it) },
+                    config = config,
+                    manifestResources = manifestResources,
+                    resourceNameResolver = { resId ->
+                        val res = targetResources ?: return@extractMetadataCollection null
+                        resolveResourceName(res, resId)
+                    },
+                    bundleAdapter = { candidate ->
+                        if (candidate is Bundle) AndroidBundleReader(candidate) else null
+                    },
+                )
+
+                val webApkDetail = if (isWebApk) {
+                    MetadataInspectorCore.extractWebApkDetail(
+                        entries = collection.entries,
+                        runtimeHostLabelProvider = { hostPkg ->
+                            readVisibleAppLabel(packageManager, hostPkg)
+                        },
+                    )
+                } else {
+                    null
+                }
+
+                val inspectedAtIso = MetadataInspectorCore.formatEpochMsToUtcIso(System.currentTimeMillis())
+                    ?: "1970-01-01T00:00:00.000Z"
+
+                val initialModel = MetadataInspectorCore.InspectionModel(
+                    packageName = packageName,
+                    componentName = componentName,
+                    inspectedAtIso = inspectedAtIso,
+                    basicInfo = basicInfo,
+                    metadataCollection = collection,
+                    webApk = webApkDetail,
+                    metadataStatus = collection.status,
+                )
+
+                val serialized = MetadataInspectorCore.buildSerializedInspection(initialModel)
+                val payload = JSObject(serialized.json)
+                val finalCollection = serialized.model.metadataCollection
+                val finalWebApk = serialized.model.webApk
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+
                 if (isWebApk) {
                     Log.i(
                         PerfTracker.WEBAPK_TAG,
                         PerfDiagnostics.formatWebApkInspectionLog(
-                            status = status,
-                            entryCount = entryCount,
-                            hasStartUrl = hasStartUrl,
-                            hasScope = hasScope,
-                            hasThemeColor = hasThemeColor,
+                            status = finalCollection.status,
+                            entryCount = finalCollection.returnedCount,
+                            hasStartUrl = finalWebApk?.startUrl != null,
+                            hasScope = finalWebApk?.scope != null,
+                            hasThemeColor = finalWebApk?.themeColor != null,
                             elapsedMs = elapsedMs,
+                            truncated = finalCollection.truncated,
                         ),
                     )
                 }
@@ -352,10 +449,11 @@ object LauncherAppRepository {
                     PackageMetadataResult(
                         packageName = packageName,
                         isWebApk = isWebApk,
-                        metadata = metadataObj,
-                        metadataStatus = status,
-                        webApk = webApkObj,
-                        entryCount = entryCount,
+                        payload = payload,
+                        metadataStatus = finalCollection.status,
+                        entryCount = finalCollection.returnedCount,
+                        truncated = finalCollection.truncated,
+                        payloadBytes = serialized.utf8Bytes,
                         elapsedMs = elapsedMs,
                     ),
                 )
@@ -377,6 +475,65 @@ object LauncherAppRepository {
                 }
                 onError(e)
             }
+        }
+    }
+
+    /**
+     * ランチャー一覧からコンポーネントが消失した際、アンインストール確定・可視性制約・無効化・
+     * 起動 Activity 変更・ランチャー対象外を正確に区別して返す。
+     */
+    fun checkPackageAvailability(
+        context: Context,
+        packageName: String,
+        componentName: String,
+        observedRemovedEvent: Boolean,
+        onSuccess: (MetadataInspectorCore.PackageAvailabilityResult) -> Unit,
+    ) {
+        val appContext = context.applicationContext
+        worker.execute {
+            val packageManager = appContext.packageManager
+            val launcherApps = appContext.getSystemService(LauncherApps::class.java)
+            var packageInfoFound = false
+            var packageEnabled: Boolean? = null
+            var securityException = false
+            var unexpectedError = false
+            var launchableComponents: List<String> = emptyList()
+
+            try {
+                val info = getPackageInfoBasic(packageManager, packageName)
+                packageInfoFound = true
+                packageEnabled = info.applicationInfo?.enabled
+            } catch (_: PackageManager.NameNotFoundException) {
+                packageInfoFound = false
+            } catch (_: SecurityException) {
+                securityException = true
+            } catch (_: Exception) {
+                unexpectedError = true
+            }
+
+            if (packageInfoFound && packageEnabled != false && launcherApps != null) {
+                try {
+                    launchableComponents = launcherApps
+                        .getActivityList(packageName, Process.myUserHandle())
+                        .map { it.componentName.flattenToString() }
+                } catch (_: SecurityException) {
+                    securityException = true
+                } catch (_: Exception) {
+                    unexpectedError = true
+                }
+            }
+
+            val result = MetadataInspectorCore.classifyPackageAvailability(
+                apiLevel = Build.VERSION.SDK_INT,
+                packageInfoFound = packageInfoFound,
+                packageEnabled = packageEnabled,
+                securityException = securityException,
+                unexpectedError = unexpectedError,
+                launchableComponents = launchableComponents,
+                inspectedComponentName = componentName,
+                observedRemovedEvent = observedRemovedEvent,
+            )
+            onSuccess(result)
         }
     }
 
@@ -515,6 +672,33 @@ object LauncherAppRepository {
         )
     }
 
+    private fun getPackageInfoWithMetadata(
+        packageManager: PackageManager,
+        packageName: String,
+    ): PackageInfo {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(
+                packageName,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_META_DATA.toLong()),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, PackageManager.GET_META_DATA)
+        }
+    }
+
+    private fun getPackageInfoBasic(
+        packageManager: PackageManager,
+        packageName: String,
+    ): PackageInfo {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0)
+        }
+    }
+
     private fun getApplicationInfoWithMetadata(
         packageManager: PackageManager,
         packageName: String,
@@ -527,6 +711,247 @@ object LauncherAppRepository {
         } else {
             @Suppress("DEPRECATION")
             packageManager.getApplicationInfo(packageName, PackageManager.GET_META_DATA)
+        }
+    }
+
+    private fun readVisibleAppLabel(
+        packageManager: PackageManager,
+        packageName: String,
+    ): String? {
+        return try {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getApplicationInfo(
+                    packageName,
+                    PackageManager.ApplicationInfoFlags.of(0L),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getApplicationInfo(packageName, 0)
+            }
+            packageManager.getApplicationLabel(info)?.toString()?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun readInstallSource(
+        packageManager: PackageManager,
+        packageName: String,
+    ): MetadataInspectorCore.InstallSourceModel {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val info = packageManager.getInstallSourceInfo(packageName)
+                val installing = info.installingPackageName?.takeIf { it.isNotBlank() }
+                val initiating = info.initiatingPackageName?.takeIf { it.isNotBlank() }
+                val originating = info.originatingPackageName?.takeIf { it.isNotBlank() }
+                val packageSourceCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    info.packageSource
+                } else {
+                    null
+                }
+                val packageSource = packageSourceCode?.let {
+                    MetadataInspectorCore.formatPackageSourceCode(it)
+                }
+                val updateOwner = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    info.updateOwnerPackageName?.takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+                val hasAnyInfo = installing != null ||
+                    initiating != null ||
+                    originating != null ||
+                    updateOwner != null ||
+                    (packageSourceCode != null && packageSourceCode != 0)
+                val installingLabel = installing?.let { readVisibleAppLabel(packageManager, it) }
+
+                if (hasAnyInfo) {
+                    MetadataInspectorCore.InstallSourceModel(
+                        status = "ok",
+                        installingPackageName = installing,
+                        installingPackageLabel = installingLabel,
+                        initiatingPackageName = initiating,
+                        originatingPackageName = originating,
+                        updateOwnerPackageName = updateOwner,
+                        packageSource = packageSource,
+                        packageSourceCode = packageSourceCode,
+                        sourceApi = "getInstallSourceInfo",
+                    )
+                } else {
+                    MetadataInspectorCore.InstallSourceModel(
+                        status = "unavailable",
+                        packageSource = packageSource,
+                        packageSourceCode = packageSourceCode,
+                        sourceApi = "getInstallSourceInfo",
+                        unavailableReason = "missing",
+                    )
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val installer = packageManager.getInstallerPackageName(packageName)?.takeIf { it.isNotBlank() }
+                if (installer != null) {
+                    MetadataInspectorCore.InstallSourceModel(
+                        status = "ok",
+                        installingPackageName = installer,
+                        installingPackageLabel = readVisibleAppLabel(packageManager, installer),
+                        sourceApi = "getInstallerPackageName",
+                    )
+                } else {
+                    MetadataInspectorCore.InstallSourceModel(
+                        status = "unavailable",
+                        sourceApi = "getInstallerPackageName",
+                        unavailableReason = "missing",
+                    )
+                }
+            }
+        } catch (_: SecurityException) {
+            MetadataInspectorCore.InstallSourceModel(
+                status = "unavailable",
+                sourceApi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    "getInstallSourceInfo"
+                } else {
+                    "getInstallerPackageName"
+                },
+                unavailableReason = "restricted",
+            )
+        } catch (_: PackageManager.NameNotFoundException) {
+            MetadataInspectorCore.InstallSourceModel(
+                status = "unavailable",
+                sourceApi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    "getInstallSourceInfo"
+                } else {
+                    "getInstallerPackageName"
+                },
+                unavailableReason = "not_found",
+            )
+        } catch (_: Exception) {
+            MetadataInspectorCore.InstallSourceModel(
+                status = "unavailable",
+                sourceApi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    "getInstallSourceInfo"
+                } else {
+                    "getInstallerPackageName"
+                },
+                unavailableReason = "error",
+            )
+        }
+    }
+
+    /**
+     * 公開 API (PackageManager.getResourcesForApplication + AssetManager.openXmlResourceParser) で
+     * ベース APK の AndroidManifest.xml における <application> 直下 <meta-data> の android:resource 宣言のみを取得する。
+     * 重複宣言・android:value 共存・split APK 差分・解析失敗時は補足対象から除外し、誤断定を防ぐ。
+     */
+    private fun readManifestMetaDataResourceDeclarations(
+        packageManager: PackageManager,
+        appInfo: ApplicationInfo,
+        maxEvents: Int,
+    ): Pair<Map<String, MetadataInspectorCore.ManifestResourceDecl>, Resources?> {
+        val targetResources = try {
+            packageManager.getResourcesForApplication(appInfo)
+        } catch (_: Exception) {
+            return emptyMap<String, MetadataInspectorCore.ManifestResourceDecl>() to null
+        }
+
+        val declarations = HashMap<String, MetadataInspectorCore.ManifestResourceDecl>()
+        try {
+            targetResources.assets.openXmlResourceParser("AndroidManifest.xml").use { parser ->
+                var eventType = parser.eventType
+                var events = 0
+                var inManifest = false
+                var inApplication = false
+
+                while (eventType != XmlPullParser.END_DOCUMENT && events < maxEvents) {
+                    events += 1
+                    when (eventType) {
+                        XmlPullParser.START_TAG -> {
+                            val depth = parser.depth
+                            val tag = parser.name
+                            when {
+                                depth == 1 && tag == "manifest" -> inManifest = true
+                                depth == 2 && inManifest && tag == "application" -> inApplication = true
+                                depth == 3 && inApplication && tag == "meta-data" -> {
+                                    val nameResId = parser.getAttributeResourceValue(ANDROID_XML_NS, "name", 0)
+                                    val name = if (nameResId != 0) {
+                                        try {
+                                            targetResources.getString(nameResId)
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                    } else {
+                                        parser.getAttributeValue(ANDROID_XML_NS, "name")
+                                    }
+                                    if (!name.isNullOrEmpty()) {
+                                        val resId = parser.getAttributeResourceValue(ANDROID_XML_NS, "resource", 0)
+                                        var hasValueAttr = false
+                                        for (i in 0 until parser.attributeCount) {
+                                            if (
+                                                parser.getAttributeNamespace(i) == ANDROID_XML_NS &&
+                                                parser.getAttributeName(i) == "value"
+                                            ) {
+                                                hasValueAttr = true
+                                                break
+                                            }
+                                        }
+                                        val existing = declarations[name]
+                                        if (existing != null) {
+                                            declarations[name] = existing.copy(ambiguous = true)
+                                        } else if (resId != 0 && !hasValueAttr) {
+                                            declarations[name] = MetadataInspectorCore.ManifestResourceDecl(
+                                                resourceId = resId,
+                                                ambiguous = false,
+                                            )
+                                        } else {
+                                            declarations[name] = MetadataInspectorCore.ManifestResourceDecl(
+                                                resourceId = 0,
+                                                ambiguous = true,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        XmlPullParser.END_TAG -> {
+                            val depth = parser.depth
+                            val tag = parser.name
+                            if (depth == 2 && tag == "application") {
+                                inApplication = false
+                            } else if (depth == 1 && tag == "manifest") {
+                                inManifest = false
+                            }
+                        }
+                    }
+                    eventType = parser.next()
+                }
+            }
+        } catch (_: Exception) {
+            return emptyMap<String, MetadataInspectorCore.ManifestResourceDecl>() to targetResources
+        }
+        return declarations to targetResources
+    }
+
+    private fun resolveResourceName(
+        resources: Resources,
+        resId: Int,
+    ): MetadataInspectorCore.ResolvedResourceName? {
+        return try {
+            val name = resources.getResourceName(resId)
+            val typeName = try {
+                resources.getResourceTypeName(resId)
+            } catch (_: Exception) {
+                null
+            }
+            val pkgName = try {
+                resources.getResourcePackageName(resId)
+            } catch (_: Exception) {
+                null
+            }
+            MetadataInspectorCore.ResolvedResourceName(
+                name = name,
+                typeName = typeName,
+                packageName = pkgName,
+            )
+        } catch (_: Exception) {
+            null
         }
     }
 

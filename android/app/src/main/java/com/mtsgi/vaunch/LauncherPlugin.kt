@@ -2,6 +2,8 @@ package com.mtsgi.vaunch
 
 import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.LauncherApps
@@ -284,36 +286,33 @@ class LauncherPlugin : Plugin() {
             call.reject("packageName is required.", "INVALID_PACKAGE")
             return
         }
+        val componentName = call.getString("componentName")?.trim() ?: ""
 
         val startedAt = SystemClock.elapsedRealtime()
         LauncherAppRepository.inspectPackageMetadata(
             context = context,
             packageName = packageName,
+            componentName = componentName,
             onSuccess = { inspected ->
                 PerfTracker.log(
                     "native.getAppMetadata",
                     fields = arrayOf(
                         "isWebApk" to inspected.isWebApk,
+                        "status" to inspected.metadataStatus,
                         "entryCount" to inspected.entryCount,
+                        "truncated" to inspected.truncated,
+                        "bytes" to inspected.payloadBytes,
                         "elapsedMs" to inspected.elapsedMs,
                     ),
                 )
-
-                val result = JSObject().apply {
-                    put("packageName", inspected.packageName)
-                    put("metadata", inspected.metadata)
-                    put("metadataStatus", inspected.metadataStatus)
-                    if (inspected.webApk != null) {
-                        put("webApk", inspected.webApk)
-                    }
-                }
-                call.resolve(result)
+                call.resolve(inspected.payload)
             },
             onError = { e ->
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
                 val errorCode = when (e) {
                     is PackageManager.NameNotFoundException -> "PACKAGE_NOT_FOUND"
                     is SecurityException -> "SECURITY_ERROR"
+                    is MetadataInspectorCore.PayloadSizeLimitExceededException -> "PAYLOAD_TOO_LARGE"
                     else -> "METADATA_FAILED"
                 }
                 PerfTracker.log(
@@ -330,6 +329,98 @@ class LauncherPlugin : Plugin() {
                 )
             },
         )
+    }
+
+    @PluginMethod
+    fun checkPackageAvailability(call: PluginCall) {
+        val packageName = call.getString("packageName")?.trim()
+        val componentName = call.getString("componentName")?.trim() ?: ""
+        if (packageName.isNullOrEmpty()) {
+            call.reject("packageName is required.", "INVALID_PACKAGE")
+            return
+        }
+        val observedRemovedEvent = call.getBoolean("observedRemovedEvent", false) ?: false
+
+        LauncherAppRepository.checkPackageAvailability(
+            context = context,
+            packageName = packageName,
+            componentName = componentName,
+            observedRemovedEvent = observedRemovedEvent,
+            onSuccess = { availability ->
+                PerfTracker.log(
+                    "native.checkPackageAvailability",
+                    fields = arrayOf("state" to availability.state),
+                )
+                val result = JSObject().apply {
+                    put("state", availability.state)
+                    put(
+                        "replacementComponentName",
+                        availability.replacementComponentName ?: JSONObject.NULL,
+                    )
+                }
+                call.resolve(result)
+            },
+        )
+    }
+
+    @PluginMethod
+    fun copyToClipboard(call: PluginCall) {
+        val text = call.getString("text")
+        if (text == null) {
+            call.reject("text is required.", "INVALID_CLIPBOARD_TEXT")
+            return
+        }
+        val label = call.getString("label")?.trim()?.takeIf { it.isNotEmpty() } ?: "Vaunch"
+        val utf8Bytes = text.toByteArray(Charsets.UTF_8).size
+        if (!MetadataInspectorCore.isClipboardPayloadWithinLimit(text)) {
+            PerfTracker.log(
+                "native.copyToClipboard",
+                fields = arrayOf(
+                    "ok" to false,
+                    "code" to "CLIPBOARD_TOO_LARGE",
+                    "bytes" to utf8Bytes,
+                ),
+            )
+            call.reject("Clipboard payload exceeds safe size limit.", "CLIPBOARD_TOO_LARGE")
+            return
+        }
+
+        val clipboard = context.getSystemService(ClipboardManager::class.java)
+        if (clipboard == null) {
+            PerfTracker.log(
+                "native.copyToClipboard",
+                fields = arrayOf("ok" to false, "code" to "CLIPBOARD_UNAVAILABLE"),
+            )
+            call.reject("Clipboard service is unavailable.", "CLIPBOARD_UNAVAILABLE")
+            return
+        }
+
+        mainHandler.post {
+            try {
+                clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+                PerfTracker.log(
+                    "native.copyToClipboard",
+                    fields = arrayOf("ok" to true, "bytes" to utf8Bytes),
+                )
+                call.resolve(JSObject().apply { put("bytes", utf8Bytes) })
+            } catch (e: Exception) {
+                val code = if (e.javaClass.simpleName == "TransactionTooLargeException") {
+                    "CLIPBOARD_TOO_LARGE"
+                } else {
+                    "CLIPBOARD_FAILED"
+                }
+                PerfTracker.log(
+                    "native.copyToClipboard",
+                    fields = arrayOf(
+                        "ok" to false,
+                        "code" to code,
+                        "error" to e.javaClass.simpleName,
+                        "bytes" to utf8Bytes,
+                    ),
+                )
+                call.reject("Failed to write clipboard (${e.javaClass.simpleName}).", code)
+            }
+        }
     }
 
     @PluginMethod
@@ -1296,10 +1387,15 @@ class LauncherPlugin : Plugin() {
         for (pkg in batch.packages) {
             packagesArr.put(pkg)
         }
+        val removedPackagesArr = JSArray()
+        for (pkg in batch.removedPackages) {
+            removedPackagesArr.put(pkg)
+        }
         return JSObject().apply {
             put("seq", batch.seq)
             put("reasons", reasonsArr)
             put("packages", packagesArr)
+            put("removedPackages", removedPackagesArr)
             put("packageCount", batch.packageCount)
             put("eventCount", batch.eventCount)
             put("webApkAffected", batch.webApkAffected)

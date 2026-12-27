@@ -4,12 +4,14 @@ import type {
   AppMetadataResult,
   ApplyNativeAppearanceResult,
   ClearIconCacheResult,
+  CopyToClipboardResult,
   GetAppIconsResult,
   GetAppsResult,
   IconCacheStats,
   LauncherPlugin,
   LaunchHomeTargetResult,
   LoadSettingsResult,
+  PackageAvailabilityResult,
   PendingAppsChangedResult,
   PendingHomeIntentResult,
   SaveSettingsResult,
@@ -18,6 +20,7 @@ import type {
 } from "./launcher";
 
 const WEB_SETTINGS_STORAGE_KEY = "vaunch.settings.v1";
+const WEB_MAX_CLIPBOARD_BYTES = 393_216;
 
 export class LauncherWeb extends WebPlugin implements LauncherPlugin {
   async getApps(): Promise<GetAppsResult> {
@@ -38,6 +41,30 @@ export class LauncherWeb extends WebPlugin implements LauncherPlugin {
 
   async getAppMetadata(): Promise<AppMetadataResult> {
     throw this.unavailable("Launcher プラグインは Android 環境専用です。");
+  }
+
+  async checkPackageAvailability(): Promise<PackageAvailabilityResult> {
+    return { state: "check_failed", replacementComponentName: null };
+  }
+
+  async copyToClipboard(options: { text: string }): Promise<CopyToClipboardResult> {
+    const bytes = new TextEncoder().encode(options.text).length;
+    if (bytes > WEB_MAX_CLIPBOARD_BYTES) {
+      const error = new Error("Clipboard payload exceeds safe size limit.") as Error & {
+        code?: string;
+      };
+      error.code = "CLIPBOARD_TOO_LARGE";
+      throw error;
+    }
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.clipboard ||
+      typeof navigator.clipboard.writeText !== "function"
+    ) {
+      throw this.unavailable("クリップボード API が利用できません。");
+    }
+    await navigator.clipboard.writeText(options.text);
+    return { bytes };
   }
 
   async getWebApkSummaries(): Promise<{ entries: Record<string, WebApkSummaryEntry> }> {

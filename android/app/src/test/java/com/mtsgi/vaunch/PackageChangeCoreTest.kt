@@ -429,4 +429,30 @@ class PackageChangeCoreTest {
         assertFalse(nextBatch.overflowed)
         assertEquals(listOf("pkg.single"), nextBatch.packages)
     }
+
+    @Test
+    fun mixedBatchTracksRemovedPackagesPerPackageAndClearsOnReinstallOrChange() {
+        val aggregator = PackageChangeAggregator()
+        aggregator.syncForegroundState(activityId = "a1", isStarted = true, nowMs = 1_000L)
+
+        // 同一バッチ内で削除・更新・追加が混在しても removedPackages には実際に REMOVED されたパッケージのみ含まれる
+        aggregator.recordEvent(AppChangeReason.REMOVED, listOf("com.example.removed"), replacing = false, nowMs = 1_000L)
+        aggregator.recordEvent(AppChangeReason.CHANGED, listOf("com.example.updated"), replacing = false, nowMs = 1_050L)
+        aggregator.recordEvent(AppChangeReason.ADDED, listOf("com.example.added"), replacing = false, nowMs = 1_100L)
+        // 削除直後に同パッケージが再インストールされた場合は removedPackages から除外される
+        aggregator.recordEvent(AppChangeReason.REMOVED, listOf("com.example.reinstalled"), replacing = false, nowMs = 1_120L)
+        aggregator.recordEvent(AppChangeReason.ADDED, listOf("com.example.reinstalled"), replacing = false, nowMs = 1_150L)
+
+        val batch = aggregator.peekPushBatch()!!
+        assertEquals(
+            listOf("com.example.removed", "com.example.updated", "com.example.added", "com.example.reinstalled"),
+            batch.packages,
+        )
+        assertEquals(listOf("com.example.removed"), batch.removedPackages)
+
+        assertTrue(aggregator.ackChangeSeq(batch.seq))
+        aggregator.recordEvent(AppChangeReason.CHANGED, listOf("com.example.updated"), replacing = false, nowMs = 2_000L)
+        val afterAck = aggregator.peekPushBatch()!!
+        assertTrue(afterAck.removedPackages.isEmpty())
+    }
 }

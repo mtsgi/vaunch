@@ -292,10 +292,14 @@ object PerfDiagnostics {
         hasThemeColor: Boolean,
         elapsedMs: Long,
         errorType: String? = null,
+        truncated: Boolean = false,
     ): String {
-        val sb = StringBuilder(128)
+        val sb = StringBuilder(144)
         sb.append("status=").append(sanitizeToken(status))
         sb.append(" count=").append(entryCount)
+        if (truncated) {
+            sb.append(" truncated=true")
+        }
         sb.append(" hasStartUrl=").append(hasStartUrl)
         sb.append(" hasScope=").append(hasScope)
         sb.append(" hasThemeColor=").append(hasThemeColor)

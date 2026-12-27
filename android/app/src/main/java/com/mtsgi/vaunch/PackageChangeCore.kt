@@ -21,6 +21,7 @@ data class PackageChangeBatch(
     val seq: Long,
     val reasons: List<String>,
     val packages: List<String>,
+    val removedPackages: List<String> = emptyList(),
     val packageCount: Int,
     val eventCount: Int,
     val webApkAffected: Boolean,
@@ -95,6 +96,7 @@ class PackageChangeAggregator(
     private var isForeground: Boolean = false
 
     private val unackedPackageSeqs = LinkedHashMap<String, Long>()
+    private val unackedRemovedPackageSeqs = LinkedHashMap<String, Long>()
     private val unackedReasonSeqs = LinkedHashMap<String, Long>()
     private val unackedEvents = ArrayDeque<UnackedEventEntry>()
     private var droppedOldEventCount: Int = 0
@@ -168,6 +170,20 @@ class PackageChangeAggregator(
                 } else {
                     unackedOverflowedSeq = maxOf(unackedOverflowedSeq, seq)
                     overflowedNow = true
+                }
+                when (reason) {
+                    AppChangeReason.REMOVED -> {
+                        if (pkg in unackedRemovedPackageSeqs || unackedRemovedPackageSeqs.size < maxTrackedPackages) {
+                            unackedRemovedPackageSeqs[pkg] = seq
+                        }
+                    }
+                    AppChangeReason.ADDED,
+                    AppChangeReason.AVAILABLE,
+                    AppChangeReason.CHANGED,
+                    -> {
+                        unackedRemovedPackageSeqs.remove(pkg)
+                    }
+                    else -> Unit
                 }
             }
 
@@ -521,6 +537,13 @@ class PackageChangeAggregator(
             }
         }
 
+        val removedPkgIter = unackedRemovedPackageSeqs.entries.iterator()
+        while (removedPkgIter.hasNext()) {
+            if (removedPkgIter.next().value <= ackedChangeSeq) {
+                removedPkgIter.remove()
+            }
+        }
+
         val reasonIter = unackedReasonSeqs.entries.iterator()
         while (reasonIter.hasNext()) {
             if (reasonIter.next().value <= ackedChangeSeq) {
@@ -562,6 +585,7 @@ class PackageChangeAggregator(
 
     private fun hasAnyUnackedStateLocked(): Boolean {
         return unackedPackageSeqs.isNotEmpty() ||
+            unackedRemovedPackageSeqs.isNotEmpty() ||
             unackedReasonSeqs.isNotEmpty() ||
             unackedEvents.isNotEmpty() ||
             droppedOldEventCount > 0 ||
@@ -611,6 +635,13 @@ class PackageChangeAggregator(
             }
         }
 
+        val removedPackages = ArrayList<String>(unackedRemovedPackageSeqs.size)
+        for ((pkg, pkgSeq) in unackedRemovedPackageSeqs) {
+            if (pkgSeq > afterSeq) {
+                removedPackages.add(pkg)
+            }
+        }
+
         val reasons = ArrayList<String>(unackedReasonSeqs.size)
         for ((reason, reasonSeq) in unackedReasonSeqs) {
             if (reasonSeq > afterSeq) {
@@ -632,6 +663,7 @@ class PackageChangeAggregator(
             seq = currentChangeSeq,
             reasons = reasons,
             packages = packages,
+            removedPackages = removedPackages,
             packageCount = packages.size,
             eventCount = eventCount,
             webApkAffected = webApkAffected,
