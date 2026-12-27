@@ -1017,6 +1017,7 @@ function invalidateActiveMetadataIfAffected(
   }
   if (fullInvalidation || packages.has(activeTarget.packageName)) {
     metadataSession.invalidateInFlight();
+    metadataSession.invalidateAvailabilityChecks();
   }
 }
 
@@ -1140,11 +1141,11 @@ const runAppsListFetch = createAppsFetchRunner<GetAppsResult>({
     if (token.forceRefresh) {
       cancelSummarySchedule?.();
       // 手動全更新が失敗しても閲覧中メタデータのローディングが固着しないよう即座に進行中フラグを解除
-      metadataSession.invalidateInFlight();
+      invalidateActiveMetadataIfAffected(new Set(), true);
     } else if (token.trigger === "auto") {
       if (token.fullInvalidation) {
         syncCoordinator.invalidateAllMetadata();
-        metadataSession.invalidateInFlight();
+        invalidateActiveMetadataIfAffected(new Set(), true);
       } else if (token.changedPackages.length > 0) {
         const changedSet = new Set(token.changedPackages);
         syncCoordinator.invalidateMetadataForPackages(changedSet);

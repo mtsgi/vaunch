@@ -232,6 +232,61 @@ describe("MetadataSessionController lifecycle and race guarantees", () => {
     expect(session.getSnapshot().removalState).toBe("disabled");
   });
 
+  it("discards stale availability check immediately when target reinstall/re-enable event arrives before new app list finishes, while ignoring unrelated apps", () => {
+    const sync = new AppsSyncCoordinator();
+    const session = new MetadataSessionController();
+    const targetApp = makeApp("com.example.reinstalled");
+
+    const sid = session.open(targetApp);
+    const initialToken = sync.beginMetadataFetch(targetApp.packageName);
+    const initialHandle = session.beginLoad(initialToken)!;
+    session.completeLoad(initialHandle, makeDetail(targetApp.packageName), true);
+    expect(session.getSnapshot().isLoading).toBe(false);
+    expect(session.getSnapshot().status).toBe("ready");
+
+    // 1. Target disappears from list -> async availability check starts (no metadata load in flight)
+    const availabilityHandle = session.beginAvailabilityCheck(sid)!;
+    expect(session.isAvailabilityCheckCurrent(availabilityHandle)).toBe(true);
+
+    // Unrelated app change event must NOT invalidate the target's active availability check
+    const unrelatedPackages = new Set(["com.example.unrelated"]);
+    if (unrelatedPackages.has(session.getTargetApp()!.packageName)) {
+      session.invalidateInFlight();
+      session.invalidateAvailabilityChecks();
+    }
+    expect(session.isAvailabilityCheckCurrent(availabilityHandle)).toBe(true);
+
+    // 2. Target reinstall / re-enable event arrives -> immediate invalidation BEFORE new getApps() finishes
+    const affectedPackages = new Set([targetApp.packageName]);
+    if (affectedPackages.has(session.getTargetApp()!.packageName)) {
+      session.invalidateInFlight();
+      session.invalidateAvailabilityChecks();
+    }
+    expect(session.isAvailabilityCheckCurrent(availabilityHandle)).toBe(false);
+
+    // 3. Before new app list completes, stale availability check resolves as unavailable -> must be discarded
+    expect(session.completeAvailabilityCheck(availabilityHandle, "disabled", null)).toBe(false);
+    expect(session.completeAvailabilityCheck(availabilityHandle, "uninstalled", null)).toBe(false);
+    expect(session.getSnapshot().status).toBe("ready");
+    expect(session.getSnapshot().removalState).toBeNull();
+
+    // 4. New app list completes with target restored -> sync & reload succeed without getting stuck in "removed"
+    session.syncTargetApp({ ...targetApp, label: "Restored App" });
+    const reloadToken = sync.beginMetadataFetch(targetApp.packageName);
+    const reloadHandle = session.beginLoad(reloadToken)!;
+    expect(reloadHandle).not.toBeNull();
+    expect(
+      session.completeLoad(
+        reloadHandle,
+        makeDetail(targetApp.packageName),
+        sync.isCurrentMetadataRequest(reloadToken),
+      ),
+    ).toBe(true);
+    expect(session.getSnapshot().status).toBe("ready");
+    expect(session.getSnapshot().targetApp?.label).toBe("Restored App");
+    expect(session.getSnapshot().removalState).toBeNull();
+  });
+
   it("tracks per-package removals safely without marking updated/added packages in mixed batches as removed", () => {
     const removedSet = new Set<string>();
 
